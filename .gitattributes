@@ -4,7 +4,11 @@
 *.c text eol=lf
 *.h text eol=lf
 *.cpp text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.js text eol=lf
 *.py text eol=lf
+*.ps1 text eol=lf
 *.sh text eol=lf
 *.S text eol=lf
 *.ld text eol=lf

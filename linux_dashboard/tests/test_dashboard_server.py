@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import sys
 import threading
 import unittest
@@ -754,7 +755,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             },
             "motion": {
                 "turntable": {"actual": 0.0, "fault": False},
-                "height": {"actual": 0.0, "fault": False},
+                "height": {"actual": 50.0, "fault": False},
                 "pan": {"actual": 0.0, "fault": False},
                 "tilt": {"actual": 0.0, "fault": False},
             },
@@ -900,6 +901,127 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(calls, [("linux-serial", 0, -10000), ("rtthread", 0, -10000)])
         self.assertEqual(result["results"]["pan"]["backend"], "rtthread")
+
+    def test_linux_serial_gimbal_auto_disables_when_no_tty_exists(self) -> None:
+        old_candidate_ttys = dashboard_server.LinuxFsusGimbalSerialBackend._candidate_ttys
+        old_backend = os.environ.get("RTPA_GIMBAL_BACKEND")
+        dashboard_server.LinuxFsusGimbalSerialBackend._candidate_ttys = staticmethod(lambda: [])
+        try:
+            os.environ["RTPA_GIMBAL_BACKEND"] = "auto"
+            self.assertFalse(dashboard_server.LinuxFsusGimbalSerialBackend().enabled)
+
+            os.environ["RTPA_GIMBAL_BACKEND"] = "linux"
+            self.assertTrue(dashboard_server.LinuxFsusGimbalSerialBackend().enabled)
+        finally:
+            dashboard_server.LinuxFsusGimbalSerialBackend._candidate_ttys = old_candidate_ttys
+            if old_backend is None:
+                os.environ.pop("RTPA_GIMBAL_BACKEND", None)
+            else:
+                os.environ["RTPA_GIMBAL_BACKEND"] = old_backend
+
+    def test_rtpa_backend_projects_low_height_pan_to_safe_limit(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=10.0, pan_deg=0.0, tilt_deg=0.0)
+        backend._gimbal_serial = None
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        calls: list[tuple[int, int]] = []
+
+        class FakeMotor:
+            def gimbal_move_abs_mdeg(self, axis, target, flags, velocity, power, timeout):
+                calls.append((axis, target))
+
+        backend._motor = FakeMotor()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": 10.0, "fault": False, "zero_valid": True},
+                "pan": {"actual": 0.0, "fault": False},
+                "tilt": {"actual": 0.0, "fault": False},
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"pan": 60.0})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [(0, -30000)])
+        self.assertEqual(result["results"]["pan"]["target"], 30.0)
+        self.assertEqual(backend.targets.pan_deg, 30.0)
+        self.assertIn("低位防撞", result["warnings"][0])
+
+    def test_rtpa_backend_does_not_clear_gimbal_for_bad_param_latch(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=10.0, pan_deg=0.5, tilt_deg=0.0)
+        backend._gimbal_serial = None
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        calls: list[tuple[str, int, int | None]] = []
+
+        class FakeMotor:
+            def gimbal_clear_error(self, axis):
+                calls.append(("clear", axis, None))
+                raise AssertionError("BAD_PARAM latch should not force gimbal clear_error")
+
+            def gimbal_move_abs_mdeg(self, axis, target, flags, velocity, power, timeout):
+                calls.append(("move", axis, target))
+
+        backend._motor = FakeMotor()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": 10.0, "fault": False},
+                "pan": {"actual": 0.5, "fault": True, "serial_last_error": 4},
+                "tilt": {"actual": 0.0, "fault": False},
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"pan": 60.0})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [("move", 0, -30000)])
+        self.assertEqual(result["results"]["pan"]["target"], 30.0)
+
+    def test_rtpa_backend_projects_low_height_tilt_to_non_negative(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=10.0, pan_deg=0.0, tilt_deg=0.0)
+        backend._gimbal_serial = None
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        calls: list[tuple[int, int]] = []
+
+        class FakeMotor:
+            def gimbal_move_abs_mdeg(self, axis, target, flags, velocity, power, timeout):
+                calls.append((axis, target))
+
+        backend._motor = FakeMotor()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": 10.0, "fault": False, "zero_valid": True},
+                "pan": {"actual": 0.0, "fault": False},
+                "tilt": {"actual": 0.0, "fault": False},
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"tilt": -10.0})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [(1, 0)])
+        self.assertEqual(result["results"]["tilt"]["target"], 0.0)
+        self.assertEqual(backend.targets.tilt_deg, 0.0)
+        self.assertIn("低位防撞", result["warnings"][0])
 
     def test_rtpa_backend_retries_stepper_axis_when_fault_is_latched(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -1109,6 +1231,36 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(calls, [("move-abs-linear", 75000, 500, 30000)])
         self.assertEqual(result["results"]["height"]["target"], 75.0)
         self.assertEqual(backend.targets.height_mm, 75.0)
+
+    def test_rtpa_height_relative_uses_target_when_reported_actual_is_out_of_range(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=50.0)
+        backend._linear_speed_rpm = 500
+        backend._move_timeout_ms = 30000
+        backend._probe_stepper_heartbeat_live = lambda: True
+        calls: list[tuple[str, object, object, object]] = []
+
+        class FakeMotor:
+            def move_abs_linear_um(self, um, rpm=0, timeout_ms=0):
+                calls.append(("move-abs-linear", um, rpm, timeout_ms))
+
+        backend._motor = FakeMotor()
+        backend.snapshot = lambda: {
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": -15.629, "moving": False, "fault": False, "zero_valid": True},
+                "pan": {"actual": 0.0, "fault": False},
+                "tilt": {"actual": 0.0, "fault": False},
+            }
+        }
+
+        result = dashboard_server.RtpaMotionBackend.move_height_relative(backend, 50.0)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [("move-abs-linear", 100000, 500, 30000)])
+        self.assertEqual(result["results"]["height"]["target"], 100.0)
+        self.assertEqual(backend.targets.height_mm, 100.0)
 
     def test_gimbal_error_text_uses_serial_bus_guidance(self) -> None:
         text = dashboard_server.RtpaMotionBackend._motion_error_text(
@@ -2438,7 +2590,14 @@ class DashboardStaticShellTest(unittest.TestCase):
         for action in ("tilt--60", "tilt-0", "tilt-60"):
             self.assertIn(f'data-action="{action}"', html)
             self.assertIn(f'"{action}"', js)
-        self.assertIn(".motion-flow-bar button {\n  min-height: 28px;\n  padding: 0 8px;\n  font-size: 13px;", css)
+        flow_html = html.split('<div class="motion-flow-bar">', 1)[1].split("</div>", 1)[0]
+        self.assertEqual(flow_html.count("<button "), 5)
+        for action in ("home", "scan-4", "linkage-abort", "merge-ply", "measure-refresh"):
+            self.assertIn(f'data-action="{action}"', flow_html)
+        flow_css = css.split(".motion-flow-bar {", 1)[1].split("}", 1)[0]
+        self.assertIn("grid-template-columns: repeat(5, minmax(0, 1fr));", flow_css)
+        self.assertNotIn("repeat(4, minmax(0, 1fr))", flow_css)
+        self.assertIn(".motion-flow-bar button {\n  min-width: 0;\n  min-height: 28px;\n  padding: 0 8px;\n  font-size: 13px;", css)
         self.assertIn(".focus-motion-control .preset,\n.focus-motion-control .control-actions button,\n.focus-motion-control .control-toolbar-actions button {\n  min-height: 26px;\n  padding: 0 6px;\n  font-size: 13px;", css)
         for action in (
             "turntable-zero",
@@ -2491,6 +2650,9 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn("requires_confirmation", js)
         self.assertIn("motionHardwareBusy", js)
         self.assertIn("motionHardwareBusyMessage", js)
+        self.assertIn("点击后最多等待 500ms 自动下发", js)
+        self.assertIn("button.disabled = requestBusy;", js)
+        self.assertNotIn("button.disabled = requestBusy || (motionHardwareBusy", js)
         self.assertIn("updateMotionReadiness", js)
         self.assertIn("isActionAllowedWhileMotionBusy", js)
         self.assertIn('"linkage-abort"', js)
@@ -2596,7 +2758,7 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn("left: var(--scale-slider-left)", css)
         self.assertIn(".settings-actions", css)
         self.assertIn("height: 300px", css)
-        self.assertIn("grid-template-columns: repeat(4, minmax(0, 1fr))", css)
+        self.assertIn("grid-template-columns: repeat(5, minmax(0, 1fr))", css)
         self.assertIn("conic-gradient", css)
         self.assertIn("aspect-ratio: 4 / 3", css)
         self.assertIn("height: auto", css)

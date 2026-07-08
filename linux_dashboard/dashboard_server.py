@@ -105,6 +105,12 @@ PAN_MIN_DEG = -180.0
 PAN_MAX_DEG = 180.0
 TILT_MIN_DEG = -180.0
 TILT_MAX_DEG = 180.0
+GIMBAL_SAFE_HEIGHT_MAX_MM = 20.0
+GIMBAL_SAFE_TILT_MIN_DEG = 0.0
+GIMBAL_SAFE_TILT_EPS_DEG = 5.0
+GIMBAL_SAFE_PAN_LIMIT_DEG = 30.0
+MOTION_DISPATCH_GRACE_MS = 500
+MOTION_DISPATCH_POLL_MS = 50
 TURNTABLE_RELATIVE_MIN_DEG = -90.0
 TURNTABLE_RELATIVE_MAX_DEG = 90.0
 RTPA_LINKAGE_STATE_FAULT = 9
@@ -1128,7 +1134,7 @@ def annotate_axis_payload(
             push_event(f"{event_prefix} failed: " + format_axis_messages(errors), level="error")
     elif warnings:
         payload["warnings"] = warnings
-        push_event(f"{event_prefix} skipped unavailable axes: " + format_axis_messages(warnings), level="warn")
+        push_event(f"{event_prefix} warnings: " + format_axis_messages(warnings), level="warn")
     elif successful:
         push_event(f"{event_prefix} applied: " + format_axis_list(successful))
     elif skipped:
@@ -1233,12 +1239,10 @@ class LinuxFsusGimbalSerialBackend:
         self.baud = int(baud or os.environ.get("RTPA_GIMBAL_BAUD", "115200"))
         self.pan_id = int(pan_id if pan_id is not None else os.environ.get("RTPA_GIMBAL_PAN_ID", "1"))
         self.tilt_id = int(tilt_id if tilt_id is not None else os.environ.get("RTPA_GIMBAL_TILT_ID", "2"))
-        self.enabled = os.environ.get("RTPA_GIMBAL_BACKEND", "auto").lower() in {
-            "auto",
-            "linux",
-            "linux-serial",
-            "serial",
-        }
+        backend_mode = os.environ.get("RTPA_GIMBAL_BACKEND", "auto").lower()
+        self.enabled = backend_mode in {"linux", "linux-serial", "serial"}
+        if backend_mode == "auto":
+            self.enabled = bool(self.tty or self._candidate_ttys())
         self.error_count = 0
         self.last_error = 0
         self._lock = threading.RLock()
@@ -2036,6 +2040,7 @@ class RtpaMotionBackend(MotionBackend):
 
             try:
                 current_snapshot = self.snapshot()
+                current_snapshot, _ = self._wait_motion_axes_ready(("turntable",), current_snapshot)
                 current_motion = current_snapshot.get("motion", {})
             except Exception:
                 current_motion = {}
@@ -2045,7 +2050,9 @@ class RtpaMotionBackend(MotionBackend):
             errors: list[str] = []
             try:
                 if self._stepper_axis_is_busy(axis_state):
-                    results["turntable"] = {"ok": True, "state": "already-moving"}
+                    message = self._stepper_axis_busy_reason("turntable", axis_state) or "turntable axis busy"
+                    results["turntable"] = {"ok": False, "state": "busy", "error": message}
+                    errors.append(f"turntable: {message}")
                 else:
                     current_angle = float(axis_state.get("actual", self.targets.turntable_deg) or 0.0)
                     self._clear_latched_stepper_fault("turntable", 0, axis_state)
@@ -2096,6 +2103,7 @@ class RtpaMotionBackend(MotionBackend):
 
             try:
                 current_snapshot = self.snapshot()
+                current_snapshot, _ = self._wait_motion_axes_ready(("height",), current_snapshot)
                 current_motion = current_snapshot.get("motion", {})
             except Exception:
                 current_motion = {}
@@ -2104,7 +2112,16 @@ class RtpaMotionBackend(MotionBackend):
             results: dict[str, Any] = {}
             errors: list[str] = []
             try:
-                current_height = clamp_value(axis_state.get("actual"), HEIGHT_MIN_MM, HEIGHT_MAX_MM, self.targets.height_mm)
+                try:
+                    reported_height = float(axis_state.get("actual"))
+                except (TypeError, ValueError):
+                    reported_height = float("nan")
+                if HEIGHT_MIN_MM <= reported_height <= HEIGHT_MAX_MM:
+                    current_height = reported_height
+                    current_source = "actual"
+                else:
+                    current_height = clamp_value(self.targets.height_mm, HEIGHT_MIN_MM, HEIGHT_MAX_MM, HEIGHT_MIN_MM)
+                    current_source = "target"
                 raw_target_height = current_height + delta_mm
                 target_height = raw_target_height
                 if raw_target_height < HEIGHT_MIN_MM:
@@ -2157,7 +2174,7 @@ class RtpaMotionBackend(MotionBackend):
                 push_event(
                     f"height relative move: delta={delta_mm:.3f}mm "
                     f"current={current_height:.3f}mm target={target_height:.3f}mm "
-                    f"zero_valid={bool(axis_state.get('zero_valid', False))} state={height_state}"
+                    f"source={current_source} zero_valid={bool(axis_state.get('zero_valid', False))} state={height_state}"
                 )
             return payload
 
@@ -2178,6 +2195,12 @@ class RtpaMotionBackend(MotionBackend):
                 "CANH-CANL/终端电阻/电机节点 ID/波特率"
             )
         if "failed: 4" in message:
+            serial_bus = transport == "serial" or "gimbal" in message.lower()
+            if serial_bus:
+                return (
+                    f"{message}；参数错误：目标超出云台安全范围，低位防撞约束要求高度轴 0-20mm 时 "
+                    "Tilt >= 0°，且 Tilt 接近 0° 时 Pan 限制在 ±30°"
+                )
             return f"{message}；参数错误：绝对位置控制前需要先完成回零或设置零点"
         return message
 
@@ -2270,6 +2293,86 @@ class RtpaMotionBackend(MotionBackend):
             return f"{axis} axis moving"
         return ""
 
+    def _wait_motion_axes_ready(
+        self,
+        axes: tuple[str, ...],
+        snapshot: dict[str, Any],
+        timeout_ms: int = MOTION_DISPATCH_GRACE_MS,
+    ) -> tuple[dict[str, Any], list[str]]:
+        deadline = monotonic_ms() + int(timeout_ms)
+        current_snapshot = snapshot
+        while True:
+            motion = current_snapshot.get("motion", {}) if isinstance(current_snapshot, dict) else {}
+            busy: list[str] = []
+            for axis in axes:
+                axis_state = motion.get(axis, {}) if isinstance(motion, dict) else {}
+                if self._stepper_axis_is_busy(axis_state):
+                    reason = self._stepper_axis_busy_reason(axis, axis_state) or f"{axis} axis busy"
+                    busy.append(f"{axis}: {reason}")
+            if not busy:
+                return current_snapshot, []
+            if monotonic_ms() >= deadline:
+                return current_snapshot, busy
+            time.sleep(MOTION_DISPATCH_POLL_MS / 1000.0)
+            try:
+                current_snapshot = self.snapshot()
+            except Exception:
+                return current_snapshot, busy
+
+    @staticmethod
+    def _actual_axis_value(axis_state: dict[str, Any], fallback: float) -> float:
+        try:
+            return float(axis_state.get("actual", fallback))
+        except (TypeError, ValueError):
+            return fallback
+
+    def _project_gimbal_targets_for_safety(
+        self,
+        targets: MotionTargets,
+        current_motion: dict[str, Any],
+        requested_axes: dict[str, bool],
+    ) -> tuple[MotionTargets, list[str]]:
+        height_actual = self._actual_axis_value(current_motion.get("height", {}), targets.height_mm)
+        height_target = targets.height_mm if requested_axes.get("height") else height_actual
+        pan_target = targets.pan_deg
+        tilt_target = targets.tilt_deg
+        warnings: list[str] = []
+
+        if height_target <= GIMBAL_SAFE_HEIGHT_MAX_MM:
+            if requested_axes.get("tilt") and tilt_target < GIMBAL_SAFE_TILT_MIN_DEG:
+                warnings.append(
+                    f"tilt: 低位防撞已将 Tilt 从 {tilt_target:.1f}° 调整到 {GIMBAL_SAFE_TILT_MIN_DEG:.1f}°"
+                )
+                tilt_target = GIMBAL_SAFE_TILT_MIN_DEG
+
+            tilt_for_pan = (
+                tilt_target
+                if requested_axes.get("tilt")
+                else self._actual_axis_value(current_motion.get("tilt", {}), targets.tilt_deg)
+            )
+            if requested_axes.get("pan") and tilt_for_pan <= GIMBAL_SAFE_TILT_EPS_DEG:
+                safe_pan = clamp_value(
+                    pan_target,
+                    -GIMBAL_SAFE_PAN_LIMIT_DEG,
+                    GIMBAL_SAFE_PAN_LIMIT_DEG,
+                    0.0,
+                )
+                if safe_pan != pan_target:
+                    warnings.append(
+                        f"pan: 低位防撞已将 Pan 从 {pan_target:.1f}° 调整到 {safe_pan:.1f}°"
+                    )
+                    pan_target = safe_pan
+
+        return (
+            MotionTargets(
+                turntable_deg=targets.turntable_deg,
+                height_mm=targets.height_mm,
+                pan_deg=pan_target,
+                tilt_deg=tilt_target,
+            ),
+            warnings,
+        )
+
     def _recover_latched_stepper_faults(self, status: dict[str, Any]) -> bool:
         motors = status.get("motors", [])
         if not isinstance(motors, list):
@@ -2356,16 +2459,36 @@ class RtpaMotionBackend(MotionBackend):
             stepper_live = self._probe_stepper_heartbeat_live() if stepper_requested else True
             try:
                 current_snapshot = self.snapshot()
+                requested_motion_axes = tuple(axis for axis, requested in requested_axes.items() if requested)
+                current_snapshot, busy_messages = self._wait_motion_axes_ready(requested_motion_axes, current_snapshot)
                 current_motion = current_snapshot.get("motion", {})
                 current_rtthread = current_snapshot.get("rtthread", {})
             except Exception:
                 current_motion = {}
                 current_rtthread = {}
+                busy_messages = []
+
+            busy_axis_messages = {
+                message.partition(": ")[0]: message.partition(": ")[2] or message
+                for message in busy_messages
+            }
+            next_targets, safety_warnings = self._project_gimbal_targets_for_safety(
+                next_targets,
+                current_motion,
+                requested_axes,
+            )
+            warnings.extend(safety_warnings)
 
             stepper_message = "RT-Thread heartbeat stopped; restart AMP firmware or reboot board"
 
             def axis_faulted(axis: str) -> bool:
                 axis_state = current_motion.get(axis, {})
+                try:
+                    serial_last_error = int(axis_state.get("serial_last_error", 0) or 0)
+                except (TypeError, ValueError):
+                    serial_last_error = 0
+                if axis in {"pan", "tilt"} and serial_last_error == 4:
+                    return False
                 return bool(axis_state.get("fault", False))
 
             stepper_group = sum(1 for axis in ("turntable", "height") if requested_axes[axis]) > 1
@@ -2393,10 +2516,18 @@ class RtpaMotionBackend(MotionBackend):
                 errors.append(f"{axis}: {message}")
                 return True
 
+            def skip_busy(axis: str) -> bool:
+                message = busy_axis_messages.get(axis)
+                if not message:
+                    return False
+                results[axis] = {"ok": False, "state": "busy", "error": message}
+                errors.append(f"{axis}: {message}")
+                return True
+
             if requested_axes["height"] and not stepper_live:
                 results["height"] = {"ok": False, "error": stepper_message}
                 errors.append(f"height: {stepper_message}")
-            elif requested_axes["height"] and not skip_unavailable("height"):
+            elif requested_axes["height"] and not skip_unavailable("height") and not skip_busy("height"):
                 try:
                     if not skip_group_stepper_axis("height", 1):
                         self._clear_latched_stepper_fault("height", 1, current_motion.get("height", {}))
@@ -2410,7 +2541,7 @@ class RtpaMotionBackend(MotionBackend):
             if requested_axes["turntable"] and not stepper_live:
                 results["turntable"] = {"ok": False, "error": stepper_message}
                 errors.append(f"turntable: {stepper_message}")
-            elif requested_axes["turntable"] and not skip_unavailable("turntable"):
+            elif requested_axes["turntable"] and not skip_unavailable("turntable") and not skip_busy("turntable"):
                 try:
                     if not skip_group_stepper_axis("turntable", 0):
                         self._clear_latched_stepper_fault("turntable", 0, current_motion.get("turntable", {}))
@@ -2421,7 +2552,7 @@ class RtpaMotionBackend(MotionBackend):
                     results["turntable"] = {"ok": False, "error": error}
                     errors.append(f"turntable: {error}")
 
-            if requested_axes["pan"] and not skip_unavailable("pan"):
+            if requested_axes["pan"] and not skip_unavailable("pan") and not skip_busy("pan"):
                 try:
                     results["pan"] = self._dispatch_gimbal_axis(
                         0,
@@ -2434,7 +2565,7 @@ class RtpaMotionBackend(MotionBackend):
                     results["pan"] = {"ok": False, "error": error}
                     errors.append(f"pan: {error}")
 
-            if requested_axes["tilt"] and not skip_unavailable("tilt"):
+            if requested_axes["tilt"] and not skip_unavailable("tilt") and not skip_busy("tilt"):
                 try:
                     results["tilt"] = self._dispatch_gimbal_axis(
                         1,

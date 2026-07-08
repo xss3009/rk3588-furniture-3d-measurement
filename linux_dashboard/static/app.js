@@ -104,6 +104,8 @@ let activeModalResolve = null;
 let captureControlsBusy = false;
 let actionRequestBusy = false;
 let controlRequestBusy = false;
+let motionHardwareBusy = false;
+let motionHardwareBusyMessage = "";
 const uiEvents = [];
 const mshHistory = [];
 let mshHistoryIndex = 0;
@@ -667,6 +669,7 @@ function syncInputsFromDraft() {
 const ACTION_LABELS = {
   home: "全轴回零",
   "scan-4": "四角度采集",
+  "linkage-abort": "停止联动",
   "merge-ply": "生成 PLY",
   "measure-refresh": "刷新检测",
   "height-home": "高度回零",
@@ -700,11 +703,72 @@ function setActionFeedback(message, state = "idle") {
 }
 
 function updateMotionButtonsDisabled() {
-  const busy = Boolean(captureControlsBusy || actionRequestBusy || controlRequestBusy);
+  const requestBusy = Boolean(captureControlsBusy || actionRequestBusy || controlRequestBusy);
+  const busy = Boolean(requestBusy || motionHardwareBusy);
   document.body.classList.toggle("capture-busy", busy);
   document.querySelectorAll("button[data-action], #apply-control").forEach((button) => {
-    button.disabled = busy;
+    const action = button.dataset.action || (button.id === "apply-control" ? "apply-control" : "");
+    const waitsForHardware = motionHardwareBusy && !isActionAllowedWhileMotionBusy(action);
+    button.disabled = requestBusy;
+    if (waitsForHardware) {
+      button.title = `${motionHardwareBusyMessage}；点击后最多等待 500ms 自动下发`;
+    } else if (motionHardwareBusy) {
+      button.title = motionHardwareBusyMessage;
+    } else {
+      button.removeAttribute("title");
+    }
   });
+}
+
+function axisIsBusy(axis) {
+  return Boolean(axis?.is_moving || axis?.moving || axis?.homing);
+}
+
+function axisBusyText(name, axis) {
+  if (axis?.homing) return `${name}正在回零`;
+  if (axis?.is_moving || axis?.moving) return `${name}正在运动`;
+  return "";
+}
+
+function linkageIsBusy(linkage) {
+  if (!linkage || typeof linkage !== "object") return false;
+  if (linkage.busy) return true;
+  const raw = linkage.task_state ?? linkage.state;
+  const stateId = Number(raw);
+  if (Number.isFinite(stateId) && stateId >= 1 && stateId <= 7) return true;
+  const state = String(raw || "").toLowerCase();
+  return ["precheck", "safety_correct", "move_to_pose", "wait_stable", "capture_ready", "wait_capture_done", "next_step"].includes(state);
+}
+
+function isActionAllowedWhileMotionBusy(action) {
+  return ["linkage-abort", "measure-refresh", "merge-ply"].includes(action);
+}
+
+function updateMotionReadiness(data) {
+  const motion = data?.motion || {};
+  const linkage = data?.linkage || {};
+  const axes = [
+    ["转盘", motion.turntable],
+    ["高度轴", getHeightAxis(motion)],
+    ["云台 Pan", motion.pan],
+    ["云台 Tilt", motion.tilt],
+  ];
+  const busyAxis = axes.find(([, axis]) => axisIsBusy(axis));
+  if (busyAxis) {
+    motionHardwareBusy = true;
+    motionHardwareBusyMessage = `${axisBusyText(busyAxis[0], busyAxis[1])}，请等待停止后再下发普通运动命令`;
+  } else if (linkageIsBusy(linkage)) {
+    motionHardwareBusy = true;
+    motionHardwareBusyMessage = "RT 联动任务运行中，普通运动命令已阻断";
+  } else {
+    motionHardwareBusy = false;
+    motionHardwareBusyMessage = "";
+  }
+  document.body.classList.toggle("motion-hardware-busy", motionHardwareBusy);
+  updateMotionButtonsDisabled();
+  if (motionHardwareBusy && !actionRequestBusy && !controlRequestBusy) {
+    setActionFeedback(motionHardwareBusyMessage, "busy");
+  }
 }
 
 function setCaptureControlsBusy(busy) {
@@ -1122,8 +1186,11 @@ async function postMshCommand(command, confirmToken = "", echoCommand = true) {
       return;
     }
 
-    if (result.output) {
-      appendMshOutput(result.output);
+    const outputText = result.output ?? result.stdout ?? result.stderr ?? result.text ?? result.log ?? "";
+    if (outputText) {
+      appendMshOutput(outputText);
+    } else if (result.ok !== false) {
+      appendMshOutput("命令完成，无文本输出。", "ok");
     }
     if (result.truncated) {
       appendMshOutput("输出已截断。", "error");
@@ -2100,6 +2167,7 @@ function renderControl(data) {
 
   const motion = data.motion || {};
   const heightAxis = getHeightAxis(motion);
+  updateMotionReadiness(data);
 
   if (!controlDraft.dirty) {
     const fillPair = (rangeId, valueId, axis, fallback) => {
