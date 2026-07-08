@@ -2,6 +2,8 @@
 
 本仓库是比赛上传用可复现 overlay 代码仓，不是完整 RK3588 SDK。仓库同时保留便于阅读的分组目录，以及可覆盖回完整 SDK 的 `sdk_overlay/` 相对路径目录。
 
+完整 SDK 按野火/鲁班猫官方 `LubanCat/manifests` 仓库获取，本作品开发基线使用 `lubancat_linux_generic.xml`，本机 SDK 当前解析到 `lubancat_linux/lubancat_linux_generic_20260114.xml`。具体复现步骤见 `REPRODUCE_WITH_OFFICIAL_SDK.md`。
+
 ## 已抽取内容
 
 | 目标目录 | 来源 | 说明 |

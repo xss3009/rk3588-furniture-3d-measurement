@@ -6,6 +6,12 @@
 
 RT-Thread 运行在独立实时核上，负责 CAN 闭环步进电机、线轨、转盘、二轴串口总线云台、上电回零、故障恢复、联动调度和低位防撞约束。Linux 端负责网页控制中心、ASUS Xtion Pro Live RGB-D 相机采集、Open3D 点云处理、RKNN 前景识别/分割、RGA 图像预处理、尺寸测量和结果展示。
 
+## 开源范围与 SDK 依赖
+
+本仓库开源本作品自有源码、配置、测试、文档和可复现 SDK overlay，不重新分发完整野火/鲁班猫 RK3588 Generic SDK、rootfs、交叉工具链、固件镜像或构建产物。
+
+完整 SDK 属于第三方上游依赖，请按野火/鲁班猫官方 `LubanCat/manifests` 仓库获取。本作品开发基线使用 `lubancat_linux_generic.xml`，当前本机 SDK manifest 解析到 `lubancat_linux/lubancat_linux_generic_20260114.xml`。详细获取和覆盖复现步骤见 `REPRODUCE_WITH_OFFICIAL_SDK.md`。
+
 ## 目录结构
 
 | 目录 | 内容 |
@@ -42,7 +48,7 @@ RT-Thread 运行在独立实时核上，负责 CAN 闭环步进电机、线轨�
 
 ## 复现构建方式
 
-1. 准备与作品开发时一致的 RK3588 Generic SDK。
+1. 按 `REPRODUCE_WITH_OFFICIAL_SDK.md` 准备野火/鲁班猫 RK3588 Generic SDK。
 2. 将本仓库 `sdk_overlay/` 下的内容覆盖到 SDK 根目录。
 3. 进入 SDK 中的 `rtos/bsp/rockchip/rk3588-64`。
 4. 使用原 SDK 的 RT-Thread/SCons/交叉编译环境构建。
