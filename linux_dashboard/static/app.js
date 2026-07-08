@@ -1,0 +1,2294 @@
+const $ = (id) => document.getElementById(id);
+const API_ROOT = window.location.protocol === "file:" ? "" : "";
+const IS_FILE_PREVIEW = window.location.protocol === "file:";
+const PREVIEW_RGB = "./assets/contest-logo-transparent.png";
+const PREVIEW_POINTCLOUD = "./assets/contest-logo-transparent.png";
+const MSH_HISTORY_STORAGE_KEY = "rtpa.msh.history";
+const MSH_READY_TEXT = "共享内存 MSH / 串口日志镜像已就绪。\n串口 uart3 控制台保留，网页同步显示共享内存命令结果和 RT console 日志镜像。\n";
+const MSH_SCROLL_BOTTOM_EPSILON = 24;
+const PAN_MIN_DEG = -180;
+const PAN_MAX_DEG = 180;
+const TILT_MIN_DEG = -180;
+const TILT_MAX_DEG = 180;
+const HEIGHT_MIN_MM = 0;
+const HEIGHT_MAX_MM = 399;
+
+document.body.classList.toggle("file-preview", IS_FILE_PREVIEW);
+
+const previewStatus = {
+  time: "--",
+  host: "static-preview",
+  ips: ["打开 http://192.168.137.20:8088 可查看实时数据"],
+  uptime_s: 0,
+  thermal: { littlecore: 35.2, gpu: 35.0, npu: 34.8 },
+  memory: { MemTotal: 16309248, MemAvailable: 14126080 },
+  system: {
+    cpu: {
+      usage_percent: 0,
+      freq_khz: {},
+    },
+    loadavg: { "1m": 0, "5m": 0, "15m": 0 },
+    peripherals: {
+      gpu: { available: false, load_percent: null, driver_load_percent: null, cur_freq_hz: null, governor: "", active: false, users: [] },
+      npu: { available: false, load_percent: null, driver_load_percent: null, cur_freq_hz: null, governor: "", active: false, users: [] },
+    },
+  },
+  rtthread: {
+    amp: "mock-fallback",
+    shared_memory: "preview only",
+    stepper_abi: "mock",
+    gimbal_abi: "mock",
+    runtime: {
+      available: false,
+      heartbeat: 0,
+      cpu_usage_percent: null,
+      cpu_idle_percent: null,
+      thread_count: 0,
+      heap_usage_percent: null,
+      uptime_s: 0,
+      tick_hz: 0,
+      boot_count: 0,
+    },
+  },
+  motion: {
+    turntable: { target: 0, actual: 0, error: 0, unit: "deg", enabled: false, moving: false, fault: false },
+    height: { target: 0, actual: 0, error: 0, unit: "mm", enabled: false, moving: false, fault: false },
+    pan: { target: 0, actual: 0, error: 0, unit: "deg", enabled: false, moving: false, fault: false },
+    tilt: { target: 0, actual: 0, error: 0, unit: "deg", enabled: false, moving: false, fault: false },
+  },
+  vision: {
+    camera: "Xtion Pro Live",
+    rgb_mode: "cpp-rga-mpp 640x480@30",
+    depth_mode: "深度画面 (Depth) 640 × 480@30fps",
+    media: {
+      rgb: { url: PREVIEW_RGB, exists: true, mtime: "--", size_bytes: 0 },
+      depth: { url: PREVIEW_POINTCLOUD, exists: true, mtime: "--", size_bytes: 0 },
+      pointcloud: { url: PREVIEW_POINTCLOUD, exists: true, mtime: "--", size_bytes: 0 },
+    },
+    measurement: {
+      points_raw: 0,
+      points_filtered: 0,
+      size_mm: [0, 0, 0],
+      warp_mm: 0,
+      crop_rule: "full-frame point cloud AABB; foreground segmentation pending",
+    },
+    capture: {
+      busy: false,
+      state: "idle",
+      step: "",
+      angle_deg: null,
+      session_dir: "",
+      error: "",
+    },
+    roi: {
+      visible: false,
+      source: "preview",
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0,
+      image_width: 0,
+      image_height: 0,
+      confidence: 0,
+    },
+  },
+  events: [
+    { time: "--", level: "warn", message: "静态预览 / mock-fallback：真实状态请使用板端 8088 服务" },
+  ],
+};
+
+let latestStatus = previewStatus;
+let latestResults = { ok: true, count: 0, ready_count: 0, root: "", results: [], updated_at: "--" };
+let activePlyViewer = null;
+let activeModalResolve = null;
+let captureControlsBusy = false;
+let actionRequestBusy = false;
+let controlRequestBusy = false;
+const uiEvents = [];
+const mshHistory = [];
+let mshHistoryIndex = 0;
+let mshHistoryDraft = "";
+let lastMshConsoleSeq = 0;
+let mshAutoFollow = true;
+let mshUnreadWhilePinned = false;
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function eventTimeNow() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+function rememberUiEvent(message, level = "info") {
+  uiEvents.unshift({ time: eventTimeNow(), level, message });
+  renderEvents(latestStatus?.events || []);
+}
+
+function fmt(value, digits = 1) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "--";
+  return n.toFixed(digits);
+}
+
+function fmtPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "--";
+  return `${n.toFixed(1)}%`;
+}
+
+function fmtRuntimePercent(value) {
+  if (value === null || value === undefined) return "--";
+  return fmtPercent(value);
+}
+
+function fmtBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+function fmtNpuLoad(npu) {
+  if (!npu || !npu.available) return "--";
+  if (npu.active === false) return "空闲";
+  return fmtPercent(npu.load_percent);
+}
+
+function fmtSocTemp(thermal) {
+  const values = [thermal?.littlecore, thermal?.gpu, thermal?.npu]
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value));
+  if (!values.length) return "--";
+  return `${Math.max(...values).toFixed(1)} °C`;
+}
+
+function fmtFreqKHz(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)} GHz`;
+  return `${Math.round(n / 1000)} MHz`;
+}
+
+function fmtFreqHz(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  if (n >= 1000000000) return `${(n / 1000000000).toFixed(2)} GHz`;
+  return `${Math.round(n / 1000000)} MHz`;
+}
+
+function fmtCpuFreq(freqs) {
+  if (!freqs || typeof freqs !== "object") return "--";
+  const values = Object.entries(freqs)
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([policy, value]) => `${policy.replace("policy", "P")}:${fmtFreqKHz(value)}`);
+  return values.length ? values.join(" / ") : "--";
+}
+
+function setText(id, value) {
+  const el = $(id);
+  if (el) el.textContent = value ?? "--";
+}
+
+function setGaugeValue(id, value, max = 100) {
+  const el = $(id);
+  const ring = el?.closest(".gauge-ring");
+  const n = Number(value);
+  if (!ring) return;
+  const pct = Number.isFinite(n) ? Math.max(0, Math.min(1, n / max)) : 0;
+  ring.style.setProperty("--gauge-value", `${(pct * 0.78).toFixed(3)}turn`);
+}
+
+function getHeightAxis(motion) {
+  return motion.height || motion.linear || {};
+}
+
+function axisHasFault(axis) {
+  return Boolean(axis?.fault)
+    || Number(axis?.last_result || 0) !== 0
+    || Number(axis?.last_error || 0) !== 0;
+}
+
+function axisHasWarning(axis, state) {
+  const status = String(axis?.status || axis?.state || "").toLowerCase();
+  return Boolean(axis?.warning || axis?.warn)
+    || status.includes("warn")
+    || state === "disabled";
+}
+
+function backendLabel(data) {
+  if (IS_FILE_PREVIEW) return "静态预览";
+  const amp = data?.rtthread?.amp || "unknown";
+  if (amp === "rtpa-live") return "真实 ABI";
+  if (amp === "mock-fallback") return "mock-fallback";
+  if (amp === "rtpa-error") return "ABI 异常";
+  return amp;
+}
+
+function isFallbackStatus(data) {
+  const amp = data?.rtthread?.amp || "";
+  return IS_FILE_PREVIEW || amp === "mock-fallback" || amp === "rtpa-error" || amp === "mock";
+}
+
+function axisState(axis) {
+  return axisHasFault(axis) ? "fault" : axis?.moving ? "moving" : axis?.enabled ? "ready" : "disabled";
+}
+
+function axisSeverity(axis, state) {
+  if (state === "fault") return "fault";
+  return axisHasWarning(axis, state) ? "warning" : "normal";
+}
+
+function axisValue(axis, key = "actual", fallback = 0) {
+  const n = Number(axis?.[key]);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clampPct(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, n));
+}
+
+function axisTransportMeta(axis, transport) {
+  const isSerial = transport === "serial" || axis?.backend === "linux-serial";
+  if (isSerial && axis?.estop) {
+    const id = axis?.servo_id ?? axis?.serial_id ?? axis?.id;
+    return {
+      errorLabel: "急停",
+      idLabel: "串口ID",
+      errorText: "触发",
+      idText: id === undefined || id === null || id === "" ? "--" : escapeHtml(id),
+    };
+  }
+  const error = isSerial
+    ? Number(axis?.serial_error_count ?? axis?.serial_errors ?? axis?.error_count)
+    : Number(axis?.can_error_count ?? axis?.can_errors);
+  const id = isSerial
+    ? (axis?.servo_id ?? axis?.serial_id ?? axis?.id)
+    : (axis?.node_id ?? axis?.node ?? axis?.can_id ?? axis?.id);
+  return {
+    errorLabel: isSerial ? "串口错误" : "CAN错误",
+    idLabel: isSerial ? "串口ID" : "节点",
+    errorText: Number.isFinite(error) ? String(error) : "--",
+    idText: id === undefined || id === null || id === "" ? "--" : escapeHtml(id),
+  };
+}
+
+function motionAxisTile(name, axis, transport = "can") {
+  const state = axisState(axis);
+  const severity = axisSeverity(axis, state);
+  const actual = axisValue(axis, "actual");
+  const target = axisValue(axis, "target");
+  const unit = axis?.unit || "";
+  const transportMeta = axisTransportMeta(axis, transport);
+  return `
+    <article class="motion-axis-card motion-axis-${state} motion-axis-${severity}">
+      <div class="motion-axis-card-head">
+        <strong>${escapeHtml(name)}</strong>
+        <span>${state}</span>
+      </div>
+      <dl class="motion-axis-kv">
+        <div><dt>实际</dt><dd>${fmt(actual, 2)} ${escapeHtml(unit)}</dd></div>
+        <div><dt>目标</dt><dd>${fmt(target, 2)} ${escapeHtml(unit)}</dd></div>
+        <div><dt>${transportMeta.errorLabel}</dt><dd>${escapeHtml(transportMeta.errorText)}</dd></div>
+        <div><dt>${transportMeta.idLabel}</dt><dd>${transportMeta.idText}</dd></div>
+      </dl>
+    </article>
+  `;
+}
+
+function renderMotionTwin(motion) {
+  const heightAxis = getHeightAxis(motion);
+  const turntable = motion.turntable || {};
+  const pan = motion.pan || {};
+  const tilt = motion.tilt || {};
+  const twinState = [turntable, heightAxis, pan, tilt].some(axisHasFault) ? "fault" : "normal";
+
+  return `
+    <div class="motion-text-status" data-motion-state="${twinState}">
+      ${motionAxisTile("转盘", turntable)}
+      ${motionAxisTile("高度轴", heightAxis)}
+      ${motionAxisTile("云台 Pan", pan, "serial")}
+      ${motionAxisTile("云台 Tilt", tilt, "serial")}
+    </div>
+  `;
+}
+
+function clampNumber(value, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function axisDraft(axis, min = -Infinity, max = Infinity) {
+  const next = Number(axis?.draft ?? axis?.target ?? axis?.actual ?? 0);
+  if (!Number.isFinite(next)) return 0;
+  return Math.min(max, Math.max(min, next));
+}
+
+function bindPair(rangeId, valueId, axis = "") {
+  const range = $(rangeId);
+  const value = $(valueId);
+  if (!range || !value) return;
+  const syncFromRange = () => {
+    value.value = range.value;
+    markControlDirty(axis);
+    scheduleRealtimeSend();
+  };
+  const syncFromValue = () => {
+    const next = clampNumber(value.value, Number(value.min), Number(value.max));
+    value.value = String(next);
+    range.value = String(next);
+    markControlDirty(axis);
+    scheduleRealtimeSend();
+  };
+  range.addEventListener("input", syncFromRange);
+  value.addEventListener("input", syncFromValue);
+}
+
+function setMode(nextMode) {
+  const mode = nextMode === "settings" ? "settings" : nextMode === "results" ? "results" : "status";
+  const showWorkbench = mode === "status";
+  const statusShell = $("status-shell");
+  const mshShell = $("msh-shell");
+  const settingsShell = $("settings-shell");
+  const resultsShell = $("results-shell");
+  if (statusShell) {
+    statusShell.classList.toggle("is-hidden", !showWorkbench);
+    statusShell.setAttribute("aria-hidden", String(!showWorkbench));
+  }
+  if (mshShell) {
+    mshShell.classList.toggle("is-hidden", !showWorkbench);
+    mshShell.setAttribute("aria-hidden", String(!showWorkbench));
+  }
+  if (settingsShell) {
+    settingsShell.classList.toggle("is-hidden", mode !== "settings");
+    settingsShell.setAttribute("aria-hidden", String(mode !== "settings"));
+  }
+  if (resultsShell) {
+    resultsShell.classList.toggle("is-hidden", mode !== "results");
+    resultsShell.setAttribute("aria-hidden", String(mode !== "results"));
+  }
+  document.querySelectorAll(".mode-tabs [data-mode]").forEach((button) => {
+    const active = button.dataset.mode === mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-current", active ? "page" : "false");
+  });
+  if (window.location.hash !== `#${mode}`) {
+    window.history.replaceState(null, "", `#${mode}`);
+  }
+  if (mode === "settings") {
+    focusSettingsPanel();
+  }
+  if (mode === "results") {
+    focusResultsPanel();
+    refreshResults();
+  }
+  refresh();
+}
+
+function initialMode() {
+  const hash = window.location.hash.replace("#", "");
+  return ["settings", "results"].includes(hash) ? hash : "status";
+}
+
+function focusMotionControlPanel() {
+  const panel = $("motion-control-panel");
+  if (!panel) return;
+  panel.classList.add("is-targeted");
+  window.requestAnimationFrame(() => {
+    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  });
+  window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
+}
+
+function focusSettingsPanel() {
+  const panel = $("settings-shell");
+  if (!panel) return;
+  panel.classList.add("is-targeted");
+  window.requestAnimationFrame(() => {
+    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  });
+  window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
+}
+
+function focusResultsPanel() {
+  const panel = $("results-shell");
+  if (!panel) return;
+  panel.classList.add("is-targeted");
+  window.requestAnimationFrame(() => {
+    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  });
+  window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
+}
+
+function focusMshPanel() {
+  const panel = $("msh-shell");
+  if (!panel) return;
+  panel.classList.add("is-targeted");
+  window.requestAnimationFrame(() => {
+    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    $("msh-command")?.focus();
+  });
+  window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
+}
+
+const controlDraft = {
+  pan: 0,
+  tilt: 0,
+  turntable: 0,
+  height: 120,
+  dirty: false,
+  dirtyAxes: new Set(),
+};
+
+const controlDebounce = {
+  timer: null,
+  delayMs: 450,
+};
+
+let visionMode = "rgb";
+let lastVisionSrc = { rgb: "", depth: "" };
+let latestVisionRoiHidden = true;
+const THEME_KEY = "rtpa.dashboard.theme";
+const BACKGROUND_KEY = "rtpa.dashboard.background";
+const SCALE_KEY = "rtpa.dashboard.scale";
+const THEME_PRESETS = {
+  cyan: { label: "青绿", accent: "#34d9cf", glow: "#34d9cf" },
+  amber: { label: "琥珀", accent: "#f6b35b", glow: "#f6b35b" },
+  lime: { label: "荧绿", accent: "#b4e95f", glow: "#b4e95f" },
+  violet: { label: "紫蓝", accent: "#8d9cff", glow: "#8d9cff" },
+};
+const BACKGROUND_PRESETS = {
+  default: {
+    label: "深黑",
+    bg: "#070a0d",
+    bg2: "#0b1116",
+    panel: "#10171d",
+    panel2: "#131d24",
+    line: "#22313c",
+    lineSoft: "#18232d",
+  },
+  blueprint: {
+    label: "墨蓝",
+    bg: "#050c14",
+    bg2: "#071725",
+    panel: "#0d1a25",
+    panel2: "#102332",
+    line: "#22394a",
+    lineSoft: "#162a38",
+  },
+  graphite: {
+    label: "石墨",
+    bg: "#08090b",
+    bg2: "#101215",
+    panel: "#15181c",
+    panel2: "#1a1e23",
+    line: "#2b323a",
+    lineSoft: "#20262d",
+  },
+  teal: {
+    label: "暗青",
+    bg: "#06100f",
+    bg2: "#0a1715",
+    panel: "#0e1c1a",
+    panel2: "#112522",
+    line: "#25413d",
+    lineSoft: "#19302d",
+  },
+};
+const SCALE_PRESETS = [1, 1.25, 1.5, 1.75, 2];
+const MIN_SCALE = 1;
+const MAX_SCALE = 10;
+const SCALE_STEP = 0.01;
+
+const settingsState = {
+  theme: "cyan",
+  background: "default",
+  scale: 1,
+};
+
+function markControlDirty(axis = "") {
+  controlDraft.dirty = true;
+  if (axis) {
+    controlDraft.dirtyAxes.add(axis);
+  }
+}
+
+function markControlClean() {
+  controlDraft.dirty = false;
+  controlDraft.dirtyAxes.clear();
+}
+
+function applyTheme(themeKey) {
+  const theme = THEME_PRESETS[themeKey] || THEME_PRESETS.cyan;
+  settingsState.theme = themeKey in THEME_PRESETS ? themeKey : "cyan";
+  document.documentElement.style.setProperty("--accent", theme.accent);
+  document.documentElement.style.setProperty("--accent-glow", theme.glow);
+  document.documentElement.dataset.theme = settingsState.theme;
+  localStorage.setItem(THEME_KEY, settingsState.theme);
+  document.querySelectorAll(".theme-option").forEach((button) => {
+    const active = button.dataset.theme === settingsState.theme;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  setText("active-theme-label", theme.label);
+}
+
+function applyBackground(backgroundKey) {
+  const background = BACKGROUND_PRESETS[backgroundKey] || BACKGROUND_PRESETS.default;
+  settingsState.background = backgroundKey in BACKGROUND_PRESETS ? backgroundKey : "default";
+  document.documentElement.style.setProperty("--bg", background.bg);
+  document.documentElement.style.setProperty("--bg-2", background.bg2);
+  document.documentElement.style.setProperty("--panel", background.panel);
+  document.documentElement.style.setProperty("--panel-2", background.panel2);
+  document.documentElement.style.setProperty("--line", background.line);
+  document.documentElement.style.setProperty("--line-soft", background.lineSoft);
+  document.documentElement.dataset.background = settingsState.background;
+  localStorage.setItem(BACKGROUND_KEY, settingsState.background);
+  document.querySelectorAll(".background-option").forEach((button) => {
+    const active = button.dataset.background === settingsState.background;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  setText("active-background-label", background.label);
+}
+
+function normalizeScale(rawScale) {
+  let next = Number(rawScale);
+  if (!Number.isFinite(next)) return 1;
+  if (next > MAX_SCALE) next /= 100;
+  next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
+  return Number((Math.round(next / SCALE_STEP) * SCALE_STEP).toFixed(2));
+}
+
+function updateScaleSliderPreview(scale, show = false) {
+  const slider = $("scale-slider");
+  const bubble = $("scale-slider-bubble");
+  if (!slider || !bubble) return;
+
+  const next = normalizeScale(scale);
+  const percent = Math.round(next * 100);
+  const min = Number(slider.min || 100);
+  const max = Number(slider.max || 1000);
+  const ratio = max > min ? (percent - min) / (max - min) : 0;
+  const clampedRatio = Math.min(1, Math.max(0, ratio));
+  slider.value = String(percent);
+  bubble.textContent = `${percent}%`;
+  bubble.style.setProperty("--scale-slider-left", `${(clampedRatio * 100).toFixed(2)}%`);
+  bubble.parentElement?.classList.toggle("is-previewing", show);
+}
+
+function hideScaleSliderPreview() {
+  $("scale-slider-bubble")?.parentElement?.classList.remove("is-previewing");
+}
+
+function applyScale(scale) {
+  const next = normalizeScale(scale);
+  settingsState.scale = next;
+  document.documentElement.style.setProperty("--ui-scale", String(next));
+  document.body.style.zoom = String(next);
+  localStorage.setItem(SCALE_KEY, String(next));
+  updateScaleSliderPreview(next);
+  document.querySelectorAll(".scale-option").forEach((button) => {
+    const active = Number(button.dataset.scale) === next;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  setText("active-scale-label", `${Math.round(next * 100)}%`);
+}
+
+function loadSettings() {
+  const theme = localStorage.getItem(THEME_KEY) || "cyan";
+  const background = localStorage.getItem(BACKGROUND_KEY) || "default";
+  const scale = Number(localStorage.getItem(SCALE_KEY) || "1");
+  applyTheme(theme);
+  applyBackground(background);
+  applyScale(scale);
+}
+
+function clearRealtimeTimer() {
+  if (controlDebounce.timer) {
+    clearTimeout(controlDebounce.timer);
+    controlDebounce.timer = null;
+  }
+}
+
+function scheduleRealtimeSend() {
+  const realtime = $("realtime-follow");
+  if (!realtime || !realtime.checked || IS_FILE_PREVIEW) return;
+
+  clearRealtimeTimer();
+  controlDebounce.timer = setTimeout(async () => {
+    controlDebounce.timer = null;
+    if (controlDraft.dirty) {
+      await postControl();
+    }
+  }, controlDebounce.delayMs);
+}
+
+function syncDraftFromInputs() {
+  const pan = $("pan-value");
+  const tilt = $("tilt-value");
+  const turntable = $("turntable-value");
+  const height = $("height-value");
+  if (pan) controlDraft.pan = clampNumber(pan.value, PAN_MIN_DEG, PAN_MAX_DEG);
+  if (tilt) controlDraft.tilt = clampNumber(tilt.value, TILT_MIN_DEG, TILT_MAX_DEG);
+  if (turntable) controlDraft.turntable = clampNumber(turntable.value, 0, 360);
+  if (height) controlDraft.height = clampNumber(height.value, HEIGHT_MIN_MM, HEIGHT_MAX_MM);
+}
+
+function syncInputsFromDraft() {
+  const pairs = [
+    ["pan-angle", "pan-value", controlDraft.pan, PAN_MIN_DEG, PAN_MAX_DEG],
+    ["tilt-angle", "tilt-value", controlDraft.tilt, TILT_MIN_DEG, TILT_MAX_DEG],
+    ["turntable-angle", "turntable-value", controlDraft.turntable, 0, 360],
+    ["height-mm", "height-value", controlDraft.height, HEIGHT_MIN_MM, HEIGHT_MAX_MM],
+  ];
+  for (const [rangeId, valueId, raw, min, max] of pairs) {
+    const range = $(rangeId);
+    const value = $(valueId);
+    if (!range || !value) continue;
+    const next = clampNumber(raw, min, max);
+    range.value = String(next);
+    value.value = String(next);
+  }
+}
+
+const ACTION_LABELS = {
+  home: "全轴回零",
+  "scan-4": "四角度采集",
+  "merge-ply": "生成 PLY",
+  "measure-refresh": "刷新检测",
+  "height-home": "高度回零",
+  "height-up-50": "高度上升50mm",
+  "height-down-50": "高度下降50mm",
+  "height-up-25": "高度上升25mm",
+  "height-down-25": "高度下降25mm",
+  "turntable-zero": "转盘清零",
+  "turntable-rel--45": "转盘 -45°",
+  "turntable-rel-45": "转盘 +45°",
+  "turntable-rel--90": "转盘 -90°",
+  "turntable-rel-90": "转盘 +90°",
+  "gimbal--60": "云台 Pan -60°",
+  "gimbal-0": "云台 Pan 0°",
+  "gimbal-60": "云台 Pan +60°",
+  "tilt--60": "云台 Tilt -60°",
+  "tilt-0": "云台 Tilt 0°",
+  "tilt-60": "云台 Tilt +60°",
+  "apply-control": "发送当前值",
+};
+
+function actionLabel(action) {
+  return ACTION_LABELS[action] || action || "操作";
+}
+
+function setActionFeedback(message, state = "idle") {
+  const target = $("action-feedback");
+  if (!target) return;
+  target.textContent = message;
+  target.dataset.state = state;
+}
+
+function updateMotionButtonsDisabled() {
+  const busy = Boolean(captureControlsBusy || actionRequestBusy || controlRequestBusy);
+  document.body.classList.toggle("capture-busy", busy);
+  document.querySelectorAll("button[data-action], #apply-control").forEach((button) => {
+    button.disabled = busy;
+  });
+}
+
+function setCaptureControlsBusy(busy) {
+  captureControlsBusy = Boolean(busy);
+  updateMotionButtonsDisabled();
+}
+
+function setActionRequestBusy(busy) {
+  actionRequestBusy = Boolean(busy);
+  updateMotionButtonsDisabled();
+}
+
+function setControlRequestBusy(busy) {
+  controlRequestBusy = Boolean(busy);
+  updateMotionButtonsDisabled();
+}
+
+function captureStatusMessage(capture) {
+  const state = String(capture?.state || "idle");
+  const step = String(capture?.step || "");
+  const angle = Number(capture?.angle_deg);
+  if (capture?.busy) {
+    const angleText = Number.isFinite(angle) ? ` ${angle.toFixed(0)}°` : "";
+    if (step === "software-zero") return "四角度采集：转盘软件清零中";
+    if (step === "move-turntable") return `四角度采集：转盘移动到${angleText}`;
+    if (step === "capture") return `四角度采集：采集中${angleText}`;
+    if (step === "merge") return "四角度采集：点云合成中";
+    return "四角度采集：执行中";
+  }
+  if (state === "complete") return "四角度采集：已完成";
+  if (state === "error") return `四角度采集：执行失败 - ${capture?.error || "unknown error"}`;
+  return "";
+}
+
+function renderCaptureStatus(data) {
+  const capture = data.vision?.capture || previewStatus.vision.capture || {};
+  setCaptureControlsBusy(Boolean(capture.busy));
+  const message = captureStatusMessage(capture);
+  if (!message) return;
+  setActionFeedback(message, capture.state === "error" ? "error" : (capture.busy ? "busy" : "ok"));
+}
+
+function actionResultMessage(action, result) {
+  if (!result) return `${actionLabel(action)}：无返回`;
+  if (result.partial_ok || actionHasPartialResult(result)) {
+    return `${actionLabel(action)}：部分执行，详情见事件记录`;
+  }
+  if (result.ok === false) {
+    return `${actionLabel(action)}：执行失败，详情见事件记录`;
+  }
+  if (Array.isArray(result.warnings) && result.warnings.length) {
+    return `${actionLabel(action)}：部分跳过，详情见事件记录`;
+  }
+  return `${actionLabel(action)}：已下发`;
+}
+
+function actionErrorDetail(result) {
+  if (!result) return "无返回";
+  if (Array.isArray(result.errors) && result.errors.length) return result.errors.join("；");
+  if (Array.isArray(result.warnings) && result.warnings.length) return result.warnings.join("；");
+  if (result.error) return String(result.error);
+  const failed = Object.entries(result.results || {})
+    .filter(([, item]) => item && item.ok === false)
+    .map(([axis, item]) => `${axis}: ${item.error || "failed"}`);
+  return failed.length ? failed.join("；") : "执行失败";
+}
+
+function actionHasPartialResult(result) {
+  const items = Object.values(result?.results || {});
+  const hasSuccess = items.some((item) => item && item.ok !== false);
+  const hasFailure = items.some((item) => item && item.ok === false);
+  return hasSuccess && hasFailure;
+}
+
+function successfulAxesFromResult(result) {
+  if (Array.isArray(result?.successful_axes)) return result.successful_axes;
+  return Object.entries(result?.results || {})
+    .filter(([, item]) => item && item.ok === true && !item.skipped)
+    .map(([axis]) => axis);
+}
+
+function actionSuccessDetail(result) {
+  const axes = successfulAxesFromResult(result);
+  return axes.length ? `已执行：${axes.join(", ")}` : "已有轴执行成功";
+}
+
+function actionResultState(result) {
+  if (result?.partial_ok || actionHasPartialResult(result)) return "warn";
+  if (!result || result.ok === false) return "error";
+  if (Array.isArray(result.warnings) && result.warnings.length) return "warn";
+  return "ok";
+}
+
+function actionResultEvent(label, result) {
+  const detail = actionErrorDetail(result);
+  if (result?.partial_ok || actionHasPartialResult(result)) return `${label}：部分执行 - ${actionSuccessDetail(result)}；失败：${detail}`;
+  if (!result || result.ok === false) return `${label}：执行失败 - ${detail}`;
+  if (Array.isArray(result.warnings) && result.warnings.length) return `${label}：部分跳过 - ${detail}`;
+  return `${label}：已下发`;
+}
+
+function axisIsFaulted(axis) {
+  return Boolean(latestStatus?.motion?.[axis]?.fault);
+}
+
+function buildControlPayload() {
+  const values = {
+    pan: controlDraft.pan,
+    tilt: controlDraft.tilt,
+    turntable: controlDraft.turntable,
+    height: controlDraft.height,
+  };
+  const payload = {};
+  controlDraft.dirtyAxes.forEach((axis) => {
+    if (Object.prototype.hasOwnProperty.call(values, axis)) {
+      payload[axis] = values[axis];
+    }
+  });
+  return payload;
+}
+
+function markSuccessfulControlAxesClean(result) {
+  const axes = successfulAxesFromResult(result);
+  axes.forEach((axis) => controlDraft.dirtyAxes.delete(axis));
+  if (!controlDraft.dirtyAxes.size) {
+    controlDraft.dirty = false;
+  }
+}
+
+async function postJson(path, payload, timeoutMs = 45000) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function highlightTerminalToken(token, kind = "info") {
+  const raw = String(token ?? "");
+  const text = raw.trim();
+  if (!text) return "";
+  if (kind === "command") return "term-command";
+  if (kind === "error") return "term-error";
+
+  const normalized = text
+    .replace(/^[^\w+\-.]+|[^\w+\-.]+$/g, "")
+    .toLowerCase();
+
+  if (
+    /^(err|error|failed|fail|failure|fault|timeout|stopped|rejected|protect|wrong|unavailable)$/.test(normalized)
+    || /失败|错误|故障|急停|无应答|超时|阻断|异常/.test(text)
+  ) {
+    return "term-error";
+  }
+  if (
+    /^(warn|warning|fallback|retry|retries|recover|recovering|skipped|ignored|busy|partial|latched|probe)$/.test(normalized)
+    || /警告|重试|跳过|等待|部分|忽略|正忙|未完成/.test(text)
+  ) {
+    return "term-warn";
+  }
+  if (
+    /^(ok|done|success|successful|online|normal|applied|started|complete|completed|ready|live)$/.test(normalized)
+    || /成功|完成|已下发|正常|在线|就绪|启动/.test(text)
+  ) {
+    return "term-ok";
+  }
+  if (
+    /^(turntable|height|linear|pan|tilt|gimbal|mks\d*|can|canfd|uart\d*|gpio\w*|rt-thread|rtthread)$/.test(normalized)
+    || /转盘|高度|线轨|云台|舵机/.test(text)
+  ) {
+    return "term-axis";
+  }
+  if (
+    /^[a-z_][\w.-]*=/i.test(text)
+    || /^0x[0-9a-f]+$/i.test(normalized)
+    || /^-?\d+(\.\d+)?(mm|deg|mdeg|um|ms|s|%)?$/i.test(normalized)
+  ) {
+    return "term-key";
+  }
+  if (/^(msh|rtpa_[\w_]+|mks_[\w_]+|gimbal_[\w_]+)$/.test(normalized)) {
+    return "term-command";
+  }
+  return "";
+}
+
+function appendHighlightedTerminalText(container, text, kind = "info") {
+  const fragment = document.createDocumentFragment();
+  String(text ?? "").split(/(\s+)/).forEach((part) => {
+    if (!part) return;
+    if (/^\s+$/.test(part)) {
+      fragment.appendChild(document.createTextNode(part));
+      return;
+    }
+    const className = highlightTerminalToken(part, kind);
+    if (!className) {
+      fragment.appendChild(document.createTextNode(part));
+      return;
+    }
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = part;
+    fragment.appendChild(span);
+  });
+  container.appendChild(fragment);
+}
+
+function mshIsScrolledToBottom(output) {
+  if (!output) return true;
+  return output.scrollHeight - output.scrollTop - output.clientHeight <= MSH_SCROLL_BOTTOM_EPSILON;
+}
+
+function syncMshJumpLatestButton() {
+  const button = $("msh-jump-latest");
+  if (!button) return;
+  const show = !mshAutoFollow && mshUnreadWhilePinned;
+  button.hidden = !show;
+  button.classList.toggle("is-visible", show);
+}
+
+function scrollMshToLatest({ smooth = false } = {}) {
+  const output = $("msh-output");
+  if (!output) return;
+  mshAutoFollow = true;
+  mshUnreadWhilePinned = false;
+  output.scrollTo({
+    top: output.scrollHeight,
+    behavior: smooth ? "smooth" : "auto",
+  });
+  syncMshJumpLatestButton();
+}
+
+function initMshScrollLock() {
+  const output = $("msh-output");
+  const button = $("msh-jump-latest");
+  if (!output) return;
+
+  output.addEventListener("scroll", () => {
+    if (mshIsScrolledToBottom(output)) {
+      mshAutoFollow = true;
+      mshUnreadWhilePinned = false;
+    } else {
+      mshAutoFollow = false;
+    }
+    syncMshJumpLatestButton();
+  }, { passive: true });
+
+  button?.addEventListener("click", () => scrollMshToLatest({ smooth: true }));
+  syncMshJumpLatestButton();
+}
+
+function appendMshOutput(text, kind = "info") {
+  const output = $("msh-output");
+  if (!output) return;
+  const shouldFollow = mshAutoFollow || mshIsScrolledToBottom(output);
+  const prefix = kind === "command" ? "\n> " : kind === "error" ? "\n! " : "";
+  appendHighlightedTerminalText(output, `${prefix}${text}`, kind);
+  if (!output.textContent.endsWith("\n")) {
+    output.appendChild(document.createTextNode("\n"));
+  }
+  if (shouldFollow) {
+    scrollMshToLatest();
+  } else {
+    mshUnreadWhilePinned = true;
+    syncMshJumpLatestButton();
+  }
+}
+
+function appendMshPrompt() {
+  appendMshOutput("msh />");
+}
+
+function clearMshOutput() {
+  const output = $("msh-output");
+  if (output) {
+    output.replaceChildren();
+    appendHighlightedTerminalText(output, MSH_READY_TEXT);
+    mshAutoFollow = true;
+    mshUnreadWhilePinned = false;
+    output.scrollTop = 0;
+    syncMshJumpLatestButton();
+  }
+  lastMshConsoleSeq = Number(latestStatus?.rtthread?.msh_console?.write_seq || 0);
+  setMshState("等待命令", "idle");
+}
+
+function appendMshConsoleLog(consoleLog) {
+  if (!consoleLog?.available) return;
+  const writeSeq = Number(consoleLog.write_seq || 0);
+  if (!Number.isFinite(writeSeq) || writeSeq === lastMshConsoleSeq) return;
+  const text = String(consoleLog.output || "");
+  if (!text) {
+    lastMshConsoleSeq = writeSeq;
+    return;
+  }
+  const delta = lastMshConsoleSeq > 0 ? writeSeq - lastMshConsoleSeq : text.length;
+  const chunk = delta > 0 && delta < text.length ? text.slice(text.length - delta) : text;
+  appendMshOutput(chunk, "console");
+  lastMshConsoleSeq = writeSeq;
+}
+
+function setMshState(text, state = "idle") {
+  const target = $("msh-state");
+  if (!target) return;
+  target.textContent = text;
+  target.dataset.state = state;
+}
+
+function rememberMshHistory(command) {
+  const trimmed = String(command || "").trim();
+  if (!trimmed) return;
+  if (mshHistory[0] !== trimmed) {
+    mshHistory.unshift(trimmed);
+    mshHistory.splice(50);
+    try {
+      window.localStorage?.setItem(MSH_HISTORY_STORAGE_KEY, JSON.stringify(mshHistory));
+    } catch (_) {
+      // Ignore storage failures; in-memory history still works.
+    }
+  }
+  mshHistoryIndex = 0;
+  mshHistoryDraft = "";
+}
+
+function loadMshHistory() {
+  try {
+    const saved = JSON.parse(window.localStorage?.getItem(MSH_HISTORY_STORAGE_KEY) || "[]");
+    if (Array.isArray(saved)) {
+      mshHistory.splice(0, mshHistory.length, ...saved.filter((item) => typeof item === "string" && item.trim()).slice(0, 50));
+    }
+  } catch (_) {
+    mshHistory.splice(0);
+  }
+  mshHistoryIndex = 0;
+  mshHistoryDraft = "";
+}
+
+function submitMshInput(input) {
+  if (!input) return;
+  const command = input.value;
+  rememberMshHistory(command);
+  input.value = "";
+  postMshCommand(command);
+}
+
+function browseMshHistory(event) {
+  const input = event.currentTarget;
+  if (!input) return;
+
+  if (event.key === "ArrowUp") {
+    if (!mshHistory.length) return;
+    event.preventDefault();
+    if (mshHistoryIndex === 0) {
+      mshHistoryDraft = input.value;
+    }
+    mshHistoryIndex = Math.min(mshHistoryIndex + 1, mshHistory.length);
+    input.value = mshHistory[mshHistoryIndex - 1] || "";
+    input.setSelectionRange(input.value.length, input.value.length);
+    return;
+  }
+
+  if (event.key === "ArrowDown") {
+    if (!mshHistory.length || mshHistoryIndex === 0) return;
+    event.preventDefault();
+    mshHistoryIndex -= 1;
+    input.value = mshHistoryIndex === 0 ? mshHistoryDraft : mshHistory[mshHistoryIndex - 1] || "";
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+}
+
+async function postMshCommand(command, confirmToken = "", echoCommand = true) {
+  const trimmed = String(command || "").trim();
+  if (!trimmed) {
+    appendMshPrompt();
+    setMshState("等待命令", "idle");
+    return;
+  }
+
+  if (echoCommand) {
+    appendMshOutput(trimmed, "command");
+  }
+  setMshState("执行中", "busy");
+
+  if (IS_FILE_PREVIEW) {
+    appendMshOutput("file preview: 请在板端 8088 服务中执行真实 MSH。", "error");
+    setMshState("预览模式", "warn");
+    return;
+  }
+
+  try {
+    const result = await postJson(`${API_ROOT}/api/msh`, {
+      command: trimmed,
+      timeout_ms: 5000,
+      confirm_token: confirmToken,
+    }, 12000);
+
+    if (result.requires_confirmation && result.confirm_token && !confirmToken) {
+      setMshState("等待确认", "warn");
+      const ok = window.confirm(`确认执行 MSH 命令？\n\n${trimmed}`);
+      if (ok) {
+        await postMshCommand(trimmed, result.confirm_token, false);
+      } else {
+        appendMshOutput("已取消。", "error");
+        setMshState("已取消", "warn");
+      }
+      return;
+    }
+
+    if (result.output) {
+      appendMshOutput(result.output);
+    }
+    if (result.truncated) {
+      appendMshOutput("输出已截断。", "error");
+    }
+    if (result.ok === false) {
+      appendMshOutput(result.error || `命令返回 ${result.result ?? "失败"}`, "error");
+      setMshState("执行失败", "error");
+      rememberUiEvent(`MSH 执行失败：${trimmed}`, "error");
+    } else {
+      setMshState("执行完成", "ok");
+      rememberUiEvent(`MSH 执行完成：${trimmed}`, "info");
+    }
+  } catch (err) {
+    const message = err.name === "AbortError" ? "执行超时" : err.message;
+    appendMshOutput(message, "error");
+    setMshState("执行失败", "error");
+    rememberUiEvent(`MSH 执行失败：${trimmed} - ${message}`, "error");
+  } finally {
+    await refresh();
+  }
+}
+
+async function postAction(action) {
+  const label = actionLabel(action);
+  if (actionRequestBusy || controlRequestBusy) {
+    rememberUiEvent(`${label}：上一条命令未完成，已忽略重复点击`, "warn");
+    return;
+  }
+  setActionRequestBusy(true);
+  const locksCaptureControls = action === "scan-4" || action === "merge-ply";
+  if (locksCaptureControls) {
+    setCaptureControlsBusy(true);
+  }
+  setActionFeedback(`${label}：正在执行...`, "busy");
+  rememberUiEvent(`${label}：开始执行`, "info");
+  if (IS_FILE_PREVIEW) {
+    previewStatus.events.unshift({ time: "--", level: "warn", message: `preview action: ${action}` });
+    setActionFeedback(`${label}：预览模式`, "warn");
+    renderShell(previewStatus);
+    if (locksCaptureControls) {
+      setCaptureControlsBusy(false);
+    }
+    setActionRequestBusy(false);
+    return;
+  }
+
+  try {
+    const result = await postJson(`${API_ROOT}/api/action`, { action });
+    const state = actionResultState(result);
+    setActionFeedback(actionResultMessage(action, result), state);
+    rememberUiEvent(actionResultEvent(label, result), state === "ok" ? "info" : state);
+  } catch (err) {
+    const message = err.name === "AbortError" ? "执行超时" : err.message;
+    setActionFeedback(`${label}：执行失败，详情见事件记录`, "error");
+    rememberUiEvent(`${label}：执行失败 - ${message}`, "error");
+  } finally {
+    await refresh();
+    if (["scan-4", "merge-ply", "measure-refresh"].includes(action)) {
+      await refreshResults(false);
+    }
+    if (locksCaptureControls && !latestStatus?.vision?.capture?.busy) {
+      setCaptureControlsBusy(false);
+    }
+    setActionRequestBusy(false);
+  }
+}
+
+async function postControl() {
+  if (actionRequestBusy || controlRequestBusy) {
+    rememberUiEvent("发送当前值：上一条命令未完成，已忽略重复点击", "warn");
+    return;
+  }
+  setControlRequestBusy(true);
+  clearRealtimeTimer();
+  syncDraftFromInputs();
+  const control = buildControlPayload();
+  setActionFeedback("发送当前值：正在执行...", "busy");
+  rememberUiEvent("发送当前值：开始执行", "info");
+  if (!Object.keys(control).length) {
+    setActionFeedback("发送当前值：没有可下发的目标", "warn");
+    rememberUiEvent("发送当前值：没有可下发的目标", "warn");
+    setControlRequestBusy(false);
+    return;
+  }
+  if (IS_FILE_PREVIEW) {
+    previewStatus.events.unshift({
+      time: "--",
+      level: "warn",
+      message: `preview control: pan=${controlDraft.pan} tilt=${controlDraft.tilt} turntable=${controlDraft.turntable} height=${controlDraft.height}`,
+    });
+    setActionFeedback("发送当前值：预览模式", "warn");
+    markControlClean();
+    renderShell(previewStatus);
+    setControlRequestBusy(false);
+    return;
+  }
+
+  try {
+    const result = await postJson(`${API_ROOT}/api/action`, {
+      action: "apply-control",
+      control: {
+        ...control,
+        realtime: Boolean($("realtime-follow")?.checked),
+      },
+    });
+    const state = actionResultState(result);
+    setActionFeedback(actionResultMessage("apply-control", result), state);
+    rememberUiEvent(actionResultEvent("发送当前值", result), state === "ok" ? "info" : state);
+    if (result.ok !== false) {
+      markControlClean();
+    } else if (result.partial_ok) {
+      markSuccessfulControlAxesClean(result);
+    }
+  } catch (err) {
+    const message = err.name === "AbortError" ? "执行超时" : err.message;
+    setActionFeedback("发送当前值：执行失败，详情见事件记录", "error");
+    rememberUiEvent(`发送当前值：执行失败 - ${message}`, "error");
+  } finally {
+    await refresh();
+    setControlRequestBusy(false);
+  }
+}
+
+function resetDraft() {
+  clearRealtimeTimer();
+  controlDraft.pan = 0;
+  controlDraft.tilt = 0;
+  controlDraft.turntable = 0;
+  controlDraft.height = 120;
+  syncInputsFromDraft();
+  markControlClean();
+  setActionFeedback("重置草稿：已恢复默认值", "ok");
+  rememberUiEvent("重置草稿：已恢复默认值", "info");
+  refresh();
+}
+
+function withCacheBust(url) {
+  if (!url) return "";
+  if (url.startsWith("data:") || url.endsWith(".mjpg")) return url;
+  const joiner = url.includes("?") ? "&" : "?";
+  return `${url}${joiner}t=${Date.now()}`;
+}
+
+function currentRgbStreamUrl(media) {
+  if (IS_FILE_PREVIEW) return "";
+  if (media?.rgb_stream?.live === false) return "";
+  const streamUrl = media?.rgb_stream?.url || "";
+  if (streamUrl) {
+    if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://")) return streamUrl;
+    if (streamUrl === "/api/vision/rgb-stream") {
+      return `http://${window.location.hostname}:8080/stream.mjpg`;
+    }
+    return streamUrl;
+  }
+  return "";
+}
+
+function currentDepthStreamUrl(media) {
+  if (IS_FILE_PREVIEW) return "";
+  if (media?.depth_stream?.live === false) return "";
+  const streamUrl = media?.depth_stream?.url || "";
+  if (streamUrl) {
+    if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://")) return streamUrl;
+    if (streamUrl === "/api/vision/depth-stream") {
+      return `http://${window.location.hostname}:8080/depth.mjpg`;
+    }
+    return streamUrl;
+  }
+  return "";
+}
+
+function freshMediaUrl(item) {
+  if (!item?.url) return "";
+  if (item.fresh === false || item.stale === true) return "";
+  if (item.exists === false) return "";
+  return item.url;
+}
+
+function resolveVisionSrc(media, mode) {
+  if (mode === "depth") {
+    return currentDepthStreamUrl(media) || freshMediaUrl(media?.depth) || PREVIEW_RGB;
+  }
+  return currentRgbStreamUrl(media) || freshMediaUrl(media?.rgb) || PREVIEW_RGB;
+}
+
+function setImageSrc(imageId, rawUrl, mode) {
+  const image = $(imageId);
+  if (!image || !rawUrl) return;
+  const src = withCacheBust(rawUrl);
+  if (lastVisionSrc[mode] === src) return;
+  lastVisionSrc[mode] = src;
+  image.src = src;
+}
+
+function hideVisionRoi() {
+  const roiEl = $("vision-roi");
+  const stage = document.querySelector(".vision-stage");
+  if (roiEl) roiEl.hidden = true;
+  if (stage) stage.classList.remove("has-roi");
+  latestVisionRoiHidden = true;
+}
+
+function imageFitRect(container, imageWidth, imageHeight) {
+  const width = container?.clientWidth || 0;
+  const height = container?.clientHeight || 0;
+  const srcW = Number(imageWidth);
+  const srcH = Number(imageHeight);
+  if (!width || !height || !Number.isFinite(srcW) || !Number.isFinite(srcH) || srcW <= 0 || srcH <= 0) {
+    return null;
+  }
+  const containerRatio = width / height;
+  const imageRatio = srcW / srcH;
+  if (containerRatio > imageRatio) {
+    const fittedHeight = height;
+    const fittedWidth = fittedHeight * imageRatio;
+    return { left: (width - fittedWidth) / 2, top: 0, width: fittedWidth, height: fittedHeight };
+  }
+  const fittedWidth = width;
+  const fittedHeight = fittedWidth / imageRatio;
+  return { left: 0, top: (height - fittedHeight) / 2, width: fittedWidth, height: fittedHeight };
+}
+
+function renderVisionRoi(data, hiddenByMedia = false) {
+  const roiEl = $("vision-roi");
+  const stage = document.querySelector(".vision-stage");
+  const roi = data.vision?.roi || previewStatus.vision.roi;
+  if (!roiEl || !stage || hiddenByMedia || !roi?.visible) {
+    hideVisionRoi();
+    return;
+  }
+
+  const imageWidth = Number(roi.image_width);
+  const imageHeight = Number(roi.image_height);
+  const fit = imageFitRect(stage, imageWidth, imageHeight);
+  const x = Number(roi.x);
+  const y = Number(roi.y);
+  const w = Number(roi.w);
+  const h = Number(roi.h);
+  if (!fit || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    hideVisionRoi();
+    return;
+  }
+
+  const left = fit.left + (Math.max(0, x) / imageWidth) * fit.width;
+  const top = fit.top + (Math.max(0, y) / imageHeight) * fit.height;
+  const width = Math.min(imageWidth, w) / imageWidth * fit.width;
+  const height = Math.min(imageHeight, h) / imageHeight * fit.height;
+
+  roiEl.style.left = `${left.toFixed(1)}px`;
+  roiEl.style.top = `${top.toFixed(1)}px`;
+  roiEl.style.width = `${width.toFixed(1)}px`;
+  roiEl.style.height = `${height.toFixed(1)}px`;
+  roiEl.title = `${roi.source || "ROI"} ${Math.round((Number(roi.confidence) || 0) * 100)}%`;
+  roiEl.hidden = false;
+  stage.classList.add("has-roi");
+  latestVisionRoiHidden = false;
+}
+
+function bindVisionFallback() {
+  [
+    ["vision-rgb", "rgb"],
+    ["vision-depth", "depth"],
+  ].forEach(([imageId, mode]) => {
+    const image = $(imageId);
+    if (!image || image.dataset.fallbackBound === "1") return;
+    image.dataset.fallbackBound = "1";
+    image.addEventListener("error", () => {
+      const fallbackSrc = withCacheBust(PREVIEW_RGB);
+      if (image.src !== fallbackSrc) {
+        lastVisionSrc[mode] = fallbackSrc;
+        image.src = fallbackSrc;
+      }
+      image.closest(".vision-frame")?.classList.add("is-placeholder");
+    });
+  });
+}
+
+function renderVisionMedia(data) {
+  const media = data.vision?.media || previewStatus.vision.media;
+  const isDepth = visionMode === "depth";
+  const rgbFrame = document.querySelector(".vision-rgb");
+  const depthFrame = document.querySelector(".vision-depth");
+  const stage = document.querySelector(".vision-stage");
+  const rawSrc = resolveVisionSrc(media, visionMode);
+
+  const isPlaceholder = rawSrc === PREVIEW_RGB;
+
+  bindVisionFallback();
+  if (stage) stage.dataset.visionMode = visionMode;
+  if (stage) stage.dataset.visionState = isPlaceholder ? "placeholder" : (data.vision?.camera_status?.state || "online");
+  if (rgbFrame) rgbFrame.classList.toggle("active", !isDepth);
+  if (depthFrame) depthFrame.classList.toggle("active", isDepth);
+  if (rgbFrame) rgbFrame.classList.toggle("is-placeholder", !isDepth && isPlaceholder);
+  if (depthFrame) depthFrame.classList.toggle("is-placeholder", isDepth && isPlaceholder);
+
+  setImageSrc(isDepth ? "vision-depth" : "vision-rgb", rawSrc, visionMode);
+  renderVisionRoi(data, isPlaceholder);
+
+  document.querySelectorAll(".vision-mode").forEach((button) => {
+    const active = button.dataset.visionMode === visionMode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function setVisionMode(nextMode) {
+  visionMode = nextMode === "depth" ? "depth" : "rgb";
+  refresh();
+}
+
+function renderConnection(data) {
+  const fallback = isFallbackStatus(data);
+  const label = fallback ? backendLabel(data) : "在线";
+  setText("connection", label);
+  setText("sidebar-backend", backendLabel(data));
+  setText("sidebar-host", data.host || "--");
+  setText("sidebar-time", data.time || "--");
+
+  const el = $("connection");
+  if (el) {
+    el.style.color = fallback ? "var(--amber)" : "var(--cyan)";
+  }
+  document.body.classList.toggle("fallback-data", fallback);
+}
+
+function renderRtThreadRuntime(data) {
+  const runtime = data.rtthread?.runtime || {};
+  const available = Boolean(runtime.available);
+  const heapUsed = Number(runtime.heap_used_bytes);
+  const heapTotal = Number(runtime.heap_total_bytes);
+  const heapUsage = fmtRuntimePercent(runtime.heap_usage_percent);
+  const heapText = available && Number.isFinite(heapUsed) && Number.isFinite(heapTotal) && heapTotal > 0
+    ? `${fmtBytes(heapUsed)} / ${fmtBytes(heapTotal)} (${heapUsage})`
+    : "--";
+
+  setText("rt-thread-runtime-state", available ? "ABI 在线" : "等待 ABI");
+  setText("rt-thread-cpu", fmtRuntimePercent(runtime.cpu_usage_percent));
+  setText("rt-thread-idle", fmtRuntimePercent(runtime.cpu_idle_percent));
+  setText("rt-thread-heartbeat", available ? Number(runtime.heartbeat || 0).toLocaleString() : "--");
+  setText("rt-thread-threads", available ? String(runtime.thread_count ?? "--") : "--");
+  setText("rt-thread-uptime", available ? `${fmt(runtime.uptime_s, 1)} s` : "--");
+  setText("rt-thread-tick", available ? `${runtime.tick_hz || "--"} Hz` : "--");
+  setText("rt-thread-heap", heapText);
+  setText("rt-thread-boot", available ? String(runtime.boot_count ?? "--") : "--");
+  setGaugeValue("rt-thread-cpu", available ? runtime.cpu_usage_percent : null, 100);
+  setGaugeValue("rt-thread-idle", available ? runtime.cpu_idle_percent : null, 100);
+  setGaugeValue("rt-thread-heartbeat", available ? Number(runtime.heartbeat || 0) % 100 : null, 100);
+  setGaugeValue("rt-thread-threads", available ? runtime.thread_count : null, 16);
+}
+
+function renderStatus(data) {
+  renderConnection(data);
+  renderVisionMedia(data);
+  renderRtThreadRuntime(data);
+  appendMshConsoleLog(data.rtthread?.msh_console);
+  renderCaptureStatus(data);
+
+  const m = data.vision?.measurement || {};
+  const size = m.size_mm || [];
+  setText("dim-x", fmt(size[0], 1));
+  setText("dim-y", fmt(size[1], 2));
+  setText("dim-z", fmt(size[2], 1));
+  setText("warp", fmt(m.warp_mm, 3));
+
+  const motion = data.motion || {};
+  const axisList = $("axis-list");
+  if (axisList) {
+    axisList.innerHTML = renderMotionTwin(motion);
+  }
+
+  setText("camera", data.vision?.camera);
+  setText("rgb-mode", data.vision?.rgb_mode);
+  setText("depth-mode", data.vision?.depth_mode);
+  setText("points-raw", m.points_raw?.toLocaleString?.() || m.points_raw || "--");
+  setText("points-filtered", m.points_filtered?.toLocaleString?.() || m.points_filtered || "--");
+  setText("crop-rule", m.crop_rule);
+
+  setText("host", data.host);
+  setText("ips", (data.ips || []).join(" / "));
+  setText("uptime", `${Math.round((data.uptime_s || 0) / 60)} min`);
+  const mem = data.memory || {};
+  const total = mem.MemTotal || 0;
+  const avail = mem.MemAvailable || 0;
+  setText("memory", `${Math.round(avail / 1024)} / ${Math.round(total / 1024)} MB`);
+  const system = data.system || {};
+  const load = system.loadavg || {};
+  const cpu = system.cpu || {};
+  const peripherals = system.peripherals || {};
+  const gpu = peripherals.gpu || {};
+  const npu = peripherals.npu || {};
+  setText("hero-soc-temp", fmtSocTemp(data.thermal));
+  setText("hero-cpu-usage", fmtPercent(cpu.usage_percent));
+  setText("hero-gpu-load", fmtPercent(gpu.load_percent));
+  setText("hero-npu-load", fmtNpuLoad(npu));
+  const socTemps = [data.thermal?.littlecore, data.thermal?.gpu, data.thermal?.npu]
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value));
+  setGaugeValue("hero-soc-temp", socTemps.length ? Math.max(...socTemps) : null, 85);
+  setGaugeValue("hero-cpu-usage", cpu.usage_percent, 100);
+  setGaugeValue("hero-gpu-load", gpu.load_percent, 100);
+  setGaugeValue("hero-npu-load", npu.active === false ? 0 : npu.load_percent, 100);
+  setText("cpu-load", `${fmt(load["1m"], 2)} / ${fmt(load["5m"], 2)} / ${fmt(load["15m"], 2)}`);
+  setText("cpu-usage", fmtPercent(cpu.usage_percent));
+  setText("cpu-freq", fmtCpuFreq(cpu.freq_khz));
+  setText("cpu-temp", `${fmt(data.thermal?.littlecore, 1)} °C`);
+  setText("gpu-load", fmtPercent(gpu.load_percent));
+  setText("gpu-freq", fmtFreqHz(gpu.cur_freq_hz));
+  setText("gpu-temp", `${fmt(data.thermal?.gpu, 1)} °C`);
+  setText("npu-load", fmtNpuLoad(npu));
+  setText("npu-driver-load", fmtPercent(npu.driver_load_percent));
+  setText("npu-freq", fmtFreqHz(npu.cur_freq_hz));
+  setText("npu-temp", `${fmt(data.thermal?.npu, 1)} °C`);
+
+  renderEvents(data.events || []);
+}
+
+function renderEvents(serverEvents) {
+  const eventTarget = $("events");
+  if (!eventTarget) return;
+  const events = [...uiEvents, ...(serverEvents || [])];
+  const levelLabel = { info: "INFO", warn: "WARN", error: "ERR" };
+  eventTarget.innerHTML = events.length
+    ? events.map((e) => {
+      const level = ["info", "warn", "error"].includes(e.level) ? e.level : "info";
+      return `<li class="event-line event-${level}"><span class="event-severity">${levelLabel[level]}</span><time class="event-time">${escapeHtml(e.time || "--")}</time><span class="event-message">${escapeHtml(e.message)}</span></li>`;
+    }).join("")
+    : `<li class="event-line event-info event-empty"><span class="event-severity">WAIT</span><time class="event-time">--</time><span class="event-message">等待操作</span></li>`;
+}
+
+function fmtResult(value, digits = 1) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return (0).toFixed(digits);
+  return n.toFixed(digits);
+}
+
+function resultStatusLabel(status) {
+  if (status === "ready") return "已测量";
+  if (status === "captured") return "已采集";
+  if (status === "running") return "进行中";
+  if (status === "failed") return "失败";
+  return "未知";
+}
+
+function resultAnglesText(item) {
+  const angles = Array.isArray(item?.angles_deg) ? item.angles_deg : [];
+  return angles.length ? angles.map((angle) => `${fmtResult(angle, 0)}°`).join(" / ") : "0° / 90° / 180° / 270°";
+}
+
+function ensureAppModal() {
+  let modal = document.querySelector(".app-modal");
+  if (modal) return modal;
+  modal = document.createElement("div");
+  modal.className = "app-modal";
+  modal.setAttribute("aria-hidden", "true");
+  document.body.appendChild(modal);
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal || event.target.closest("[data-modal-close]")) {
+      closeAppModal(false);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && modal.classList.contains("is-open")) {
+      closeAppModal(false);
+    }
+  });
+  return modal;
+}
+
+function disposeActivePlyViewer() {
+  if (activePlyViewer && typeof activePlyViewer.dispose === "function") {
+    activePlyViewer.dispose();
+  }
+  activePlyViewer = null;
+}
+
+function closeAppModal(result = false) {
+  const modal = document.querySelector(".app-modal");
+  disposeActivePlyViewer();
+  if (!modal) return;
+  modal.classList.remove("is-open", "app-modal-wide", "app-modal-confirm");
+  modal.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("modal-open");
+  const resolver = activeModalResolve;
+  activeModalResolve = null;
+  if (resolver) resolver(result);
+}
+
+function openAppModal({ title, subtitle = "", bodyHtml = "", footerHtml = "", size = "normal" }) {
+  closeAppModal(false);
+  const modal = ensureAppModal();
+  modal.className = `app-modal is-open ${size === "wide" ? "app-modal-wide" : ""} ${size === "confirm" ? "app-modal-confirm" : ""}`.trim();
+  modal.setAttribute("aria-hidden", "false");
+  modal.innerHTML = `
+    <section class="app-modal-panel" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+      <header class="app-modal-head">
+        <div>
+          <strong>${escapeHtml(title)}</strong>
+          ${subtitle ? `<span>${escapeHtml(subtitle)}</span>` : ""}
+        </div>
+        <button class="app-modal-close" type="button" data-modal-close aria-label="关闭">×</button>
+      </header>
+      <div class="app-modal-body">${bodyHtml}</div>
+      ${footerHtml ? `<footer class="app-modal-foot">${footerHtml}</footer>` : ""}
+    </section>`;
+  document.body.classList.add("modal-open");
+  return modal;
+}
+
+function confirmInPage({ title, message, confirmText = "确定", cancelText = "取消", danger = false }) {
+  return new Promise((resolve) => {
+    const modal = openAppModal({
+      title,
+      bodyHtml: `<p class="confirm-message">${escapeHtml(message)}</p>`,
+      footerHtml: `
+        <button class="modal-secondary" type="button" data-modal-cancel>${escapeHtml(cancelText)}</button>
+        <button class="modal-primary ${danger ? "modal-danger" : ""}" type="button" data-modal-confirm>${escapeHtml(confirmText)}</button>`,
+      size: "confirm",
+    });
+    activeModalResolve = resolve;
+    modal.querySelector("[data-modal-cancel]")?.addEventListener("click", () => closeAppModal(false));
+    modal.querySelector("[data-modal-confirm]")?.addEventListener("click", () => closeAppModal(true));
+    window.setTimeout(() => modal.querySelector("[data-modal-confirm]")?.focus(), 0);
+  });
+}
+
+function readPlyScalar(view, offset, type, littleEndian = true) {
+  switch (type) {
+    case "char":
+    case "int8":
+      return [view.getInt8(offset), offset + 1];
+    case "uchar":
+    case "uint8":
+      return [view.getUint8(offset), offset + 1];
+    case "short":
+    case "int16":
+      return [view.getInt16(offset, littleEndian), offset + 2];
+    case "ushort":
+    case "uint16":
+      return [view.getUint16(offset, littleEndian), offset + 2];
+    case "int":
+    case "int32":
+      return [view.getInt32(offset, littleEndian), offset + 4];
+    case "uint":
+    case "uint32":
+      return [view.getUint32(offset, littleEndian), offset + 4];
+    case "float":
+    case "float32":
+      return [view.getFloat32(offset, littleEndian), offset + 4];
+    case "double":
+    case "float64":
+      return [view.getFloat64(offset, littleEndian), offset + 8];
+    default:
+      throw new Error(`不支持的 PLY 字段类型：${type}`);
+  }
+}
+
+function parsePlyHeader(bytes) {
+  const headerProbe = new TextDecoder("utf-8").decode(bytes.subarray(0, Math.min(bytes.length, 262144)));
+  const endMarker = headerProbe.indexOf("end_header");
+  if (endMarker < 0) throw new Error("PLY header 缺少 end_header");
+  const headerLineEnd = headerProbe.indexOf("\n", endMarker);
+  if (headerLineEnd < 0) throw new Error("PLY header 结束行不完整");
+  const headerText = headerProbe.slice(0, headerLineEnd + 1);
+  const lines = headerText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  let format = "ascii";
+  let vertexCount = 0;
+  let inVertex = false;
+  const properties = [];
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    if (parts[0] === "format") {
+      format = parts[1] || "ascii";
+    } else if (parts[0] === "element") {
+      inVertex = parts[1] === "vertex";
+      if (inVertex) vertexCount = Number(parts[2]) || 0;
+    } else if (inVertex && parts[0] === "property") {
+      if (parts[1] === "list") {
+        properties.push({ kind: "list", countType: parts[2], valueType: parts[3], name: parts[4] });
+      } else {
+        properties.push({ kind: "scalar", type: parts[1], name: parts[2] });
+      }
+    }
+  }
+  return { format, vertexCount, properties, dataOffset: headerLineEnd + 1 };
+}
+
+function colorByte(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(255, n <= 1 ? Math.round(n * 255) : Math.round(n)));
+}
+
+function parsePlyArrayBuffer(buffer, maxPoints = 90000) {
+  const bytes = new Uint8Array(buffer);
+  const header = parsePlyHeader(bytes);
+  const props = header.properties;
+  const xIndex = props.findIndex((prop) => prop.name === "x");
+  const yIndex = props.findIndex((prop) => prop.name === "y");
+  const zIndex = props.findIndex((prop) => prop.name === "z");
+  if (xIndex < 0 || yIndex < 0 || zIndex < 0) throw new Error("PLY vertex 缺少 x/y/z 字段");
+  const rIndex = props.findIndex((prop) => ["red", "r", "diffuse_red"].includes(prop.name));
+  const gIndex = props.findIndex((prop) => ["green", "g", "diffuse_green"].includes(prop.name));
+  const bIndex = props.findIndex((prop) => ["blue", "b", "diffuse_blue"].includes(prop.name));
+  const stride = Math.max(1, Math.ceil((header.vertexCount || 1) / maxPoints));
+  const positions = [];
+  const colors = [];
+  const mins = [Infinity, Infinity, Infinity];
+  const maxs = [-Infinity, -Infinity, -Infinity];
+  const pushPoint = (values) => {
+    const x = Number(values[xIndex]);
+    const y = Number(values[yIndex]);
+    const z = Number(values[zIndex]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    positions.push(x, y, z);
+    mins[0] = Math.min(mins[0], x);
+    mins[1] = Math.min(mins[1], y);
+    mins[2] = Math.min(mins[2], z);
+    maxs[0] = Math.max(maxs[0], x);
+    maxs[1] = Math.max(maxs[1], y);
+    maxs[2] = Math.max(maxs[2], z);
+    if (rIndex >= 0 && gIndex >= 0 && bIndex >= 0) {
+      colors.push(colorByte(values[rIndex]), colorByte(values[gIndex]), colorByte(values[bIndex]));
+    } else {
+      colors.push(80, 220, 210);
+    }
+  };
+
+  if (header.format === "ascii") {
+    const text = new TextDecoder("utf-8").decode(bytes.subarray(header.dataOffset));
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < Math.min(header.vertexCount, lines.length); i += 1) {
+      if (i % stride !== 0) continue;
+      const values = lines[i].trim().split(/\s+/).map(Number);
+      if (values.length >= props.length) pushPoint(values);
+    }
+  } else if (header.format === "binary_little_endian") {
+    const view = new DataView(buffer, header.dataOffset);
+    let offset = 0;
+    for (let i = 0; i < header.vertexCount; i += 1) {
+      const values = [];
+      for (const prop of props) {
+        if (prop.kind === "list") {
+          let count;
+          [count, offset] = readPlyScalar(view, offset, prop.countType, true);
+          for (let j = 0; j < count; j += 1) {
+            [, offset] = readPlyScalar(view, offset, prop.valueType, true);
+          }
+          values.push(undefined);
+        } else {
+          let value;
+          [value, offset] = readPlyScalar(view, offset, prop.type, true);
+          values.push(value);
+        }
+      }
+      if (i % stride === 0) pushPoint(values);
+    }
+  } else {
+    throw new Error(`暂不支持 ${header.format} 格式`);
+  }
+
+  const count = positions.length / 3;
+  if (!count) throw new Error("PLY 点云为空");
+  return {
+    positions: new Float32Array(positions),
+    colors: new Uint8Array(colors),
+    count,
+    originalCount: header.vertexCount,
+    sampled: stride > 1,
+    bounds: { mins, maxs },
+  };
+}
+
+function createPointCloudViewer(canvas, cloud, onStatus) {
+  const ctx = canvas.getContext("2d", { alpha: false });
+  let yaw = -0.65;
+  let pitch = 0.38;
+  let zoom = 1.0;
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+  let disposed = false;
+  let framePending = false;
+  const center = [
+    (cloud.bounds.mins[0] + cloud.bounds.maxs[0]) / 2,
+    (cloud.bounds.mins[1] + cloud.bounds.maxs[1]) / 2,
+    (cloud.bounds.mins[2] + cloud.bounds.maxs[2]) / 2,
+  ];
+  const span = Math.max(
+    cloud.bounds.maxs[0] - cloud.bounds.mins[0],
+    cloud.bounds.maxs[1] - cloud.bounds.mins[1],
+    cloud.bounds.maxs[2] - cloud.bounds.mins[2],
+    1,
+  );
+  const normalized = new Float32Array(cloud.positions.length);
+  for (let i = 0; i < cloud.positions.length; i += 3) {
+    normalized[i] = (cloud.positions[i] - center[0]) / span;
+    normalized[i + 1] = (cloud.positions[i + 1] - center[1]) / span;
+    normalized[i + 2] = (cloud.positions[i + 2] - center[2]) / span;
+  }
+
+  function resizeCanvas() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const width = Math.max(240, Math.floor(rect.width * dpr));
+    const height = Math.max(180, Math.floor(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+  }
+
+  function renderNow() {
+    if (disposed) return;
+    framePending = false;
+    resizeCanvas();
+    const width = canvas.width;
+    const height = canvas.height;
+    const image = ctx.createImageData(width, height);
+    const data = image.data;
+    const zBuffer = new Float32Array(width * height);
+    zBuffer.fill(-Infinity);
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+    const scale = Math.min(width, height) * 1.05 * zoom;
+
+    for (let i = 0, c = 0; i < normalized.length; i += 3, c += 3) {
+      const px = normalized[i];
+      const py = normalized[i + 1];
+      const pz = normalized[i + 2];
+      const rx = px * cy + pz * sy;
+      const rz = -px * sy + pz * cy;
+      const ry = py * cp - rz * sp;
+      const rz2 = py * sp + rz * cp;
+      const perspective = scale / (2.1 + rz2);
+      const sx = Math.round(width / 2 + rx * perspective);
+      const sy2 = Math.round(height / 2 - ry * perspective);
+      if (sx < 0 || sy2 < 0 || sx >= width || sy2 >= height) continue;
+      const index = sy2 * width + sx;
+      if (rz2 <= zBuffer[index]) continue;
+      zBuffer[index] = rz2;
+      const out = index * 4;
+      data[out] = cloud.colors[c];
+      data[out + 1] = cloud.colors[c + 1];
+      data[out + 2] = cloud.colors[c + 2];
+      data[out + 3] = 255;
+    }
+
+    ctx.fillStyle = "#071012";
+    ctx.fillRect(0, 0, width, height);
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function requestRender() {
+    if (framePending) return;
+    framePending = true;
+    window.requestAnimationFrame(renderNow);
+  }
+
+  function resetView() {
+    yaw = -0.65;
+    pitch = 0.38;
+    zoom = 1.0;
+    requestRender();
+  }
+
+  function onPointerDown(event) {
+    dragging = true;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    canvas.setPointerCapture?.(event.pointerId);
+  }
+
+  function onPointerMove(event) {
+    if (!dragging) return;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    yaw += dx * 0.008;
+    pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.008));
+    requestRender();
+  }
+
+  function onPointerUp(event) {
+    dragging = false;
+    canvas.releasePointerCapture?.(event.pointerId);
+  }
+
+  function onWheel(event) {
+    event.preventDefault();
+    zoom = Math.max(0.25, Math.min(6, zoom * (event.deltaY > 0 ? 0.88 : 1.12)));
+    requestRender();
+  }
+
+  canvas.addEventListener("pointerdown", onPointerDown);
+  canvas.addEventListener("pointermove", onPointerMove);
+  canvas.addEventListener("pointerup", onPointerUp);
+  canvas.addEventListener("pointercancel", onPointerUp);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+  canvas.addEventListener("dblclick", resetView);
+  window.addEventListener("resize", requestRender);
+  onStatus?.(`点数 ${cloud.count.toLocaleString()} / 原始 ${cloud.originalCount.toLocaleString()}${cloud.sampled ? "（已抽样）" : ""}`);
+  requestRender();
+
+  return {
+    reset: resetView,
+    dispose() {
+      disposed = true;
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerUp);
+      canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("dblclick", resetView);
+      window.removeEventListener("resize", requestRender);
+    },
+  };
+}
+
+async function openPlyViewer(sessionId, title = "") {
+  const id = String(sessionId || "").trim();
+  if (!id) return;
+  const modal = openAppModal({
+    title: "PLY 点云查看",
+    subtitle: title || id,
+    bodyHtml: `
+      <div class="ply-viewer">
+        <div class="ply-viewer-toolbar">
+          <span id="ply-viewer-status">正在加载 PLY...</span>
+          <button class="modal-secondary" type="button" data-ply-reset>重置视角</button>
+        </div>
+        <canvas id="ply-viewer-canvas" class="ply-viewer-canvas"></canvas>
+        <div class="ply-viewer-hint">拖动旋转 · 滚轮缩放 · 双击重置</div>
+      </div>`,
+    size: "wide",
+  });
+  const status = modal.querySelector("#ply-viewer-status");
+  const canvas = modal.querySelector("#ply-viewer-canvas");
+  const setStatus = (message) => {
+    if (status) status.textContent = message;
+  };
+  try {
+    const response = await fetch(`${API_ROOT}/api/results/ply?session_id=${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `PLY ${response.status}`);
+    }
+    const buffer = await response.arrayBuffer();
+    setStatus("正在解析 PLY...");
+    const cloud = parsePlyArrayBuffer(buffer);
+    activePlyViewer = createPointCloudViewer(canvas, cloud, setStatus);
+    modal.querySelector("[data-ply-reset]")?.addEventListener("click", () => activePlyViewer?.reset());
+    rememberUiEvent(`PLY 查看：${id}`, "info");
+  } catch (err) {
+    setStatus(`PLY 加载失败：${err.message}`);
+    rememberUiEvent(`PLY 查看失败：${id} - ${err.message}`, "error");
+  }
+}
+
+function renderResults(payload = latestResults) {
+  latestResults = payload || latestResults;
+  const items = Array.isArray(latestResults.results) ? latestResults.results : [];
+  setText("results-count", String(Number(latestResults.count ?? items.length) || 0));
+  setText("results-ready-count", String(Number(latestResults.ready_count ?? 0) || 0));
+  setText("results-root", latestResults.root || "--");
+  setText("results-updated", latestResults.updated_at || "--");
+
+  const target = $("results-timeline");
+  if (!target) return;
+  if (!items.length) {
+    target.innerHTML = `
+      <li class="result-item result-empty">
+        <article class="result-card">
+          <div class="result-card-head">
+            <div>
+              <time>--</time>
+              <strong>暂无历史结果</strong>
+            </div>
+            <span data-status="empty">0</span>
+          </div>
+          <div class="result-measures">
+            <div><span>长</span><strong>0.0</strong><small>mm</small></div>
+            <div><span>宽</span><strong>0.0</strong><small>mm</small></div>
+            <div><span>高</span><strong>0.0</strong><small>mm</small></div>
+            <div><span>翘曲度</span><strong>0.000</strong><small>mm</small></div>
+          </div>
+        </article>
+      </li>`;
+    return;
+  }
+
+  target.innerHTML = items.map((item) => {
+    const status = String(item.status || "unknown");
+    const title = item.session_id || "未命名会话";
+    const sessionId = String(item.session_id || "");
+    const canViewPly = Boolean(item.ply_available) && ["ready", "captured"].includes(status);
+    const plyButton = canViewPly
+      ? `<button class="result-view-ply" type="button" data-result-ply="${escapeHtml(sessionId)}" aria-label="查看 ${escapeHtml(title)} 的 PLY 模型">查看 PLY</button>`
+      : "";
+    const error = item.error ? `<span class="result-error">${escapeHtml(item.error)}</span>` : "";
+    return `
+      <li class="result-item" data-status="${escapeHtml(status)}">
+        <article class="result-card">
+          <div class="result-card-head">
+            <div>
+              <time>${escapeHtml(item.time || item.finished_at || item.started_at || "--")}</time>
+              <strong>${escapeHtml(title)}</strong>
+            </div>
+            <div class="result-card-actions">
+              <span data-status="${escapeHtml(status)}">${resultStatusLabel(status)}</span>
+              ${plyButton}
+              <button class="result-delete" type="button" data-result-delete="${escapeHtml(sessionId)}" aria-label="删除 ${escapeHtml(title)}">删除</button>
+            </div>
+          </div>
+          <div class="result-measures">
+            <div><span>长</span><strong>${fmtResult(item.length_mm, 1)}</strong><small>mm</small></div>
+            <div><span>宽</span><strong>${fmtResult(item.width_mm, 1)}</strong><small>mm</small></div>
+            <div><span>高</span><strong>${fmtResult(item.height_mm, 1)}</strong><small>mm</small></div>
+            <div><span>翘曲度</span><strong>${fmtResult(item.warp_mm, 3)}</strong><small>mm</small></div>
+          </div>
+          <div class="result-meta">
+            <span>角度 ${escapeHtml(resultAnglesText(item))}</span>
+            <span>帧数 ${Number(item.captures || 0)}</span>
+            <span>${escapeHtml(item.session_dir || "--")}</span>
+            ${error}
+          </div>
+        </article>
+      </li>`;
+  }).join("");
+}
+
+async function deleteCaptureResult(sessionId) {
+  const id = String(sessionId || "").trim();
+  if (!id) return;
+  const confirmed = await confirmInPage({
+    title: "删除采集结果",
+    message: `删除采集结果 ${id}？`,
+    confirmText: "删除",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    const payload = await postJson(`${API_ROOT}/api/results/delete`, { session_id: id }, 20000);
+    if (payload.ok === false) throw new Error(payload.error || "删除失败");
+    if (payload.results) renderResults(payload.results);
+    else await refreshResults(false);
+    rememberUiEvent(`采集结果已删除：${id}`, "warn");
+  } catch (err) {
+    rememberUiEvent(`采集结果删除失败：${err.message}`, "error");
+  }
+}
+
+async function refreshResults(reportErrors = false) {
+  if (IS_FILE_PREVIEW) {
+    renderResults({ ok: true, count: 0, ready_count: 0, root: "", results: [], updated_at: "--" });
+    return;
+  }
+  try {
+    const res = await fetch(`${API_ROOT}/api/results?limit=120`, { cache: "no-store" });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok || payload.ok === false) throw new Error(payload.error || `results ${res.status}`);
+    renderResults(payload);
+  } catch (err) {
+    renderResults({ ok: false, count: 0, ready_count: 0, root: "", results: [], updated_at: "--" });
+    if (reportErrors) rememberUiEvent(`结果读取失败：${err.message}`, "error");
+  }
+}
+
+function renderControl(data) {
+  renderConnection(data);
+
+  const motion = data.motion || {};
+  const heightAxis = getHeightAxis(motion);
+
+  if (!controlDraft.dirty) {
+    const fillPair = (rangeId, valueId, axis, fallback) => {
+      const range = $(rangeId);
+      const value = $(valueId);
+      if (!range || !value) return;
+      const next = clampNumber(Number(axis?.actual ?? axis?.target ?? fallback), Number(range.min), Number(range.max));
+      range.value = String(next);
+      value.value = String(next);
+    };
+
+    fillPair("pan-angle", "pan-value", motion.pan, 0);
+    fillPair("tilt-angle", "tilt-value", motion.tilt, 0);
+    fillPair("turntable-angle", "turntable-value", motion.turntable, 0);
+    fillPair("height-mm", "height-value", heightAxis, 200);
+
+    controlDraft.pan = axisDraft(motion.pan);
+    controlDraft.tilt = axisDraft(motion.tilt);
+    controlDraft.turntable = axisDraft(motion.turntable);
+    controlDraft.height = axisDraft(heightAxis, HEIGHT_MIN_MM, HEIGHT_MAX_MM);
+    syncInputsFromDraft();
+  }
+
+  const events = data.events || [];
+  const target = $("control-history");
+  if (target) {
+    target.innerHTML = events.length
+      ? events.map((e) => `<li>${e.time} · ${e.message}</li>`).join("")
+      : "<li>等待操作</li>";
+  }
+}
+
+function renderShell(data) {
+  latestStatus = data || previewStatus;
+  renderStatus(data);
+  renderControl(data);
+}
+
+async function refresh() {
+  if (IS_FILE_PREVIEW) {
+    renderShell(previewStatus);
+    return;
+  }
+
+  try {
+    const res = await fetch(`${API_ROOT}/api/status`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const data = await res.json();
+    renderShell(data);
+  } catch (err) {
+    const fallback = {
+      ...previewStatus,
+      host: "api-offline",
+      events: [{ time: "--", level: "error", message: `接口离线，已切到 mock-fallback：${err.message}` }],
+    };
+    renderShell(fallback);
+  }
+}
+
+function initActions() {
+  initMshScrollLock();
+  document.querySelectorAll("button[data-action]").forEach((button) => {
+    button.addEventListener("click", () => postAction(button.dataset.action));
+  });
+  $("apply-control")?.addEventListener("click", () => postControl());
+  $("reset-control")?.addEventListener("click", () => resetDraft());
+  $("reset-settings")?.addEventListener("click", () => {
+    applyTheme("cyan");
+    applyBackground("default");
+    applyScale(1);
+  });
+  $("msh-send")?.addEventListener("click", () => {
+    const input = $("msh-command");
+    submitMshInput(input);
+  });
+  $("msh-clear")?.addEventListener("click", () => clearMshOutput());
+  $("msh-command")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitMshInput(event.currentTarget);
+      return;
+    }
+    browseMshHistory(event);
+  });
+  document.querySelectorAll("[data-msh-command]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const command = button.dataset.mshCommand || "";
+      const input = $("msh-command");
+      if (input) input.value = command;
+      rememberMshHistory(command);
+      if (input) input.value = "";
+      postMshCommand(command);
+    });
+  });
+  $("sidebar-toggle")?.addEventListener("click", () => toggleSidebar());
+  $("refresh-results")?.addEventListener("click", () => refreshResults(true));
+  $("results-timeline")?.addEventListener("click", (event) => {
+    const plyButton = event.target.closest("[data-result-ply]");
+    if (plyButton) {
+      event.preventDefault();
+      openPlyViewer(plyButton.dataset.resultPly, plyButton.closest(".result-card")?.querySelector("strong")?.textContent || "");
+      return;
+    }
+    const button = event.target.closest("[data-result-delete]");
+    if (!button) return;
+    event.preventDefault();
+    deleteCaptureResult(button.dataset.resultDelete);
+  });
+  document.querySelectorAll(".theme-option").forEach((button) => {
+    button.addEventListener("click", () => applyTheme(button.dataset.theme));
+  });
+  document.querySelectorAll(".background-option").forEach((button) => {
+    button.addEventListener("click", () => applyBackground(button.dataset.background));
+  });
+  document.querySelectorAll(".scale-option").forEach((button) => {
+    button.addEventListener("click", () => applyScale(Number(button.dataset.scale)));
+  });
+  $("scale-slider")?.addEventListener("pointerdown", (event) => {
+    updateScaleSliderPreview(Number(event.target.value) / 100, true);
+  });
+  $("scale-slider")?.addEventListener("input", (event) => {
+    updateScaleSliderPreview(Number(event.target.value) / 100, true);
+  });
+  $("scale-slider")?.addEventListener("change", (event) => {
+    applyScale(Number(event.target.value) / 100);
+    window.setTimeout(hideScaleSliderPreview, 260);
+  });
+  $("scale-slider")?.addEventListener("blur", () => {
+    hideScaleSliderPreview();
+  });
+
+  const realtime = $("realtime-follow");
+  if (realtime) {
+    realtime.addEventListener("change", () => {
+      if (!realtime.checked) {
+        clearRealtimeTimer();
+        setActionFeedback("实时跟随：已关闭", "idle");
+        rememberUiEvent("实时跟随：已关闭", "info");
+      } else {
+        setActionFeedback("实时跟随：已开启，拖动后自动下发", "ok");
+        rememberUiEvent("实时跟随：已开启，拖动后自动下发", "info");
+        scheduleRealtimeSend();
+      }
+    });
+  }
+}
+
+function initModeTabs() {
+  document.querySelectorAll(".mode-tabs [data-mode]").forEach((button) => {
+    button.addEventListener("click", () => setMode(button.dataset.mode));
+  });
+}
+
+function initVisionSwitch() {
+  document.querySelectorAll(".vision-mode").forEach((button) => {
+    button.addEventListener("click", () => setVisionMode(button.dataset.visionMode));
+  });
+}
+
+function toggleSidebar() {
+  const collapsed = !document.body.classList.contains("sidebar-collapsed");
+  document.body.classList.toggle("sidebar-collapsed", collapsed);
+  document.body.classList.toggle("sidebar-open", !collapsed);
+  const toggle = $("sidebar-toggle");
+  if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
+}
+
+function initControlPage() {
+  bindPair("pan-angle", "pan-value", "pan");
+  bindPair("tilt-angle", "tilt-value", "tilt");
+  bindPair("turntable-angle", "turntable-value", "turntable");
+  bindPair("height-mm", "height-value", "height");
+  const history = $("control-history");
+  if (history && !history.children.length) {
+    history.innerHTML = "<li>等待操作</li>";
+  }
+  markControlClean();
+}
+
+loadMshHistory();
+initActions();
+initModeTabs();
+initVisionSwitch();
+initControlPage();
+loadSettings();
+renderResults();
+setMode(initialMode());
+window.addEventListener("resize", () => {
+  if (!latestVisionRoiHidden) renderVisionRoi(latestStatus);
+});
+refresh();
+setInterval(refresh, 1500);

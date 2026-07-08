@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RTPA 家具关键尺寸检测系统</title>
+  <link rel="stylesheet" href="./style.css?v=20260707-msh-scroll-right">
+</head>
+<body data-page="shell" class="sidebar-open">
+  <header class="topbar">
+    <div class="topbar-left">
+      <img class="topbar-logo" src="./assets/contest-logo-transparent.png" alt="第九届全国大学生嵌入式芯片与系统设计竞赛 logo">
+    </div>
+    <div class="topbar-title">
+      <p class="eyebrow">RK3588 AMP · RT-Thread · Xtion Pro Live</p>
+      <h1>家具关键尺寸检测与双轴点云采集系统</h1>
+    </div>
+    <div class="topbar-state">
+      <div class="status-pill" id="connection">连接中</div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="工作模式侧边栏">
+      <div class="sidebar-head">
+        <button class="sidebar-toggle" id="sidebar-toggle" type="button" aria-label="打开或关闭侧边栏" aria-expanded="true">
+          <span class="sidebar-toggle-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false">
+              <rect x="5" y="4.5" width="14" height="15" rx="3" />
+              <path d="M10 8v8" />
+              <path d="M13.5 10.5 16 12l-2.5 1.5" />
+            </svg>
+          </span>
+          <span class="sidebar-toggle-text">收起边栏</span>
+        </button>
+      </div>
+      <div class="sidebar-section">
+        <p class="sidebar-label">工作模式</p>
+        <div class="nav-links mode-tabs sidebar-tabs">
+          <button class="nav-link active" data-mode="status" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" focusable="false">
+                <path d="M4 13.5a8 8 0 0 1 16 0" />
+                <path d="M12 13.5 16.5 9" />
+                <path d="M7 17h10" />
+              </svg>
+            </span>
+            <span class="nav-text">状态</span>
+          </button>
+          <button class="nav-link" data-mode="results" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" focusable="false">
+                <path d="M5 5.5h14" />
+                <path d="M7 10h10" />
+                <path d="M7 14h6" />
+                <path d="M6 20h12a2 2 0 0 0 2-2V4H4v14a2 2 0 0 0 2 2Z" />
+              </svg>
+            </span>
+            <span class="nav-text">结果</span>
+          </button>
+          <button class="nav-link" data-mode="settings" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" focusable="false">
+                <path d="M12 15.4a3.4 3.4 0 1 0 0-6.8 3.4 3.4 0 0 0 0 6.8Z" />
+                <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2a2 2 0 1 1-4 0V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1A2 2 0 1 1 4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H2.8a2 2 0 1 1 0-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7A2 2 0 1 1 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.6v-.2a2 2 0 1 1 4 0V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1A2 2 0 1 1 19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 1Z" />
+              </svg>
+            </span>
+            <span class="nav-text">设置</span>
+          </button>
+        </div>
+      </div>
+      <div class="sidebar-section sidebar-live">
+        <p class="sidebar-label">实时链路</p>
+        <dl>
+          <div><dt>数据源</dt><dd id="sidebar-backend">--</dd></div>
+          <div><dt>主机</dt><dd id="sidebar-host">--</dd></div>
+          <div><dt>更新时间</dt><dd id="sidebar-time">--</dd></div>
+        </dl>
+      </div>
+    </aside>
+
+    <main class="workspace workspace-shell">
+    <section class="shell-panel panel" id="status-shell">
+      <section class="focus-panel panel">
+        <div class="panel-head">
+          <div>
+            <span class="label">演示流程</span>
+            <h2>四方位采集、圆台裁切、点云合成与尺寸输出</h2>
+          </div>
+        </div>
+        <div class="focus-grid">
+          <div class="scan-stage vision-stage" data-vision-mode="rgb">
+            <div class="vision-switch" role="tablist" aria-label="视觉数据切换">
+              <button class="vision-mode active" data-vision-mode="rgb" type="button" aria-selected="true">RGB</button>
+              <button class="vision-mode" data-vision-mode="depth" type="button" aria-selected="false">Depth</button>
+            </div>
+            <div class="vision-frame vision-rgb active">
+              <img id="vision-rgb" alt="Xtion Pro Live RGB">
+            </div>
+            <div class="vision-frame vision-depth">
+              <img id="vision-depth" alt="深度画面 (Depth) 640 × 480@30fps">
+            </div>
+            <div id="vision-roi" class="vision-roi" hidden>
+              <span class="vision-roi-label">ROI</span>
+            </div>
+          </div>
+          <div class="focus-copy">
+            <div class="system-quick" aria-label="系统关键信息">
+              <div class="quick-gauge" data-gauge="temp">
+                <div class="gauge-ring"><strong id="hero-soc-temp">--</strong></div>
+                <span>SoC温度</span>
+              </div>
+              <div class="quick-gauge" data-gauge="cpu">
+                <div class="gauge-ring"><strong id="hero-cpu-usage">--</strong></div>
+                <span>总CPU</span>
+              </div>
+              <div class="quick-gauge" data-gauge="gpu">
+                <div class="gauge-ring"><strong id="hero-gpu-load">--</strong></div>
+                <span>GPU</span>
+              </div>
+              <div class="quick-gauge" data-gauge="npu">
+                <div class="gauge-ring"><strong id="hero-npu-load">--</strong></div>
+                <span>NPU</span>
+              </div>
+            </div>
+          </div>
+          <div class="focus-metrics">
+            <div class="metric">
+              <span>长度 X</span>
+              <strong id="dim-x">--</strong>
+              <small>mm</small>
+            </div>
+            <div class="metric">
+              <span>宽度 Z</span>
+              <strong id="dim-z">--</strong>
+              <small>mm</small>
+            </div>
+            <div class="metric">
+              <span>高度 Y</span>
+              <strong id="dim-y">--</strong>
+              <small>mm</small>
+            </div>
+            <div class="metric">
+              <span>翘曲度</span>
+              <strong id="warp">--</strong>
+              <small>mm</small>
+            </div>
+          </div>
+          <div class="rtthread-runtime" aria-label="RT-Thread 运行状态">
+            <div class="rtthread-runtime-head">
+              <div>
+                <span class="label">RT-Thread</span>
+                <strong>AMP 状态 ABI</strong>
+              </div>
+              <span id="rt-thread-runtime-state">--</span>
+            </div>
+            <div class="rtthread-runtime-grid">
+              <div class="rt-stat" data-rt-gauge="cpu">
+                <div class="gauge-ring rt-gauge-ring">
+                  <strong id="rt-thread-cpu">--</strong>
+                </div>
+                <span>RT CPU</span>
+              </div>
+              <div class="rt-stat" data-rt-gauge="idle">
+                <div class="gauge-ring rt-gauge-ring">
+                  <strong id="rt-thread-idle">--</strong>
+                </div>
+                <span>空闲率</span>
+              </div>
+            </div>
+            <dl class="rtthread-runtime-kv">
+              <div><dt>运行时间</dt><dd id="rt-thread-uptime">--</dd></div>
+              <div><dt>Tick</dt><dd id="rt-thread-tick">--</dd></div>
+              <div><dt>心跳</dt><dd id="rt-thread-heartbeat">--</dd></div>
+              <div><dt>线程</dt><dd id="rt-thread-threads">--</dd></div>
+              <div><dt>堆内存</dt><dd id="rt-thread-heap">--</dd></div>
+              <div><dt>Boot</dt><dd id="rt-thread-boot">--</dd></div>
+            </dl>
+          </div>
+          <section class="msh-side-panel is-hidden" id="msh-shell" aria-hidden="true">
+            <section class="msh-board">
+              <article class="panel msh-card">
+                <div class="panel-head">
+                  <div>
+              <span class="label">共享内存 MSH / 串口日志镜像</span>
+                    <h2>共享内存命令控制台</h2>
+                  </div>
+                  <span id="msh-state">等待命令</span>
+                </div>
+                <div class="msh-terminal-wrap">
+            <div class="msh-terminal" id="msh-output" aria-live="polite">共享内存 MSH / 串口日志镜像已就绪。
+硬件 uart3 串口仍是 RT-Thread 本地终端；网页通过共享内存执行 MSH 命令，并显示 RT console 日志镜像。
+</div>
+                  <button class="msh-jump-latest" id="msh-jump-latest" type="button" hidden aria-label="跳到最新日志" title="跳到最新日志">↓</button>
+                </div>
+                <div class="msh-command-row">
+                  <input id="msh-command" type="text" maxlength="79" spellcheck="false" autocomplete="off" placeholder="输入 MSH 命令，例如 mks_status">
+                  <button class="primary" id="msh-send" type="button">回车</button>
+                  <button id="msh-clear" type="button">清除</button>
+                </div>
+                <div class="msh-quick">
+                  <button type="button" data-msh-command="help">help</button>
+                  <button type="button" data-msh-command="free">free</button>
+                  <button type="button" data-msh-command="ps">ps</button>
+                  <button type="button" data-msh-command="mks_status">mks_status</button>
+                  <button type="button" data-msh-command="mks_dual_status">mks_dual_status</button>
+                </div>
+              </article>
+              <article class="panel msh-card msh-note">
+                <dl class="kv">
+                  <div><dt>链路</dt><dd>Linux / Web 通过共享内存 ABI 下发</dd></div>
+              <div><dt>串口</dt><dd>uart3 原 MSH 保留，rt_kprintf 日志同步镜像到网页</dd></div>
+                  <div><dt>保护</dt><dd>运动、复位、写参数类命令需要二次确认</dd></div>
+                  <div><dt>长度</dt><dd>命令最多 79 字节，匹配 FINSH_CMD_SIZE</dd></div>
+                </dl>
+              </article>
+            </section>
+          </section>
+          <div class="focus-motion-control" id="motion-control-panel">
+            <div class="motion-control-head">
+              <div>
+                <span class="label">运动控制</span>
+                <strong>RT-Thread 实时下发</strong>
+              </div>
+              <div class="motion-head-actions">
+                <label class="toggle-switch compact-toggle" for="realtime-follow">
+                  <input id="realtime-follow" type="checkbox">
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                  <span class="toggle-label">实时跟随</span>
+                </label>
+                <div class="control-toolbar-actions">
+                  <button class="primary" id="apply-control" type="button">发送当前值</button>
+                  <button id="reset-control" type="button">重置草稿</button>
+                </div>
+              </div>
+            </div>
+            <div class="action-feedback" id="action-feedback" data-state="idle">等待操作</div>
+
+            <div class="motion-control-grid">
+              <section class="motion-control-card gimbal-card">
+                <div class="motion-section-title">
+                  <h3>两轴云台</h3>
+                  <span>Pan / Tilt</span>
+                </div>
+                <div class="control-row">
+                  <label for="pan-angle">Pan</label>
+                  <input id="pan-angle" type="range" min="-180" max="180" value="0">
+                  <input id="pan-value" type="number" min="-180" max="180" value="0">
+                </div>
+                <div class="control-row">
+                  <label for="tilt-angle">Tilt</label>
+                  <input id="tilt-angle" type="range" min="-180" max="180" value="0">
+                  <input id="tilt-value" type="number" min="-180" max="180" value="0">
+                </div>
+                <div class="preset-stack">
+                  <div class="preset-group" aria-label="Pan presets">
+                    <button class="preset" data-action="gimbal--60">-60°</button>
+                    <button class="preset" data-action="gimbal-0">0°</button>
+                    <button class="preset" data-action="gimbal-60">+60°</button>
+                  </div>
+                  <div class="preset-group" aria-label="Tilt presets">
+                    <button class="preset" data-action="tilt--60">-60°</button>
+                    <button class="preset" data-action="tilt-0">0°</button>
+                    <button class="preset" data-action="tilt-60">+60°</button>
+                  </div>
+                </div>
+              </section>
+
+              <section class="motion-control-card turntable-card">
+                <div class="motion-section-title">
+                  <h3>转盘</h3>
+                  <span>角度定位</span>
+                </div>
+                <div class="control-row">
+                  <label for="turntable-angle">角度</label>
+                  <input id="turntable-angle" type="range" min="0" max="360" value="0">
+                  <input id="turntable-value" type="number" min="0" max="360" value="0">
+                </div>
+                <div class="preset-grid">
+                  <button class="preset preset-wide" data-action="turntable-zero">清零</button>
+                  <button class="preset" data-action="turntable-rel--45">-45°</button>
+                  <button class="preset" data-action="turntable-rel-45">+45°</button>
+                  <button class="preset" data-action="turntable-rel--90">-90°</button>
+                  <button class="preset" data-action="turntable-rel-90">+90°</button>
+                </div>
+              </section>
+
+              <section class="motion-control-card height-card">
+                <div class="motion-section-title">
+                  <h3>高度轴</h3>
+                  <span>升降</span>
+                </div>
+                <div class="control-row">
+                  <label for="height-mm">高度</label>
+                  <input id="height-mm" type="range" min="0" max="399" value="120">
+                  <input id="height-value" type="number" min="0" max="399" value="120">
+                </div>
+                <div class="control-actions height-actions">
+                  <button class="preset-wide" data-action="height-home">回零</button>
+                  <button data-action="height-up-50">上升50mm</button>
+                  <button data-action="height-down-50">下降50mm</button>
+                  <button data-action="height-up-25">上升25mm</button>
+                  <button data-action="height-down-25">下降25mm</button>
+                </div>
+              </section>
+            </div>
+
+            <div class="motion-flow-bar">
+              <button data-action="home">全轴回零</button>
+              <button data-action="scan-4">四角度采集</button>
+              <button data-action="merge-ply">生成 PLY</button>
+              <button data-action="measure-refresh">刷新检测</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="console-grid">
+        <article class="panel console-card console-motion">
+          <div class="panel-head">
+            <h3>运动状态</h3>
+            <span>RT-Thread AMP ABI</span>
+          </div>
+          <div class="axis-list" id="axis-list"></div>
+        </article>
+
+        <article class="panel console-card">
+          <div class="panel-head">
+            <h3>视觉链路</h3>
+            <span>Open3D / NumPy / AABB</span>
+          </div>
+          <dl class="kv">
+            <div><dt>相机</dt><dd id="camera">--</dd></div>
+            <div><dt>RGB</dt><dd id="rgb-mode">--</dd></div>
+            <div><dt>实时深度流</dt><dd id="depth-mode">--</dd></div>
+            <div><dt>点云原始点</dt><dd id="points-raw">--</dd></div>
+            <div><dt>测量滤波点</dt><dd id="points-filtered">--</dd></div>
+            <div><dt>裁切规则</dt><dd id="crop-rule">--</dd></div>
+          </dl>
+        </article>
+
+        <article class="panel console-card">
+          <div class="panel-head">
+            <h3>板端运行</h3>
+            <span id="host">--</span>
+          </div>
+          <dl class="kv">
+            <div><dt>IP</dt><dd id="ips">--</dd></div>
+            <div><dt>运行时间</dt><dd id="uptime">--</dd></div>
+            <div><dt>可用内存</dt><dd id="memory">--</dd></div>
+            <div><dt>CPU负载</dt><dd id="cpu-load">--</dd></div>
+            <div><dt>CPU占用</dt><dd id="cpu-usage">--</dd></div>
+            <div><dt>CPU频率</dt><dd id="cpu-freq">--</dd></div>
+            <div><dt>CPU温度</dt><dd id="cpu-temp">--</dd></div>
+            <div><dt>GPU占用</dt><dd id="gpu-load">--</dd></div>
+            <div><dt>GPU频率</dt><dd id="gpu-freq">--</dd></div>
+            <div><dt>GPU温度</dt><dd id="gpu-temp">--</dd></div>
+            <div><dt>NPU占用</dt><dd id="npu-load">--</dd></div>
+            <div><dt>NPU驱动读数</dt><dd id="npu-driver-load">--</dd></div>
+            <div><dt>NPU频率</dt><dd id="npu-freq">--</dd></div>
+            <div><dt>NPU温度</dt><dd id="npu-temp">--</dd></div>
+          </dl>
+        </article>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="panel-head">
+          <h3>事件记录</h3>
+          <span>最近操作</span>
+        </div>
+        <ol class="events" id="events"></ol>
+      </section>
+    </section>
+
+    <section class="shell-panel panel is-hidden" id="results-shell" aria-hidden="true">
+      <section class="results-board">
+        <div class="results-head">
+          <div>
+            <span class="label">历史结果</span>
+            <h2>采集结果时间线</h2>
+          </div>
+          <div class="results-actions">
+            <span id="results-updated">--</span>
+            <button class="primary" id="refresh-results" type="button">刷新结果</button>
+          </div>
+        </div>
+        <div class="results-summary" aria-label="结果统计">
+          <div class="result-stat">
+            <span>记录数</span>
+            <strong id="results-count">0</strong>
+          </div>
+          <div class="result-stat">
+            <span>有效结果</span>
+            <strong id="results-ready-count">0</strong>
+          </div>
+          <div class="result-stat">
+            <span>数据目录</span>
+            <strong id="results-root">--</strong>
+          </div>
+        </div>
+        <ol class="results-timeline" id="results-timeline"></ol>
+      </section>
+    </section>
+
+    <section class="shell-panel panel is-hidden" id="settings-shell" aria-hidden="true">
+      <section class="settings-board">
+        <article class="panel settings-card">
+          <div class="panel-head">
+            <div>
+              <span class="label">界面设置</span>
+              <h2>主题色</h2>
+            </div>
+            <span>实时生效</span>
+          </div>
+          <div class="settings-body">
+            <div class="theme-options" role="radiogroup" aria-label="主题色">
+              <button class="theme-option active" data-theme="cyan" type="button" aria-pressed="true">
+                <span class="theme-swatch theme-cyan" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>青绿</strong>
+                  <small>默认控制台</small>
+                </span>
+              </button>
+              <button class="theme-option" data-theme="amber" type="button" aria-pressed="false">
+                <span class="theme-swatch theme-amber" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>琥珀</strong>
+                  <small>暖色强调</small>
+                </span>
+              </button>
+              <button class="theme-option" data-theme="lime" type="button" aria-pressed="false">
+                <span class="theme-swatch theme-lime" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>荧绿</strong>
+                  <small>高可见度</small>
+                </span>
+              </button>
+              <button class="theme-option" data-theme="violet" type="button" aria-pressed="false">
+                <span class="theme-swatch theme-violet" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>紫蓝</strong>
+                  <small>冷调演示</small>
+                </span>
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel settings-card">
+          <div class="panel-head">
+            <div>
+              <span class="label">界面设置</span>
+              <h2>背景色</h2>
+            </div>
+            <span>全局生效</span>
+          </div>
+          <div class="settings-body">
+            <div class="background-options" role="radiogroup" aria-label="背景色">
+              <button class="background-option active" data-background="default" type="button" aria-pressed="true">
+                <span class="background-swatch bg-default" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>深黑</strong>
+                  <small>默认暗场</small>
+                </span>
+              </button>
+              <button class="background-option" data-background="blueprint" type="button" aria-pressed="false">
+                <span class="background-swatch bg-blueprint" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>墨蓝</strong>
+                  <small>工程蓝底</small>
+                </span>
+              </button>
+              <button class="background-option" data-background="graphite" type="button" aria-pressed="false">
+                <span class="background-swatch bg-graphite" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>石墨</strong>
+                  <small>低反光</small>
+                </span>
+              </button>
+              <button class="background-option" data-background="teal" type="button" aria-pressed="false">
+                <span class="background-swatch bg-teal" aria-hidden="true"></span>
+                <span class="theme-copy">
+                  <strong>暗青</strong>
+                  <small>冷色展台</small>
+                </span>
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel settings-card settings-card-wide">
+          <div class="panel-head">
+            <div>
+              <span class="label">界面设置</span>
+              <h2>默认缩放</h2>
+            </div>
+            <span>本地保存</span>
+          </div>
+          <div class="settings-body">
+            <div class="scale-options" role="radiogroup" aria-label="默认缩放比例">
+              <button class="scale-option active" data-scale="1" type="button" aria-pressed="true">100%</button>
+              <button class="scale-option" data-scale="1.25" type="button" aria-pressed="false">125%</button>
+              <button class="scale-option" data-scale="1.5" type="button" aria-pressed="false">150%</button>
+              <button class="scale-option" data-scale="1.75" type="button" aria-pressed="false">175%</button>
+              <button class="scale-option" data-scale="2" type="button" aria-pressed="false">200%</button>
+            </div>
+            <div class="scale-slider-wrap">
+              <span>100%</span>
+              <div class="scale-slider-control">
+                <span class="scale-slider-bubble" id="scale-slider-bubble">100%</span>
+                <input class="scale-slider" id="scale-slider" type="range" min="100" max="1000" step="1" value="100">
+              </div>
+              <span>1000%</span>
+            </div>
+            <div class="settings-summary">
+              <div class="settings-chip">
+                <span>当前主题</span>
+                <strong id="active-theme-label">青绿</strong>
+              </div>
+              <div class="settings-chip">
+                <span>当前背景</span>
+                <strong id="active-background-label">深黑</strong>
+              </div>
+              <div class="settings-chip">
+                <span>当前缩放</span>
+                <strong id="active-scale-label">100%</strong>
+              </div>
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button class="primary" id="reset-settings" type="button">恢复默认</button>
+          </div>
+        </article>
+      </section>
+    </section>
+    </main>
+  </div>
+
+  <script src="./app.js?v=20260707-msh-scroll-right"></script>
+</body>
+</html>

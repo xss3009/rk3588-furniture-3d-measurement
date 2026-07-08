@@ -1,0 +1,51 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Build outputs and binaries
+build/
+dist/
+out/
+output/
+Image/
+sdk_overlay/**/Image/
+sdk_overlay/**/build/
+exports/
+sdk_overlay/**/exports/
+.sconsign.dblite
+sdk_overlay/**/.sconsign.dblite
+*.o
+*.a
+*.so
+*.bin
+*.img
+*.elf
+*.map
+*.log
+
+# Capture/session data
+session_*/
+captures/
+capture_*/
+results/
+*.ply
+*.pcd
+*.tiff
+*.tif
+depth_raw_*.*
+rgb_*.png
+depth_*.png
+session.json
+
+# Report render intermediates
+rendered*/
+render_qc*/
+*.pdf
+
+# IDE/system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

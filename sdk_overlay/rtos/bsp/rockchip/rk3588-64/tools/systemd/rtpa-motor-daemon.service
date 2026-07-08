@@ -1,0 +1,17 @@
+[Unit]
+Description=RK3588 RTPA motor control daemon
+After=multi-user.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0007
+EnvironmentFile=-/etc/default/rtpa-motor-daemon
+# RTPA_MOTOR_DAEMON_CALIBRATION_JSON is read by rtpa_motor_daemon when non-empty.
+ExecStart=/usr/local/bin/rtpa_motor_daemon --socket $RTPA_MOTOR_DAEMON_SOCKET --bitrate $RTPA_MOTOR_DAEMON_CAN_BITRATE --timeout-ms $RTPA_MOTOR_DAEMON_TIMEOUT_MS
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

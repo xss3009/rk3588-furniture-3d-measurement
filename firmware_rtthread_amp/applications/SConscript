@@ -1,0 +1,13 @@
+from building import *
+
+cwd     = GetCurrentDir()
+src     = Glob('main.c') + Glob('*.cpp')
+CPPPATH = [cwd, str(Dir('#'))]
+
+if GetDepend(['RT_USING_RTPA']):
+    # rtpa_gimbal.c and rtpa_fsus_servo.c are included by this pattern.
+    src += Glob('rtpa_*.c')
+
+group = DefineGroup('Applications', src, depend = [''], CPPPATH = CPPPATH)
+
+Return('group')
