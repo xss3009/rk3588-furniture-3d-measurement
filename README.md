@@ -46,7 +46,7 @@ repo init \
 克隆本仓库后，将 `sdk_overlay/` 内容覆盖到官方 SDK 根目录：
 
 ```bash
-git clone https://github.com/xss3009/06_github_upload_repo.git rtpa_source
+git clone https://github.com/xss3009/rk3588-furniture-3d-measurement.git rtpa_source
 cd ~/LubanCat_SDK/Generic_SDK
 cp -a /path/to/rtpa_source/sdk_overlay/. .
 ```
