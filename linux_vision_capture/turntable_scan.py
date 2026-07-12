@@ -2,10 +2,8 @@
 """
 Turntable point-cloud cleanup and merge helper.
 
-Coordinate convention:
-- X/Z are the turntable plane axes.
-- Y is the height axis.
-- PLY units are millimetres.
+The calibrated turntable axis may have any 3D orientation. Legacy X/Z-center
+functions remain available and map to a Y-axis turntable. PLY units are mm.
 """
 
 from __future__ import annotations
@@ -16,6 +14,93 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+
+from turntable_calibration import load_turntable_roi
+
+
+ROI_RADIUS_MM = 125.0
+ROI_EDGE_MARGIN_MM = 3.0
+ROI_MIN_HEIGHT_MM = 2.0
+ROI_MAX_HEIGHT_MM = 400.0
+
+
+def _points_array(points: np.ndarray) -> np.ndarray:
+    pts = np.asarray(points)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError("points must be an Nx3 array")
+    return pts
+
+
+def _vector3(value: Sequence[float], name: str) -> np.ndarray:
+    vector = np.asarray(value, dtype=float)
+    if vector.shape != (3,) or not np.all(np.isfinite(vector)):
+        raise ValueError(f"{name} must contain three finite numbers")
+    return vector
+
+
+def _axis(
+    axis_point_mm: Sequence[float],
+    axis_direction: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray]:
+    point = _vector3(axis_point_mm, "axis_point_mm")
+    direction = _vector3(axis_direction, "axis_direction")
+    norm = float(np.linalg.norm(direction))
+    if norm <= 1e-12:
+        raise ValueError("axis_direction must be non-zero")
+    return point, direction / norm
+
+
+def crop_cylindrical_roi(
+    points: np.ndarray,
+    *,
+    axis_point_mm: Sequence[float],
+    axis_direction: Sequence[float],
+    radius_mm: float = ROI_RADIUS_MM,
+    margin_mm: float = ROI_EDGE_MARGIN_MM,
+    min_height_mm: float | None = ROI_MIN_HEIGHT_MM,
+    max_height_mm: float | None = ROI_MAX_HEIGHT_MM,
+) -> np.ndarray:
+    """Keep points inside a finite cylinder around an arbitrary 3D axis."""
+    pts = _points_array(points)
+    axis_point, axis_unit = _axis(axis_point_mm, axis_direction)
+    relative = pts.astype(float, copy=False) - axis_point
+    axial_distance = relative @ axis_unit
+    radial = relative - axial_distance[:, None] * axis_unit
+
+    if float(radius_mm) <= 0.0:
+        mask = np.ones(len(pts), dtype=bool)
+    else:
+        effective_radius = max(float(radius_mm) - float(margin_mm), 0.0)
+        radial_distance_squared = np.einsum("ij,ij->i", radial, radial)
+        mask = radial_distance_squared <= effective_radius * effective_radius
+    if min_height_mm is not None:
+        mask &= axial_distance >= float(min_height_mm)
+    if max_height_mm is not None:
+        mask &= axial_distance <= float(max_height_mm)
+    return pts[mask]
+
+
+def rotate_points_about_axis(
+    points: np.ndarray,
+    *,
+    angle_deg: float,
+    axis_point_mm: Sequence[float],
+    axis_direction: Sequence[float],
+) -> np.ndarray:
+    """Rotate Nx3 points around an arbitrary axis using Rodrigues' formula."""
+    pts = _points_array(points)
+    axis_point, axis_unit = _axis(axis_point_mm, axis_direction)
+    relative = pts.astype(float, copy=False) - axis_point
+    theta = math.radians(float(angle_deg))
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    parallel_scale = relative @ axis_unit
+    return (
+        relative * cos_t
+        + np.cross(axis_unit, relative) * sin_t
+        + parallel_scale[:, None] * axis_unit * (1.0 - cos_t)
+        + axis_point
+    )
 
 
 def crop_circular_platform(
@@ -28,24 +113,16 @@ def crop_circular_platform(
     max_height_mm: float | None = None,
 ) -> np.ndarray:
     """Keep points inside the circular platform and optional height window."""
-    pts = np.asarray(points)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError("points must be an Nx3 array")
-
-    if float(radius_mm) <= 0:
-        mask = np.ones(len(pts), dtype=bool)
-    else:
-        cx, cz = center_xz
-        effective_radius = max(float(radius_mm) - float(margin_mm), 0.0)
-        dx = pts[:, 0] - cx
-        dz = pts[:, 2] - cz
-        mask = (dx * dx + dz * dz) <= effective_radius * effective_radius
-
-    if min_height_mm is not None:
-        mask &= pts[:, 1] >= float(min_height_mm)
-    if max_height_mm is not None:
-        mask &= pts[:, 1] <= float(max_height_mm)
-    return pts[mask]
+    cx, cz = center_xz
+    return crop_cylindrical_roi(
+        points,
+        axis_point_mm=(cx, 0.0, cz),
+        axis_direction=(0.0, 1.0, 0.0),
+        radius_mm=radius_mm,
+        margin_mm=margin_mm,
+        min_height_mm=min_height_mm,
+        max_height_mm=max_height_mm,
+    )
 
 
 def inverse_turntable_rotation(
@@ -55,21 +132,13 @@ def inverse_turntable_rotation(
     center_xz: tuple[float, float],
 ) -> np.ndarray:
     """Rotate points around the Y axis by angle_deg to map a capture to the zero frame."""
-    pts = np.asarray(points)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError("points must be an Nx3 array")
-
-    theta = math.radians(float(angle_deg))
-    cos_t = math.cos(theta)
-    sin_t = math.sin(theta)
     cx, cz = center_xz
-
-    out = pts.copy()
-    x = pts[:, 0] - cx
-    z = pts[:, 2] - cz
-    out[:, 0] = x * cos_t - z * sin_t + cx
-    out[:, 2] = x * sin_t + z * cos_t + cz
-    return out
+    return rotate_points_about_axis(
+        points,
+        angle_deg=-float(angle_deg),
+        axis_point_mm=(cx, 0.0, cz),
+        axis_direction=(0.0, 1.0, 0.0),
+    )
 
 
 def _load_open3d():
@@ -114,14 +183,16 @@ def process_capture(
     path: Path,
     *,
     angle_deg: float,
-    center_xz: tuple[float, float],
-    radius_mm: float,
-    margin_mm: float,
-    min_height_mm: float | None,
-    max_height_mm: float | None,
-    voxel_mm: float,
-    neighbors: int,
-    std_ratio: float,
+    center_xz: tuple[float, float] | None = None,
+    radius_mm: float = ROI_RADIUS_MM,
+    margin_mm: float = ROI_EDGE_MARGIN_MM,
+    min_height_mm: float | None = ROI_MIN_HEIGHT_MM,
+    max_height_mm: float | None = ROI_MAX_HEIGHT_MM,
+    axis_point_mm: Sequence[float] | None = None,
+    axis_direction: Sequence[float] | None = None,
+    voxel_mm: float = 1.0,
+    neighbors: int = 30,
+    std_ratio: float = 2.0,
 ) -> np.ndarray:
     points, _ = read_points(path)
     return process_capture_geometry(
@@ -132,6 +203,8 @@ def process_capture(
         margin_mm=margin_mm,
         min_height_mm=min_height_mm,
         max_height_mm=max_height_mm,
+        axis_point_mm=axis_point_mm,
+        axis_direction=axis_direction,
         voxel_mm=voxel_mm,
         neighbors=neighbors,
         std_ratio=std_ratio,
@@ -142,27 +215,38 @@ def process_capture_geometry(
     points: np.ndarray,
     *,
     angle_deg: float,
-    center_xz: tuple[float, float],
-    radius_mm: float,
-    margin_mm: float,
-    min_height_mm: float | None,
-    max_height_mm: float | None,
+    center_xz: tuple[float, float] | None = None,
+    radius_mm: float = ROI_RADIUS_MM,
+    margin_mm: float = ROI_EDGE_MARGIN_MM,
+    min_height_mm: float | None = ROI_MIN_HEIGHT_MM,
+    max_height_mm: float | None = ROI_MAX_HEIGHT_MM,
+    axis_point_mm: Sequence[float] | None = None,
+    axis_direction: Sequence[float] | None = None,
     voxel_mm: float = 1.0,
     neighbors: int = 30,
     std_ratio: float = 2.0,
 ) -> np.ndarray:
-    cropped = crop_circular_platform(
+    if axis_point_mm is None and axis_direction is None:
+        cx, cz = center_xz if center_xz is not None else (0.0, 0.0)
+        axis_point_mm = (cx, 0.0, cz)
+        axis_direction = (0.0, 1.0, 0.0)
+    elif axis_point_mm is None or axis_direction is None:
+        raise ValueError("axis_point_mm and axis_direction must be provided together")
+
+    cropped = crop_cylindrical_roi(
         points,
-        center_xz=center_xz,
+        axis_point_mm=axis_point_mm,
+        axis_direction=axis_direction,
         radius_mm=radius_mm,
         margin_mm=margin_mm,
         min_height_mm=min_height_mm,
         max_height_mm=max_height_mm,
     )
-    rotated = inverse_turntable_rotation(
+    rotated = rotate_points_about_axis(
         cropped,
         angle_deg=-float(angle_deg),
-        center_xz=center_xz,
+        axis_point_mm=axis_point_mm,
+        axis_direction=axis_direction,
     )
     if voxel_mm <= 0 and neighbors <= 0:
         return rotated
@@ -181,6 +265,13 @@ def parse_center(value: str) -> tuple[float, float]:
     return float(parts[0]), float(parts[1])
 
 
+def parse_vector3(value: str) -> tuple[float, float, float]:
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError("vector must be X,Y,Z, for example 0,1,0")
+    return float(parts[0]), float(parts[1]), float(parts[2])
+
+
 def parse_angle_input(value: str) -> tuple[float, Path]:
     if "=" not in value:
         raise argparse.ArgumentTypeError("capture must be ANGLE=PLY_PATH")
@@ -197,11 +288,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         help="One capture as ANGLE_DEG=PLY_PATH. Repeat for 0/90/180/270.",
     )
+    parser.add_argument(
+        "--turntable-roi",
+        type=Path,
+        default=None,
+        help="Strict turntable_roi.json used by production merges.",
+    )
     parser.add_argument("--center-xz", type=parse_center, default=(0.0, 0.0), help="Turntable center in mm as X,Z.")
-    parser.add_argument("--radius-mm", type=float, default=0.0, help="Circular platform radius in mm. Set <=0 to disable X/Z circular crop.")
-    parser.add_argument("--margin-mm", type=float, default=5.0, help="Safety margin subtracted from platform radius.")
-    parser.add_argument("--min-height-mm", type=float, default=None, help="Minimum Y height to keep.")
-    parser.add_argument("--max-height-mm", type=float, default=None, help="Maximum Y height to keep.")
+    parser.add_argument("--axis-point-mm", type=parse_vector3, default=None, help="A point on the 3D turntable axis in mm as X,Y,Z.")
+    parser.add_argument("--axis-direction", type=parse_vector3, default=None, help="Turntable axis direction as X,Y,Z.")
+    parser.add_argument("--radius-mm", type=float, default=ROI_RADIUS_MM, help="Cylindrical ROI radius in mm.")
+    parser.add_argument("--margin-mm", type=float, default=ROI_EDGE_MARGIN_MM, help="Safety margin subtracted from ROI radius.")
+    parser.add_argument("--min-height-mm", type=float, default=ROI_MIN_HEIGHT_MM, help="Minimum axial height to keep.")
+    parser.add_argument("--max-height-mm", type=float, default=ROI_MAX_HEIGHT_MM, help="Maximum axial height to keep.")
     parser.add_argument("--voxel-mm", type=float, default=1.0, help="Voxel down-sampling size after crop/rotation.")
     parser.add_argument("--neighbors", type=int, default=30, help="Statistical outlier neighbor count.")
     parser.add_argument("--std-ratio", type=float, default=2.0, help="Statistical outlier standard deviation ratio.")
@@ -212,6 +311,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if (args.axis_point_mm is None) != (args.axis_direction is None):
+        parser.error("--axis-point-mm and --axis-direction must be provided together")
+    if args.turntable_roi is not None:
+        calibration = load_turntable_roi(args.turntable_roi)
+        args.axis_point_mm = calibration.axis.point_mm
+        args.axis_direction = calibration.axis.direction
+        args.radius_mm = calibration.roi.radius_mm
+        args.margin_mm = calibration.roi.edge_margin_mm
+        args.min_height_mm = calibration.roi.min_height_mm
+        args.max_height_mm = calibration.roi.max_height_mm
+    if args.radius_mm <= 0.0:
+        parser.error("--radius-mm must be positive; full-frame production merges are forbidden")
     all_points: list[np.ndarray] = []
 
     for angle, path in args.capture:
@@ -224,6 +335,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             margin_mm=args.margin_mm,
             min_height_mm=args.min_height_mm,
             max_height_mm=args.max_height_mm,
+            axis_point_mm=args.axis_point_mm,
+            axis_direction=args.axis_direction,
             voxel_mm=args.voxel_mm,
             neighbors=args.neighbors,
             std_ratio=args.std_ratio,

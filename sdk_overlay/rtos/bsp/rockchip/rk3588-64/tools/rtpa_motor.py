@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
 from typing import Dict, List, Optional
@@ -21,19 +22,39 @@ TILT = 1
 DEFAULT_BITRATE = 500000
 LOW_LATENCY_BITRATE = 1000000
 DEFAULT_MOTION_TIMEOUT_MS = 30000
+DEFAULT_LINKAGE_CAPTURE_TIMEOUT_MS = 120000
 
 RTPA_STEPPER_MOTOR_COUNT = 2
 RTPA_GIMBAL_AXIS_COUNT = 2
 RTPA_MSH_OUTPUT_MAX = 0x8000
 RTPA_MSH_CONSOLE_READ_MAX = 0x4000
 RTPA_MSH_STATUS_DONE = 3
+RTPA_LINKAGE_FLAG_BUSY = 1 << 0
+RTPA_LINKAGE_FLAG_CAPTURE_READY = 1 << 1
+RTPA_LINKAGE_STATE_IDLE = 0
+RTPA_LINKAGE_STATE_DONE = 8
+RTPA_LINKAGE_STATE_FAULT = 9
+RTPA_LINKAGE_STATE_ABORTED = 10
 
 
 class RtpaMotorError(RuntimeError):
-    def __init__(self, operation: str, code: int):
-        super().__init__(f"{operation} failed: {code}")
+    def __init__(
+        self,
+        operation: str,
+        code: int,
+        target: Optional[int] = None,
+        actual: Optional[int] = None,
+        error: Optional[int] = None,
+    ):
+        detail = ""
+        if target is not None and actual is not None and error is not None:
+            detail = f" target={target} actual={actual} error={error}"
+        super().__init__(f"{operation} failed: {code}{detail}")
         self.operation = operation
         self.code = code
+        self.target = target
+        self.actual = actual
+        self.error = error
 
 
 class _Context(ctypes.Structure):
@@ -146,6 +167,47 @@ class _MshExecResult(ctypes.Structure):
     ]
 
 
+class _LinkageStatus(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("version", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("heartbeat", ctypes.c_uint32),
+        ("last_seq", ctypes.c_uint32),
+        ("last_ack", ctypes.c_uint32),
+        ("last_result", ctypes.c_uint32),
+        ("last_error", ctypes.c_uint32),
+        ("rt_boot_count", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("task_type", ctypes.c_uint32),
+        ("task_state", ctypes.c_uint32),
+        ("current_step", ctypes.c_uint32),
+        ("capture_index", ctypes.c_uint32),
+        ("capture_ready_seq", ctypes.c_uint32),
+        ("capture_done_seq", ctypes.c_uint32),
+        ("safety_state", ctypes.c_uint32),
+        ("block_reason", ctypes.c_uint32),
+        ("updated_tick", ctypes.c_uint32),
+        ("started_tick", ctypes.c_uint32),
+        ("deadline_tick", ctypes.c_uint32),
+        ("stable_since_tick", ctypes.c_uint32),
+        ("target_turntable_mdeg", ctypes.c_int32),
+        ("target_height_um", ctypes.c_int32),
+        ("target_pan_mdeg", ctypes.c_int32),
+        ("target_tilt_mdeg", ctypes.c_int32),
+        ("actual_turntable_mdeg", ctypes.c_int32),
+        ("actual_height_um", ctypes.c_int32),
+        ("actual_pan_mdeg", ctypes.c_int32),
+        ("actual_tilt_mdeg", ctypes.c_int32),
+        ("moving_flags", ctypes.c_uint32),
+        ("fault_flags", ctypes.c_uint32),
+        ("stable_flags", ctypes.c_uint32),
+        ("abort_requested", ctypes.c_uint32),
+        ("update_seq", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 13),
+    ]
+
+
 def _default_library_path() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "librtpa_motor.so")
 
@@ -212,6 +274,59 @@ def _gimbal_axis_to_dict(status: _GimbalAxisStatus) -> Dict[str, int]:
         "voltage_mv": int(status.voltage_mv),
         "current_ma": int(status.current_ma),
         "flags": int(status.flags),
+    }
+
+
+def _linkage_status_to_dict(status: _LinkageStatus) -> Dict[str, object]:
+    flags = int(status.flags)
+    state = int(status.task_state)
+    return {
+        "available": True,
+        "magic": int(status.magic),
+        "version": int(status.version),
+        "size": int(status.size),
+        "heartbeat": int(status.heartbeat),
+        "last_seq": int(status.last_seq),
+        "last_ack": int(status.last_ack),
+        "last_result": int(status.last_result),
+        "last_error": int(status.last_error),
+        "rt_boot_count": int(status.rt_boot_count),
+        "flags": flags,
+        "busy": bool(flags & RTPA_LINKAGE_FLAG_BUSY)
+        or state not in {
+            RTPA_LINKAGE_STATE_IDLE,
+            RTPA_LINKAGE_STATE_DONE,
+            RTPA_LINKAGE_STATE_FAULT,
+            RTPA_LINKAGE_STATE_ABORTED,
+        },
+        "capture_ready": bool(flags & RTPA_LINKAGE_FLAG_CAPTURE_READY),
+        "task_type": int(status.task_type),
+        "task_state": state,
+        "current_step": int(status.current_step),
+        "capture_index": int(status.capture_index),
+        "capture_ready_seq": int(status.capture_ready_seq),
+        "capture_done_seq": int(status.capture_done_seq),
+        "safety_state": int(status.safety_state),
+        "block_reason": int(status.block_reason),
+        "updated_tick": int(status.updated_tick),
+        "started_tick": int(status.started_tick),
+        "deadline_tick": int(status.deadline_tick),
+        "stable_since_tick": int(status.stable_since_tick),
+        "target_turntable_mdeg": int(status.target_turntable_mdeg),
+        "target_height_um": int(status.target_height_um),
+        "target_pan_mdeg": int(status.target_pan_mdeg),
+        "target_tilt_mdeg": int(status.target_tilt_mdeg),
+        "actual_turntable_mdeg": int(status.actual_turntable_mdeg),
+        "actual_height_um": int(status.actual_height_um),
+        "actual_pan_mdeg": int(status.actual_pan_mdeg),
+        "actual_tilt_mdeg": int(status.actual_tilt_mdeg),
+        "moving_flags": int(status.moving_flags),
+        "fault_flags": int(status.fault_flags),
+        "stable_flags": int(status.stable_flags),
+        "abort_requested": bool(status.abort_requested),
+        "update_seq": int(status.update_seq),
+        "target_turntable_deg": round((int(status.target_turntable_mdeg) % 360000) / 1000.0, 3),
+        "actual_turntable_deg": round((int(status.actual_turntable_mdeg) % 360000) / 1000.0, 3),
     }
 
 
@@ -297,6 +412,19 @@ class RtpaMotor:
         self._lib.rtpa_motor_move_rel_counts.restype = ctypes.c_int
         self._lib.rtpa_motor_move_abs_counts.argtypes = self._lib.rtpa_motor_move_rel_counts.argtypes
         self._lib.rtpa_motor_move_abs_counts.restype = ctypes.c_int
+        for async_name in (
+            "rtpa_motor_move_rel_angle_mdeg_async",
+            "rtpa_motor_move_abs_angle_mdeg_async",
+            "rtpa_motor_move_rel_linear_um_async",
+            "rtpa_motor_move_abs_linear_um_async",
+        ):
+            async_fn = getattr(self._lib, async_name)
+            async_fn.argtypes = self._lib.rtpa_motor_move_rel_angle_mdeg.argtypes
+            async_fn.restype = ctypes.c_int
+        for async_name in ("rtpa_motor_move_rel_counts_async", "rtpa_motor_move_abs_counts_async"):
+            async_fn = getattr(self._lib, async_name)
+            async_fn.argtypes = self._lib.rtpa_motor_move_rel_counts.argtypes
+            async_fn.restype = ctypes.c_int
         self._lib.rtpa_gimbal_get_status.argtypes = [ctx_p, ctypes.POINTER(_GimbalStatusSnapshot)]
         self._lib.rtpa_gimbal_get_status.restype = ctypes.c_int
         self._lib.rtpa_gimbal_move_abs_mdeg.argtypes = [
@@ -311,6 +439,10 @@ class RtpaMotor:
         self._lib.rtpa_gimbal_move_abs_mdeg.restype = ctypes.c_int
         self._lib.rtpa_gimbal_move_rel_mdeg.argtypes = self._lib.rtpa_gimbal_move_abs_mdeg.argtypes
         self._lib.rtpa_gimbal_move_rel_mdeg.restype = ctypes.c_int
+        self._lib.rtpa_gimbal_move_abs_mdeg_async.argtypes = self._lib.rtpa_gimbal_move_abs_mdeg.argtypes
+        self._lib.rtpa_gimbal_move_abs_mdeg_async.restype = ctypes.c_int
+        self._lib.rtpa_gimbal_move_rel_mdeg_async.argtypes = self._lib.rtpa_gimbal_move_abs_mdeg.argtypes
+        self._lib.rtpa_gimbal_move_rel_mdeg_async.restype = ctypes.c_int
         self._lib.rtpa_gimbal_stop.argtypes = [ctx_p, ctypes.c_uint32]
         self._lib.rtpa_gimbal_stop.restype = ctypes.c_int
         self._lib.rtpa_gimbal_damping.argtypes = [ctx_p, ctypes.c_uint32, ctypes.c_uint32]
@@ -368,6 +500,22 @@ class RtpaMotor:
                 ctypes.POINTER(ctypes.c_uint32),
             ]
             self._msh_read_console_log_fn.restype = ctypes.c_int
+        self._linkage_get_status_fn = getattr(self._lib, "rtpa_linkage_get_status", None)
+        if self._linkage_get_status_fn is not None:
+            self._linkage_get_status_fn.argtypes = [ctx_p, ctypes.POINTER(_LinkageStatus)]
+            self._linkage_get_status_fn.restype = ctypes.c_int
+        self._linkage_start_scan4_fn = getattr(self._lib, "rtpa_linkage_start_scan4", None)
+        if self._linkage_start_scan4_fn is not None:
+            self._linkage_start_scan4_fn.argtypes = [ctx_p, ctypes.c_uint32]
+            self._linkage_start_scan4_fn.restype = ctypes.c_int
+        self._linkage_abort_fn = getattr(self._lib, "rtpa_linkage_abort", None)
+        if self._linkage_abort_fn is not None:
+            self._linkage_abort_fn.argtypes = [ctx_p]
+            self._linkage_abort_fn.restype = ctypes.c_int
+        self._linkage_capture_done_fn = getattr(self._lib, "rtpa_linkage_mark_capture_done", None)
+        if self._linkage_capture_done_fn is not None:
+            self._linkage_capture_done_fn.argtypes = [ctx_p, ctypes.c_uint32]
+            self._linkage_capture_done_fn.restype = ctypes.c_int
 
     def close(self) -> None:
         if getattr(self, "_ctx", None):
@@ -385,7 +533,28 @@ class RtpaMotor:
 
     def _call(self, name: str, *args) -> None:
         ret = getattr(self._lib, name)(self._ctx, *args)
-        _check_ret(name, ret)
+        if ret == 0:
+            return
+
+        target: Optional[int] = None
+        actual: Optional[int] = None
+        error: Optional[int] = None
+        try:
+            if name.startswith("rtpa_motor_move_") and args:
+                motor = int(args[0])
+                axis_status = self.status()["motors"][motor]
+                target = int(axis_status["target_position_counts"])
+                actual = int(axis_status["actual_position_counts"])
+            elif name.startswith("rtpa_gimbal_move_") and args:
+                axis = int(args[0])
+                axis_status = self.gimbal_status()["axes"][axis]
+                target = int(axis_status["target_mdeg"])
+                actual = int(axis_status["actual_mdeg"])
+            if target is not None and actual is not None:
+                error = target - actual
+        except (IndexError, KeyError, RtpaMotorError):
+            target = actual = error = None
+        raise RtpaMotorError(name, ret, target=target, actual=actual, error=error)
 
     def set_can_bitrate(self, bitrate: int) -> None:
         ret = self._lib.rtpa_motor_set_can_bitrate(self._ctx, _check_bitrate(int(bitrate)))
@@ -490,6 +659,24 @@ class RtpaMotor:
     def move_abs_counts(self, motor: int, counts: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
         self._call("rtpa_motor_move_abs_counts", int(motor), int(counts), int(rpm), int(timeout_ms))
 
+    def move_rel_turntable_mdeg_async(self, mdeg: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_rel_angle_mdeg_async", TURNTABLE, int(mdeg), int(rpm), int(timeout_ms))
+
+    def move_abs_turntable_mdeg_async(self, mdeg: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_abs_angle_mdeg_async", TURNTABLE, int(mdeg), int(rpm), int(timeout_ms))
+
+    def move_rel_linear_um_async(self, um: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_rel_linear_um_async", LINEAR, int(um), int(rpm), int(timeout_ms))
+
+    def move_abs_linear_um_async(self, um: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_abs_linear_um_async", LINEAR, int(um), int(rpm), int(timeout_ms))
+
+    def move_rel_counts_async(self, motor: int, counts: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_rel_counts_async", int(motor), int(counts), int(rpm), int(timeout_ms))
+
+    def move_abs_counts_async(self, motor: int, counts: int, rpm: int = 0, timeout_ms: int = DEFAULT_MOTION_TIMEOUT_MS) -> None:
+        self._call("rtpa_motor_move_abs_counts_async", int(motor), int(counts), int(rpm), int(timeout_ms))
+
     def gimbal_move_abs_mdeg(
         self,
         axis: int,
@@ -526,6 +713,36 @@ class RtpaMotor:
             int(velocity_dps),
             int(power_mw),
             int(timeout_ms),
+        )
+
+    def gimbal_move_abs_mdeg_async(
+        self,
+        axis: int,
+        target_mdeg: int,
+        interval_ms: int = 0,
+        velocity_dps: int = 0,
+        power_mw: int = 0,
+        timeout_ms: int = 0,
+    ) -> None:
+        self._call(
+            "rtpa_gimbal_move_abs_mdeg_async",
+            int(axis), int(target_mdeg), int(interval_ms),
+            int(velocity_dps), int(power_mw), int(timeout_ms),
+        )
+
+    def gimbal_move_rel_mdeg_async(
+        self,
+        axis: int,
+        delta_mdeg: int,
+        interval_ms: int = 0,
+        velocity_dps: int = 0,
+        power_mw: int = 0,
+        timeout_ms: int = 0,
+    ) -> None:
+        self._call(
+            "rtpa_gimbal_move_rel_mdeg_async",
+            int(axis), int(delta_mdeg), int(interval_ms),
+            int(velocity_dps), int(power_mw), int(timeout_ms),
         )
 
     def gimbal_stop(self, axis: int) -> None:
@@ -637,3 +854,29 @@ class RtpaMotor:
             "write_seq": int(write_seq.value),
             "dropped": int(dropped.value),
         }
+
+    def linkage_status(self) -> Dict[str, object]:
+        if self._linkage_get_status_fn is None:
+            return {"available": False, "busy": False, "error": "rtpa_linkage_get_status unavailable"}
+        snapshot = _LinkageStatus()
+        ret = self._linkage_get_status_fn(self._ctx, ctypes.byref(snapshot))
+        _check_ret("rtpa_linkage_get_status", ret)
+        return _linkage_status_to_dict(snapshot)
+
+    def linkage_start_scan4(self, timeout_ms: int = DEFAULT_LINKAGE_CAPTURE_TIMEOUT_MS) -> None:
+        if self._linkage_start_scan4_fn is None:
+            raise RtpaMotorError("rtpa_linkage_start_scan4", -errno.ENODEV)
+        ret = self._linkage_start_scan4_fn(self._ctx, int(timeout_ms))
+        _check_ret("rtpa_linkage_start_scan4", ret)
+
+    def linkage_abort(self) -> None:
+        if self._linkage_abort_fn is None:
+            raise RtpaMotorError("rtpa_linkage_abort", -errno.ENODEV)
+        ret = self._linkage_abort_fn(self._ctx)
+        _check_ret("rtpa_linkage_abort", ret)
+
+    def linkage_mark_capture_done(self, capture_ready_seq: int) -> None:
+        if self._linkage_capture_done_fn is None:
+            raise RtpaMotorError("rtpa_linkage_mark_capture_done", -errno.ENODEV)
+        ret = self._linkage_capture_done_fn(self._ctx, int(capture_ready_seq))
+        _check_ret("rtpa_linkage_mark_capture_done", ret)

@@ -1,0 +1,4 @@
+# RKNN-Toolkit2 is distributed as a platform/Python-specific vendor wheel.
+# Install the wheel matching the RK3588 SDK and host Python from Rockchip's
+# rknn-toolkit2/packages directory. Verify it with:
+#   python -m npu.convert_rknn --check

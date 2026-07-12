@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+#define RTPA_LINKAGE_DEFAULT_CAPTURE_TIMEOUT_MS 120000U
+
 struct rtpa_motor_context;
 
 struct rtpa_motor_options
@@ -89,6 +91,18 @@ int rtpa_motor_move_rel_counts(struct rtpa_motor_context *ctx, uint32_t motor,
                                int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms);
 int rtpa_motor_move_abs_counts(struct rtpa_motor_context *ctx, uint32_t motor,
                                int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_rel_angle_mdeg_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                         int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_abs_angle_mdeg_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                         int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_rel_linear_um_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                        int32_t um, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_abs_linear_um_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                        int32_t um, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_rel_counts_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                     int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms);
+int rtpa_motor_move_abs_counts_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                     int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms);
 int rtpa_motor_set_can_bitrate(struct rtpa_motor_context *ctx, uint32_t bitrate);
 
 int rtpa_gimbal_get_status(struct rtpa_motor_context *ctx, struct rtpa_gimbal_status_snapshot *status);
@@ -100,6 +114,14 @@ int rtpa_gimbal_move_rel_mdeg(struct rtpa_motor_context *ctx, uint32_t axis,
                               int32_t delta_mdeg, uint32_t interval_ms,
                               uint32_t velocity_dps, uint32_t power_mw,
                               uint32_t timeout_ms);
+int rtpa_gimbal_move_abs_mdeg_async(struct rtpa_motor_context *ctx, uint32_t axis,
+                                    int32_t target_mdeg, uint32_t interval_ms,
+                                    uint32_t velocity_dps, uint32_t power_mw,
+                                    uint32_t timeout_ms);
+int rtpa_gimbal_move_rel_mdeg_async(struct rtpa_motor_context *ctx, uint32_t axis,
+                                    int32_t delta_mdeg, uint32_t interval_ms,
+                                    uint32_t velocity_dps, uint32_t power_mw,
+                                    uint32_t timeout_ms);
 int rtpa_gimbal_stop(struct rtpa_motor_context *ctx, uint32_t axis);
 int rtpa_gimbal_damping(struct rtpa_motor_context *ctx, uint32_t axis, uint32_t power_mw);
 int rtpa_gimbal_wheel(struct rtpa_motor_context *ctx, uint32_t axis,
@@ -121,6 +143,11 @@ int rtpa_msh_exec(struct rtpa_motor_context *ctx, const char *command,
 int rtpa_msh_read_console_log(struct rtpa_motor_context *ctx, char *output,
                               uint32_t output_size, uint32_t *write_seq,
                               uint32_t *dropped);
+
+int rtpa_linkage_get_status(struct rtpa_motor_context *ctx, struct rtpa_linkage_status *status);
+int rtpa_linkage_start_scan4(struct rtpa_motor_context *ctx, uint32_t capture_timeout_ms);
+int rtpa_linkage_abort(struct rtpa_motor_context *ctx);
+int rtpa_linkage_mark_capture_done(struct rtpa_motor_context *ctx, uint32_t capture_ready_seq);
 
 #ifdef __cplusplus
 }

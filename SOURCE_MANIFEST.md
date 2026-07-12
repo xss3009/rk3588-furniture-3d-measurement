@@ -1,35 +1,34 @@
-# 源码抽取清单
+# Source Manifest
 
-本仓库是比赛上传用可复现 overlay 代码仓，不是完整 RK3588 SDK。仓库同时保留便于阅读的分组目录，以及可覆盖回完整 SDK 的 `sdk_overlay/` 相对路径目录。
+本清单说明 `06_github_upload_repo` 中各目录来源和上传边界。
 
-完整 SDK 按野火/鲁班猫官方 `LubanCat/manifests` 仓库获取，本作品开发基线使用 `lubancat_linux_generic.xml`，本机 SDK 当前解析到 `lubancat_linux/lubancat_linux_generic_20260114.xml`。具体复现步骤见 `README.md` 的“开源范围与官方 SDK 复现”部分。
+`sdk_overlay/` 只是作品相关文件的原路径覆盖包，不是完整 RK3588 SDK，也不能脱离同版本完整 SDK、rootfs 和工具链独立替代上游 SDK。
 
-## 已抽取内容
+## 来源
 
-| 目标目录 | 来源 | 说明 |
-| --- | --- | --- |
-| `firmware_rtthread_amp/applications` | `rtos/bsp/rockchip/rk3588-64/applications` | RT-Thread AMP 应用层源码，包含运动控制、云台控制、共享内存 ABI、MSH 和系统状态 |
-| `firmware_rtthread_amp/board` | `rtos/bsp/rockchip/rk3588-64/board` | RK3588 板级配置、IOMUX 和 defconfig |
-| `firmware_rtthread_amp/tools` | `rtos/bsp/rockchip/rk3588-64/tools` | Linux 侧调试脚本、daemon 源码、systemd 服务文件和 CAN 诊断工具源码 |
-| `firmware_rtthread_amp/docs` | `rtos/bsp/rockchip/rk3588-64/docs` | CAN 电机接口、Linux 共享内存接口、电路板设计和调试说明 |
-| `firmware_rtthread_amp/tests` | `rtos/bsp/rockchip/rk3588-64/tests` | 与本作品相关的静态测试脚本 |
-| `linux_dashboard` | `rtos/linux_vision/dashboard` | 网页控制中心后端、前端页面、样式和测试 |
-| `linux_vision_capture` | `rtos/linux_vision` | RGB-D 相机采集、点云生成、四角度/多位置采集、C++ 图像流和测试 |
-| `docs_assets_min` | `H:/BiSai/26QianSai/04_docs_assets/figures` | 报告和 README 需要引用的核心图件 |
-| `sdk_overlay/rtos/bsp/rockchip/rk3588-64` | `rtos/bsp/rockchip/rk3588-64` | 可覆盖回完整 SDK 的 RT-Thread AMP BSP、构建配置、源码、脚本、文档和测试 |
+- `firmware_rtthread_amp/`：来自 `Generic_SDK/rtos/bsp/rockchip/rk3588-64` 的 BSP 关键源码、配置、工具、测试和文档。
+- `sdk_overlay/rtos/bsp/rockchip/rk3588-64/`：保持 SDK 原始相对路径的 overlay，可直接覆盖到完整 SDK 根目录。
+- `sdk_overlay/rtos/bsp/rockchip/common/`：CANFD 驱动、RK3588 HAL/CMSIS 中与本作品 AMP/CAN 链路相关的公共层改动。
+- `sdk_overlay/device/rockchip/`：单一 `amp3` 载荷的 FIT 描述和 AMP 打包脚本。
+- `sdk_overlay/kernel-6.1/arch/arm64/boot/dts/rockchip/`：Linux 侧 AMP、共享内存和 RPMsg 内存保留配置。
+- `linux_dashboard/`：来自 `Generic_SDK/rtos/linux_vision/dashboard`，包含当前最新 `dashboard_server.py` 和前端静态资源。
+- `linux_vision_capture/`：来自 `Generic_SDK/rtos/linux_vision` 的采集、点云和视觉处理代码，不包含采集结果数据。
+- `docs_assets_min/`：报告和 README 需要引用的少量核心图件。
 
-## 明确未纳入内容
+## 不包含
 
-- 完整 `Generic_SDK`
-- rootfs、Ubuntu/Debian binary 目录和完整系统镜像
-- `exports/`、`Image/`、`*.img`、`*.bin` 等构建/烧录产物
-- `tmp/`、日志、缓存、`__pycache__`
-- 旧版报告渲染目录、页面 PNG、PDF 中间件
-- 采集 session、大体积 RGB/Depth/PLY 原始数据
-- 与本作品无关的 BSP 示例、第三方示例和历史调试快照
+- 完整 RK3588 SDK、rootfs、交叉工具链。
+- `build/`、`Image/`、`exports/`、`.sconsign.dblite`。
+- `*.img`、`*.bin`、`*.elf`、`*.map`、`*.so`、`*.a`。
+- 采集 session、RGB/Depth 原始大数据、`*.ply`、日志和缓存。
+- 报告渲染中间目录、PDF、临时文件。
 
-## 使用方式
+## 当前关键更新
 
-若需要重新构建 RT-Thread AMP 固件，请准备同版本完整 SDK，将 `sdk_overlay/` 内容覆盖到 SDK 根目录，然后进入 `rtos/bsp/rockchip/rk3588-64` 使用原 SDK 工具链构建 FIT 格式 `amp.img`。本仓库不能单独替代完整 SDK，但能保存本作品相关源码、构建配置和复现说明。
-
-`firmware_rtthread_amp/` 是便于评审阅读的精简分组视图；`sdk_overlay/` 是用于复现构建的原路径视图。两者内容有重叠，最终构建复现以 `sdk_overlay/` 为准。
+- RT-Thread 联动控制、低位防撞、安全状态、云台 busy guard 和空闲保持修正。
+- Linux dashboard 运动中重复点击跳过、结果时间线、PLY 读取接口和导入结果展示支持。
+- 视觉采集链路保留 RGB-D/PLY/session 元数据、OpenNI2/RGA/Open3D 入口，并包含 xHCI 自动恢复和采集子进程隔离。
+- 现场板卡为 `192.168.3.156`；已验证 `amp.img` SHA256 为 `d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7`，烧录范围仍仅限 AMP 分区中的 FIT `amp.img`。
+- 稳定相机模式为 RGB `640x480@15` + Depth `640x480@30`；`turntable_roi.json` 的转盘直径为 `250 mm`，标定姿态为高度 `375 mm`、Pan `0`、Tilt `70`。
+- 2026-07-12 三轮四角度采集通过；从高度 `325 mm`、Tilt `50.7` 的任意姿态自动预置后，第四轮也通过，采集握手 `ready/done=4/4`；高度 `0-399 mm` 全量程通过。
+- 上述验收不证明完全安全：高 Tilt 碰撞边界仍需人工限制，GPIO 急停软件全轴覆盖尚未证明。本轮事实校正未修改比赛报告。

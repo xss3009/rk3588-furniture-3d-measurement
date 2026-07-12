@@ -16,6 +16,7 @@
 #define GPIO1_D7 GPIO_PIN_D7
 
 #define RTPA_FSUS_UART_TIMEOUT_MS     500U
+#define RTPA_FSUS_ANGLE_TIMEOUT_MS    200U
 #define RTPA_FSUS_MAX_PAYLOAD         32U
 #define RTPA_FSUS_FRAME_OVERHEAD      5U
 #define RTPA_FSUS_FRAME_MAX           (RTPA_FSUS_MAX_PAYLOAD + RTPA_FSUS_FRAME_OVERHEAD)
@@ -295,11 +296,12 @@ static int fsus_recv_frame_locked(struct rtpa_fsus_frame *frame, rt_uint32_t tim
     return -RT_ETIMEOUT;
 }
 
-static int fsus_exchange_locked(rt_uint8_t cmd,
-                                const rt_uint8_t *tx_payload,
-                                rt_uint8_t tx_len,
-                                struct rtpa_fsus_frame *rx_frame,
-                                rt_uint32_t timeout_ms)
+static int fsus_exchange_locked_ex(rt_uint8_t cmd,
+                                   const rt_uint8_t *tx_payload,
+                                   rt_uint8_t tx_len,
+                                   struct rtpa_fsus_frame *rx_frame,
+                                   rt_uint32_t timeout_ms,
+                                   rt_bool_t tolerate_bad_checksum)
 {
     int ret;
 
@@ -317,6 +319,12 @@ static int fsus_exchange_locked(rt_uint8_t cmd,
     ret = fsus_recv_frame_locked(rx_frame, timeout_ms);
     if (ret != RT_EOK)
     {
+        if (tolerate_bad_checksum &&
+            (ret == -RT_ERROR) &&
+            (rx_frame->cmd == cmd))
+        {
+            return RT_EOK;
+        }
         return ret;
     }
 
@@ -326,6 +334,20 @@ static int fsus_exchange_locked(rt_uint8_t cmd,
     }
 
     return RT_EOK;
+}
+
+static int fsus_exchange_locked(rt_uint8_t cmd,
+                                const rt_uint8_t *tx_payload,
+                                rt_uint8_t tx_len,
+                                struct rtpa_fsus_frame *rx_frame,
+                                rt_uint32_t timeout_ms)
+{
+    return fsus_exchange_locked_ex(cmd,
+                                   tx_payload,
+                                   tx_len,
+                                   rx_frame,
+                                   timeout_ms,
+                                   RT_FALSE);
 }
 
 static rt_int32_t fsus_unpack_decideg16(const rt_uint8_t *payload)
@@ -419,7 +441,17 @@ static int fsus_query_angle(rt_uint8_t servo_id, rt_int32_t *angle_mdeg)
     int ret;
 
     payload[0] = servo_id;
-    ret = fsus_exchange_locked(FSUS_CMD_QUERY_ANGLE, payload, 1U, &frame, RTPA_FSUS_UART_TIMEOUT_MS);
+    /*
+     * Some FashionStar UART servo firmware revisions occasionally return a
+     * bad checksum for angle readback while the header, command and payload
+     * are valid. Keep strict checksum checks for all other commands.
+     */
+    ret = fsus_exchange_locked_ex(FSUS_CMD_QUERY_ANGLE,
+                                  payload,
+                                  1U,
+                                  &frame,
+                                  RTPA_FSUS_ANGLE_TIMEOUT_MS,
+                                  RT_TRUE);
     if ((ret == RT_EOK) && (frame.len >= 3U) && (frame.payload[0] == servo_id))
     {
         if (angle_mdeg != RT_NULL)
@@ -439,7 +471,12 @@ static int fsus_query_angle_mturn(rt_uint8_t servo_id, rt_int32_t *angle_mdeg)
     int ret;
 
     payload[0] = servo_id;
-    ret = fsus_exchange_locked(FSUS_CMD_QUERY_ANGLE_MTURN, payload, 1U, &frame, RTPA_FSUS_UART_TIMEOUT_MS);
+    ret = fsus_exchange_locked_ex(FSUS_CMD_QUERY_ANGLE_MTURN,
+                                  payload,
+                                  1U,
+                                  &frame,
+                                  RTPA_FSUS_ANGLE_TIMEOUT_MS,
+                                  RT_TRUE);
     /*
      * Vendor SDKs agree on payload[0] = servo_id and payload[1..4] = int32
      * multi-turn angle in deci-degrees. Some versions append an extra int16
@@ -637,23 +674,14 @@ static int fsus_set_baudrate(rt_uint8_t servo_id, rt_uint32_t baudrate)
 
 static int fsus_clear_error(rt_uint8_t servo_id)
 {
-    struct rtpa_fsus_frame frame;
-    rt_uint8_t payload[1];
-    int ret;
+    rt_bool_t online = RT_FALSE;
 
-    payload[0] = servo_id;
-    ret = fsus_exchange_locked(FSUS_CMD_RESET_USER_DATA,
-                               payload,
-                               sizeof(payload),
-                               &frame,
-                               RTPA_FSUS_UART_TIMEOUT_MS);
-    if ((ret == RT_EOK) && (frame.len >= 2U) &&
-        (frame.payload[0] == servo_id) && (frame.payload[1] == 1U))
-    {
-        return RT_EOK;
-    }
-
-    return (ret == RT_EOK) ? -RT_ERROR : ret;
+    /*
+     * FSUS_CMD_RESET_USER_DATA restores user parameters, including the servo
+     * ID on tested units. Treat "clear error" as a non-destructive liveness
+     * probe and let the gimbal layer clear its own fault flags.
+     */
+    return fsus_ping(servo_id, &online);
 }
 
 int rtpa_fsus_servo_init(void)

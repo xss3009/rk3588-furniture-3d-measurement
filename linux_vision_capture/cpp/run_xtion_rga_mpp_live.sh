@@ -6,15 +6,13 @@ cd "$(dirname "$0")"
 PORT="${PORT:-8080}"
 WIDTH="${WIDTH:-640}"
 HEIGHT="${HEIGHT:-480}"
-FPS="${FPS:-30}"
+FPS="${FPS:-15}"
 OUTPUT_WIDTH="${OUTPUT_WIDTH:-640}"
 OUTPUT_HEIGHT="${OUTPUT_HEIGHT:-480}"
 QUALITY="${QUALITY:-75}"
 LOG="${LOG:-xtion_rga_mpp_mjpeg.log}"
 
-fuser -k "${PORT}/tcp" >/dev/null 2>&1 || true
-
-./xtion_rga_mpp_mjpeg \
+exec ./xtion_rga_mpp_mjpeg \
   --port "${PORT}" \
   --width "${WIDTH}" \
   --height "${HEIGHT}" \

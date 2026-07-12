@@ -1,0 +1,15 @@
+RK3588 RTPA MKS CAN smoke test
+time=2026-06-16T03:41:00+08:00
+cli=./rtpa_stepper_cli
+bitrate=500000
+move_test=0
+
+### status: initial
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":200,"last_seq":1,"last_ack":1,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### status: after_1s
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":200,"last_seq":1,"last_ack":1,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":3,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}

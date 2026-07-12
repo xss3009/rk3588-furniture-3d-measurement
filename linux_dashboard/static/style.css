@@ -896,6 +896,9 @@ body.sidebar-collapsed .nav-link.active {
 }
 
 .motion-control-grid {
+  --motion-action-row-h: 28px;
+  --motion-action-row-gap: 4px;
+  --motion-action-stack-h: calc((var(--motion-action-row-h) * 3) + (var(--motion-action-row-gap) * 2));
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr) minmax(0, 1fr);
@@ -997,7 +1000,36 @@ body.sidebar-collapsed .nav-link.active {
 }
 
 .focus-motion-control .motion-control-grid .height-actions {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(3, minmax(var(--motion-action-row-h), 1fr));
+  height: var(--motion-action-stack-h);
+  min-height: var(--motion-action-stack-h);
+  align-content: stretch;
+  padding-top: 0;
+  gap: var(--motion-action-row-gap);
+}
+
+.height-action-row {
+  display: grid;
+  gap: var(--motion-action-row-gap);
+  min-width: 0;
+  min-height: var(--motion-action-row-h);
+}
+
+.height-action-row-home {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.height-action-row-up,
+.height-action-row-down {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.focus-motion-control .motion-control-grid .height-action-row button {
+  min-width: 0;
+  height: 100%;
+  min-height: var(--motion-action-row-h);
+  padding: 0 6px;
 }
 
 .focus-motion-control .motion-control-grid .preset-wide {
@@ -1006,11 +1038,18 @@ body.sidebar-collapsed .nav-link.active {
 
 .focus-motion-control .motion-control-grid .preset-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  min-height: 62px;
-  align-content: end;
-  padding-top: 8px;
+  grid-template-rows: repeat(3, minmax(var(--motion-action-row-h), 1fr));
+  gap: var(--motion-action-row-gap);
+  height: var(--motion-action-stack-h);
+  min-height: var(--motion-action-stack-h);
+  align-content: stretch;
+  padding-top: 0;
   margin-top: auto;
+}
+
+.focus-motion-control .motion-control-grid .preset-grid button {
+  height: 100%;
+  min-height: var(--motion-action-row-h);
 }
 
 .focus-motion-control .motion-control-grid .preset-stack {
@@ -1024,7 +1063,7 @@ body.sidebar-collapsed .nav-link.active {
 
 .focus-motion-control .motion-control-grid .preset-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -1231,6 +1270,44 @@ input:focus-visible {
   font-weight: 800;
   line-height: 20px;
   letter-spacing: 0;
+}
+
+.vision-capture-indicator {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  max-width: calc(100% - 28px);
+  padding: 0 14px;
+  border: 1px solid color-mix(in srgb, var(--lime) 54%, transparent);
+  border-radius: 999px;
+  background: rgba(4, 12, 15, .86);
+  color: color-mix(in srgb, var(--lime) 78%, white);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, .38),
+    0 10px 26px rgba(0, 0, 0, .34),
+    0 0 20px color-mix(in srgb, var(--lime) 24%, transparent);
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0;
+  pointer-events: none;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.vision-capture-indicator[hidden] {
+  display: none;
+}
+
+.vision-capture-dots {
+  display: inline-block;
+  min-width: 20px;
+  text-align: left;
 }
 
 .metric {
@@ -2090,6 +2167,10 @@ body.modal-open {
   white-space: nowrap;
 }
 
+.motion-axis-deviation-warning {
+  color: var(--amber) !important;
+}
+
 .axis {
   padding: 12px;
   border: 1px solid var(--line-soft);
@@ -2181,6 +2262,27 @@ body.modal-open {
   text-align: right;
   font-weight: 800;
   word-break: break-word;
+}
+
+.event-panel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.event-clear-button {
+  min-height: 24px;
+  padding: 0 10px;
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, #101920);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.event-clear-button:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--line));
 }
 
 .events {
@@ -2600,7 +2702,7 @@ body.modal-open {
 
 .preset-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
 

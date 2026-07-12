@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * RK3588 LubanCat AMP DTS for RT-Thread on CPU_l3.
+ */
+
+/dts-v1/;
+
+#include "rk3588-lubancat-5io.dts"
+#include "rk3588-lubancat-5io-hdmi0-vp0.dtsi"
+#include "rk3588-lubancat-5io-dp0-vp1.dtsi"
+#include "rk3588-lubancat-5io-hdmi1-vp2.dtsi"
+#include "rk3588-amp.dtsi"
+
+/ {
+	model = "Embedfire LubanCat-5IO AMP";
+	embedfire,amp-dtb-build = "rk3588-lubancat-5io-amp-ubuntu22.04-8g-led-timer-20260614";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 irqchip.gicv3_pseudo_nmi=0 root=PARTUUID=614e0000-0000 rw rootwait rcupdate.rcu_expedited=1 rcu_nocbs=all maxcpus=7 irqaffinity=0,1,2,4,5,6,7";
+	};
+
+	cpus {
+		cpu-map {
+			cluster0 {
+				/delete-node/ core3;
+			};
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		amp_reserved: amp@1800000 {
+			reg = <0x0 0x01800000 0x0 0x00800000>;
+			no-map;
+		};
+	};
+};
+
+&arm_pmu {
+	interrupt-affinity = <&cpu_l0>, <&cpu_l1>, <&cpu_l2>,
+			     <&cpu_b0>, <&cpu_b1>, <&cpu_b2>, <&cpu_b3>;
+};
+
+/delete-node/ &cpu_l3;
+
+&sys_led {
+	linux,default-trigger = "timer";
+};
+
+&backlight_dsi0 {
+	status = "disabled";
+};
+
+&backlight_dsi1 {
+	status = "disabled";
+};
+
+&mipi_dsi0_power {
+	status = "disabled";
+};
+
+&mipi_dsi1_power {
+	status = "disabled";
+};
+
+&i2c4 {
+	status = "disabled";
+};
+
+&uart1 {
+	status = "disabled";
+};
+
+&uart3 {
+	status = "disabled";
+};
+
+&pwm14 {
+	status = "disabled";
+};
+
+&pwm15 {
+	status = "disabled";
+};
+
+&pwm0 {
+	pinctrl-0 = <&pwm0m2_pins>;
+	status = "disabled";
+};
+
+&pwm1 {
+	pinctrl-0 = <&pwm1m2_pins>;
+	status = "disabled";
+};
+&vcc5v0_usb20_host {
+	status = "disabled";
+};
+
+&u2phy2_host {
+	status = "disabled";
+};
+
+&usb_host0_ehci {
+	status = "disabled";
+};
+
+&usb_host0_ohci {
+	status = "disabled";
+};
+
+&pcie3x4 {
+	status = "disabled";
+};

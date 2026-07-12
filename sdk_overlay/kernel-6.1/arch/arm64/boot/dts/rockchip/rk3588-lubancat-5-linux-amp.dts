@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * RK3588 LubanCat AMP DTS for RT-Thread on CPU_l3.
+ */
+
+/dts-v1/;
+
+#include "rk3588-lubancat-5.dts"
+#include "rk3588-lubancat-5-hdmi0-vp0.dtsi"
+#include "rk3588-lubancat-5-dp0-vp1.dtsi"
+#include "rk3588-lubancat-5-hdmi1-vp2.dtsi"
+#include "rk3588-amp.dtsi"
+
+/ {
+	model = "Embedfire LubanCat-5 V2 AMP";
+	compatible = "embedfire,rk3588-lubancat-5-v2", "rockchip,rk3588";
+	embedfire,amp-dtb-build = "rk3588-lubancat-5-v2-amp-rtl8852be-fe190000-clean-20260707";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xfeb50000 console=ttyFIQ0 irqchip.gicv3_pseudo_nmi=0 root=PARTUUID=614e0000-0000 rw rootwait rcupdate.rcu_expedited=1 rcu_nocbs=all maxcpus=7 irqaffinity=0,1,2,4,5,6,7";
+	};
+
+	cpus {
+		cpu-map {
+			cluster0 {
+				/delete-node/ core3;
+			};
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		amp_reserved: amp@1800000 {
+			reg = <0x0 0x01800000 0x0 0x00800000>;
+			no-map;
+		};
+	};
+};
+
+&arm_pmu {
+	interrupt-affinity = <&cpu_l0>, <&cpu_l1>, <&cpu_l2>,
+			     <&cpu_b0>, <&cpu_b1>, <&cpu_b2>, <&cpu_b3>;
+};
+
+/delete-node/ &cpu_l3;
+
+&sys_led {
+	linux,default-trigger = "timer";
+};
+
+&backlight_dsi0 {
+	status = "disabled";
+};
+
+&backlight_dsi1 {
+	status = "disabled";
+};
+
+&mipi_dsi0_power {
+	status = "disabled";
+};
+
+&mipi_dsi1_power {
+	status = "disabled";
+};
+
+&i2c4 {
+	status = "disabled";
+};
+
+&uart1 {
+	status = "disabled";
+};
+
+&uart3 {
+	status = "disabled";
+};
+
+&pwm14 {
+	status = "disabled";
+};
+
+&pwm15 {
+	status = "disabled";
+};
+
+&pwm0 {
+	pinctrl-0 = <&pwm0m2_pins>;
+	status = "disabled";
+};
+
+&pwm1 {
+	pinctrl-0 = <&pwm1m2_pins>;
+	status = "disabled";
+};
+
+&pcie2x1l0 {
+	/*
+	 * RTL8852BE was found on pcie2x1l2/fe190000. Keep the empty E-Key
+	 * controller disabled so boot logs do not fill with LTSSM link fails.
+	 */
+	disable-gpios = <&gpio6 0 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_sys>;
+	rockchip,perst-inactive-ms = <500>;
+	rockchip,wait-for-link-ms = <5000>;
+	status = "disabled";
+};
+
+&pcie2x1l2 {
+	/*
+	 * RTL8852BE enumerates here as 0004:41:00.0 [10ec:b852].
+	 */
+	vpcie3v3-supply = <&vcc3v3_sys>;
+	rockchip,perst-inactive-ms = <500>;
+	rockchip,wait-for-link-ms = <5000>;
+	status = "okay";
+};
+
+&pcie3x4 {
+	/*
+	 * No endpoint is installed on this boot target. Disable it for the Wi-Fi
+	 * image to avoid fe150000.pcie link-fail noise during startup.
+	 */
+	status = "disabled";
+};

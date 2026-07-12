@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "model": {
+    "architecture": "fast_scnn",
+    "input_size": [320, 320],
+    "num_classes": 2
+  },
+  "dataset": {
+    "image_field": "image_path",
+    "label_field": "label_path",
+    "session_field": "session_id",
+    "classes": ["background", "foreground"],
+    "ignore_index": 255,
+    "mean": [0.485, 0.456, 0.406],
+    "std": [0.229, 0.224, 0.225]
+  },
+  "legacy_data": {
+    "readable_rgb_depth_pairs": 7,
+    "synchronized": false,
+    "allowed_for_formal_training": false,
+    "allowed_usage": "pipeline_smoke_test_only"
+  },
+  "formal_data_collection": {
+    "empty_turntable_frames": 100,
+    "empty_turntable_frames_range": [90, 110],
+    "object_capture": {
+      "angle_step_deg": 5,
+      "frames_per_revolution": 72,
+      "exposure_groups": 3,
+      "revolutions_per_exposure": [2, 3]
+    },
+    "target_total_frames": [500, 800],
+    "split_by_session": {
+      "train": 0.70,
+      "val": 0.15,
+      "test": 0.15
+    }
+  },
+  "quality_gates": {
+    "roi_depth_valid_ratio_min": 0.70,
+    "rgb_depth_sync_delta_ms_max": 40.0,
+    "pose_match_required": true,
+    "stationary_required": true,
+    "test_foreground_iou_min": 0.90,
+    "onnx_rknn_prediction_agreement_min": 0.98
+  },
+  "training": {
+    "epochs": 80,
+    "batch_size": 8,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "num_workers": 0,
+    "seed": 2026
+  },
+  "onnx": {
+    "opset_version": 13,
+    "input_name": "image",
+    "output_name": "logits",
+    "input_shape": [1, 3, 320, 320]
+  },
+  "rknn": {
+    "target_platform": "rk3588",
+    "do_quantization": true,
+    "quantized_dtype": "asymmetric_quantized-8"
+  }
+}

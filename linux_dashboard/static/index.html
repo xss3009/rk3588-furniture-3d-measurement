@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RTPA 家具关键尺寸检测系统</title>
-  <link rel="stylesheet" href="./style.css?v=20260707-msh-scroll-right">
+  <link rel="stylesheet" href="./style.css?v=20260709-pending-roi">
 </head>
 <body data-page="shell" class="sidebar-open">
   <header class="topbar">
@@ -12,7 +12,6 @@
       <img class="topbar-logo" src="./assets/contest-logo-transparent.png" alt="第九届全国大学生嵌入式芯片与系统设计竞赛 logo">
     </div>
     <div class="topbar-title">
-      <p class="eyebrow">RK3588 AMP · RT-Thread · Xtion Pro Live</p>
       <h1>家具关键尺寸检测与双轴点云采集系统</h1>
     </div>
     <div class="topbar-state">
@@ -102,6 +101,9 @@
             </div>
             <div id="vision-roi" class="vision-roi" hidden>
               <span class="vision-roi-label">ROI</span>
+            </div>
+            <div id="vision-capture-indicator" class="vision-capture-indicator" aria-live="polite" hidden>
+              <span class="vision-capture-label">数据采集中</span><span id="vision-capture-dots" class="vision-capture-dots">...</span>
             </div>
           </div>
           <div class="focus-copy">
@@ -254,14 +256,18 @@
                 </div>
                 <div class="preset-stack">
                   <div class="preset-group" aria-label="Pan presets">
-                    <button class="preset" data-action="gimbal--60">-60°</button>
+                    <button class="preset" data-action="gimbal--10">-10°</button>
+                    <button class="preset" data-action="gimbal--5">-5°</button>
                     <button class="preset" data-action="gimbal-0">0°</button>
-                    <button class="preset" data-action="gimbal-60">+60°</button>
+                    <button class="preset" data-action="gimbal-5">+5°</button>
+                    <button class="preset" data-action="gimbal-10">+10°</button>
                   </div>
                   <div class="preset-group" aria-label="Tilt presets">
-                    <button class="preset" data-action="tilt--60">-60°</button>
+                    <button class="preset" data-action="tilt--10">-10°</button>
+                    <button class="preset" data-action="tilt--5">-5°</button>
                     <button class="preset" data-action="tilt-0">0°</button>
-                    <button class="preset" data-action="tilt-60">+60°</button>
+                    <button class="preset" data-action="tilt-5">+5°</button>
+                    <button class="preset" data-action="tilt-10">+10°</button>
                   </div>
                 </div>
               </section>
@@ -273,11 +279,13 @@
                 </div>
                 <div class="control-row">
                   <label for="turntable-angle">角度</label>
-                  <input id="turntable-angle" type="range" min="0" max="360" value="0">
-                  <input id="turntable-value" type="number" min="0" max="360" value="0">
+                  <input id="turntable-angle" type="range" min="-180" max="180" value="0">
+                  <input id="turntable-value" type="number" min="-180" max="180" value="0">
                 </div>
                 <div class="preset-grid">
                   <button class="preset preset-wide" data-action="turntable-zero">清零</button>
+                  <button class="preset" data-action="turntable-rel--10">-10°</button>
+                  <button class="preset" data-action="turntable-rel-10">+10°</button>
                   <button class="preset" data-action="turntable-rel--45">-45°</button>
                   <button class="preset" data-action="turntable-rel-45">+45°</button>
                   <button class="preset" data-action="turntable-rel--90">-90°</button>
@@ -296,11 +304,21 @@
                   <input id="height-value" type="number" min="0" max="399" value="120">
                 </div>
                 <div class="control-actions height-actions">
-                  <button class="preset-wide" data-action="height-home">回零</button>
-                  <button data-action="height-up-50">上升50mm</button>
-                  <button data-action="height-down-50">下降50mm</button>
-                  <button data-action="height-up-25">上升25mm</button>
-                  <button data-action="height-down-25">下降25mm</button>
+                  <div class="height-action-row height-action-row-home">
+                    <button class="preset-wide" data-action="height-home">回零</button>
+                  </div>
+                  <div class="height-action-row height-action-row-up" aria-label="高度上升">
+                    <button data-action="height-up-25">上升25mm</button>
+                    <button data-action="height-up-50">上升50mm</button>
+                    <button data-action="height-up-75">上升75mm</button>
+                    <button data-action="height-up-100">上升100mm</button>
+                  </div>
+                  <div class="height-action-row height-action-row-down" aria-label="高度下降">
+                    <button data-action="height-down-25">下降25mm</button>
+                    <button data-action="height-down-50">下降50mm</button>
+                    <button data-action="height-down-75">下降75mm</button>
+                    <button data-action="height-down-100">下降100mm</button>
+                  </div>
                 </div>
               </section>
             </div>
@@ -308,6 +326,7 @@
             <div class="motion-flow-bar">
               <button data-action="home">全轴回零</button>
               <button data-action="scan-4">四角度采集</button>
+              <button data-action="linkage-abort">停止联动</button>
               <button data-action="merge-ply">生成 PLY</button>
               <button data-action="measure-refresh">刷新检测</button>
             </div>
@@ -366,7 +385,10 @@
       <section class="panel log-panel">
         <div class="panel-head">
           <h3>事件记录</h3>
-          <span>最近操作</span>
+          <div class="event-panel-actions">
+            <span>最近操作</span>
+            <button class="event-clear-button" type="button" data-action="events-clear">清空</button>
+          </div>
         </div>
         <ol class="events" id="events"></ol>
       </section>
@@ -536,6 +558,6 @@
     </main>
   </div>
 
-  <script src="./app.js?v=20260707-msh-scroll-right"></script>
+  <script src="./app.js?v=20260709-gimbal-pending"></script>
 </body>
 </html>

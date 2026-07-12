@@ -1,58 +1,115 @@
-# 构建、运行与烧录说明
+# 构建与烧录说明
 
-## 1. RT-Thread AMP 固件
+本仓库不是完整 RK3588 SDK，而是作品关键源码和 SDK overlay。`sdk_overlay/` 不能替代完整 SDK；复现 RT-Thread AMP 固件时，需要先准备同版本完整 RK3588 Generic SDK，然后把本仓库的 `sdk_overlay/` 覆盖到 SDK 根目录。
 
-阅读入口位于 `firmware_rtthread_amp/`，可复现构建入口位于 `sdk_overlay/rtos/bsp/rockchip/rk3588-64/`。核心应用代码在 `applications/`。
+## 1. 准备 SDK
 
-关键文件：
+```bash
+cd ~/LubanCat_SDK/Generic_SDK
+# 按官方 manifests 获取完整 SDK，本仓库不再分发完整 SDK/rootfs/toolchain。
+```
 
-- `rtpa_app.c`：RT-Thread 实时任务、状态发布和联动调度入口。
-- `rtpa_stepper.c`：CAN 闭环步进电机、线轨和转盘控制。
-- `rtpa_gimbal.c`：二轴串口总线云台控制和低位防撞约束。
-- `rtpa_abi.h`：Linux 与 RT-Thread 共享内存 ABI。
-- `rtpa_shm.c`：共享内存读写与状态同步。
+## 2. 覆盖 overlay
 
-### 1.1 使用 overlay 复现构建
+```bash
+cp -a /path/to/06_github_upload_repo/sdk_overlay/. ~/LubanCat_SDK/Generic_SDK/
+```
 
-1. 准备与作品开发环境一致的 RK3588 Generic SDK。
-2. 将本仓库 `sdk_overlay/` 目录中的内容覆盖到 SDK 根目录。
-3. 进入 SDK 的 `rtos/bsp/rockchip/rk3588-64`。
-4. 使用原 SDK 的 SCons/交叉编译环境执行构建脚本。
-5. 构建完成后生成 FIT 格式 `amp.img`。
-6. 现场烧录时只烧录 FIT `amp.img` 到 AMP 分区，不直接烧裸 `rtt3.bin`。
+覆盖后 BSP 路径为：
 
-本仓库不包含完整 SDK、rootfs、交叉工具链和已编译镜像，因此不能脱离完整 SDK 单独编译。
+```text
+rtos/bsp/rockchip/rk3588-64
+```
 
-## 2. Linux 网页控制中心
+## 3. 构建 RT-Thread AMP
 
-源码入口位于 `linux_dashboard/`。
+```bash
+cd ~/LubanCat_SDK/Generic_SDK/rtos/bsp/rockchip/rk3588-64
+./build.sh 3
+./mkimage.sh Image/amp_linux.its
+dumpimage -l Image/amp.img
+```
 
-主要入口：
+期望输出 FIT 镜像：
 
-- `dashboard_server.py`：HTTP 服务、控制接口、结果管理和共享内存命令入口。
-- `static/index.html`：网页控制中心主界面。
-- `static/app.js`：运动控制、结果时间线、MSH 控制台、PLY 查看等前端逻辑。
-- `static/style.css`：页面布局和终端样式。
+```text
+Image/amp.img
+```
 
-运行前需要确保板端 Python 环境具备项目所需依赖，并确认 RT-Thread AMP 固件已运行、共享内存 ABI 可访问。网页控制中心依赖本机 HTTP 服务、静态前端资源、共享内存控制接口和 8080 图像流服务。
+当前工程使用的 AMP FIT load address 为 `0x01800000`。
 
-## 3. Linux RGB-D 采集与点云处理
+`dumpimage` 必须只显示一个 `Image 0 (amp3)`，并满足：
 
-源码入口位于 `linux_vision_capture/`。
+```text
+Load Address: 0x01800000
+Kernel: unavailable
+Loadables: amp3
+```
 
-主要入口：
+## 4. 只烧录 AMP 分区
 
-- `capture_session.py`：四角度/多位置采集、RGB/Depth/PLY/session 元数据保存。
-- `turntable_scan.py`：点云反变换、滤波、融合、AABB 尺寸计算。
-- `xtion_mjpeg_server.py`：ASUS Xtion Pro Live 图像流服务。
-- `cpp/xtion_rga_mpp_mjpeg.cpp`：OpenNI + RGA/MPP 图像流链路。
+不要烧写完整 Linux 镜像，不要覆盖 boot/rootfs，也不要把裸 `rtt3.bin`
+写入分区。只把 FIT 格式 `amp.img` 写入 AMP 分区。
 
-运行前需要连接 ASUS Xtion Pro Live，并确认 OpenNI2、Open3D、相机权限和 USB 枚举正常。RGA/RKNN 相关能力依赖板端系统镜像和对应运行库；若仅在普通 PC 上阅读或测试 Python 逻辑，可先运行不依赖硬件的单元测试。
+当前已验证板卡 IP 为 `192.168.3.156`，已验证 `amp.img` SHA256 为
+`d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7`。
+先在主机端校验镜像，再上传并复核板端输入镜像：
 
-## 4. 现场验证建议
+```bash
+BOARD_IP=192.168.3.156
+EXPECTED_AMP_SHA256=d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7
+test "$(sha256sum Image/amp.img | awk '{print $1}')" = "$EXPECTED_AMP_SHA256"
+scp Image/amp.img cat@"$BOARD_IP":/tmp/amp.img
+ssh cat@"$BOARD_IP" "test \"\$(sha256sum /tmp/amp.img | awk '{print \$1}')\" = '$EXPECTED_AMP_SHA256' && stat -c '%s' /tmp/amp.img"
+```
 
-- 上电后先执行全轴回零，确认高度轴、转盘和云台状态正常。
-- 在高度轴低于 20 mm 时测试 Tilt/Pan 防撞约束。
-- 执行一次四角度采集，确认生成 RGB、Depth、PLY 和 `session.json`。
-- 在网页结果页面查看长宽高、翘曲度和 PLY 三维模型。
-- 若相机无画面，先检查 USB 枚举、OpenNI 占用进程和 8080 图像流服务状态。
+在板端逐项验证目标。以下示例对应本项目当前板卡布局；如果任一断言失败，
+立即停止，不得继续 `dd`：
+
+```bash
+target=$(readlink -f /dev/disk/by-partlabel/amp)
+test "$target" = /dev/mmcblk0p7
+test "$(lsblk -ndo PARTLABEL "$target" | xargs)" = amp
+test "$(sudo blockdev --getsize64 "$target")" -eq 4194304
+test -z "$(findmnt -n -S "$target" -o TARGET)"
+```
+
+完整备份当前 AMP 分区：
+
+```bash
+sudo dd if="$target" of=amp-partition-backup.img bs=1M count=4 status=progress
+sha256sum amp-partition-backup.img
+```
+
+确认备份已转存后，只写 FIT 文件的实际字节数，不清零其余分区空间：
+
+```bash
+size=$(stat -c "%s" /tmp/amp.img)
+expected=$(sha256sum /tmp/amp.img | awk '{print $1}')
+sudo dd if=/tmp/amp.img of="$target" bs=4096 conv=fsync,notrunc status=progress
+actual=$(sudo dd if="$target" bs=1 count="$size" status=none | sha256sum | awk '{print $1}')
+test "$actual" = "$expected"
+sync
+sudo reboot
+```
+
+## 5. Linux 端运行入口
+
+网页控制中心入口：
+
+```bash
+cd linux_dashboard
+python3 dashboard_server.py --host 0.0.0.0 --port 8088
+```
+
+视觉采集依赖 ASUS Xtion/OpenNI2，点云处理依赖 Python、NumPy/Open3D；RGA/RKNN 在 RK3588 Linux 环境中用于图像预处理和前景识别/分割链路。
+
+## 6. 2026-07-12 现场验证基线
+
+- 相机稳定模式：RGB `640x480@15` + Depth `640x480@30`。
+- 相机服务包含 xHCI 自动恢复；采集任务采用子进程隔离，单次采集异常不直接终止主服务。
+- `turntable_roi.json`：转盘直径 `250 mm`，标定姿态为高度 `375 mm`、Pan `0`、Tilt `70`。
+- 连续三轮四角度采集通过；从高度 `325 mm`、Tilt `50.7` 的任意起始姿态自动预置后，第四轮通过，`ready/done=4/4`。
+- 高度轴 `0-399 mm` 全量程通过。
+
+现场验收记录不改变比赛报告，也不能宣传为完全安全。高 Tilt 碰撞边界仍需操作员人工限制并现场观察；GPIO 急停在软件侧是否覆盖高度轴、转盘和 Pan/Tilt 全轴尚未得到证明。烧录和运行时仍须保留机械限位、清场、人工观察和可达的独立急停措施。

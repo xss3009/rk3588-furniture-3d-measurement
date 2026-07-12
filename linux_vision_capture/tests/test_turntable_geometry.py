@@ -2,19 +2,177 @@ from pathlib import Path
 import sys
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from turntable_scan import (
+    build_arg_parser,
+    crop_cylindrical_roi,
     crop_circular_platform,
     inverse_turntable_rotation,
+    process_capture,
     process_capture_geometry,
+    rotate_points_about_axis,
 )
 
 
 class TurntableGeometryTests(unittest.TestCase):
+    def test_cli_accepts_arbitrary_axis_vectors(self):
+        args = build_arg_parser().parse_args(
+            [
+                "--capture",
+                "0=capture.ply",
+                "--axis-point-mm",
+                "1,2,3",
+                "--axis-direction",
+                "1,1,0",
+            ]
+        )
+
+        self.assertEqual(args.axis_point_mm, (1.0, 2.0, 3.0))
+        self.assertEqual(args.axis_direction, (1.0, 1.0, 0.0))
+
+    def test_cylindrical_roi_uses_arbitrary_axis_and_required_boundaries(self):
+        axis_point = np.array([10.0, -5.0, 2.0])
+        axis_direction = np.array([1.0, 1.0, 0.0])
+        axis_unit = axis_direction / np.linalg.norm(axis_direction)
+        radial_unit = np.array([0.0, 0.0, 1.0])
+        points = np.array(
+            [
+                axis_point + axis_unit * 2.0,
+                axis_point + axis_unit * 400.0 + radial_unit * 122.0,
+                axis_point + axis_unit * 20.0 + radial_unit * 122.001,
+                axis_point + axis_unit * 1.999,
+                axis_point + axis_unit * 400.001,
+            ]
+        )
+
+        cropped = crop_cylindrical_roi(
+            points,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+        )
+
+        np.testing.assert_allclose(cropped, points[:2], atol=1e-9)
+
+    def test_rotate_points_about_arbitrary_axis_round_trips(self):
+        points = np.array([[4.0, 3.0, 9.0], [-2.0, 8.0, 1.0]], dtype=float)
+        axis_point = (1.0, -3.0, 2.0)
+        axis_direction = (1.0, 2.0, 3.0)
+
+        rotated = rotate_points_about_axis(
+            points,
+            angle_deg=73.0,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+        )
+        restored = rotate_points_about_axis(
+            rotated,
+            angle_deg=-73.0,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+        )
+
+        np.testing.assert_allclose(restored, points, atol=1e-9)
+
+    def test_arbitrary_axis_geometry_rejects_zero_direction(self):
+        with self.assertRaisesRegex(ValueError, "axis_direction"):
+            crop_cylindrical_roi(
+                np.array([[0.0, 0.0, 0.0]]),
+                axis_point_mm=(0.0, 0.0, 0.0),
+                axis_direction=(0.0, 0.0, 0.0),
+            )
+
+    def test_process_capture_geometry_accepts_arbitrary_axis(self):
+        axis_point = np.array([3.0, 4.0, 5.0])
+        axis_direction = np.array([1.0, 1.0, 1.0])
+        axis_unit = axis_direction / np.linalg.norm(axis_direction)
+        zero_frame = np.array(
+            [
+                axis_point + axis_unit * 10.0 + np.array([5.0, -5.0, 0.0]),
+                axis_point + axis_unit * 30.0 + np.array([-4.0, 4.0, 0.0]),
+            ]
+        )
+        captured = rotate_points_about_axis(
+            zero_frame,
+            angle_deg=90.0,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+        )
+
+        restored = process_capture_geometry(
+            captured,
+            angle_deg=90.0,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+            voxel_mm=0.0,
+            neighbors=0,
+        )
+
+        np.testing.assert_allclose(restored, zero_frame, atol=1e-9)
+
+    def test_legacy_y_axis_and_explicit_rodrigues_axis_use_the_same_inverse_sign(self):
+        points = np.array([[10.0, 5.0, 0.0], [3.0, 9.0, -7.0]], dtype=float)
+
+        legacy = process_capture_geometry(
+            points,
+            angle_deg=90.0,
+            center_xz=(0.0, 0.0),
+            radius_mm=100.0,
+            margin_mm=0.0,
+            min_height_mm=None,
+            max_height_mm=None,
+            voxel_mm=0.0,
+            neighbors=0,
+        )
+        explicit = process_capture_geometry(
+            points,
+            angle_deg=90.0,
+            axis_point_mm=(0.0, 0.0, 0.0),
+            axis_direction=(0.0, 1.0, 0.0),
+            radius_mm=100.0,
+            margin_mm=0.0,
+            min_height_mm=None,
+            max_height_mm=None,
+            voxel_mm=0.0,
+            neighbors=0,
+        )
+        inverse = inverse_turntable_rotation(
+            points,
+            angle_deg=90.0,
+            center_xz=(0.0, 0.0),
+        )
+
+        np.testing.assert_allclose(legacy, explicit, atol=1e-9)
+        np.testing.assert_allclose(explicit, inverse, atol=1e-9)
+
+    def test_process_capture_accepts_arbitrary_axis(self):
+        axis_point = np.array([3.0, 4.0, 5.0])
+        axis_direction = np.array([1.0, 1.0, 1.0])
+        axis_unit = axis_direction / np.linalg.norm(axis_direction)
+        zero_frame = np.array([axis_point + axis_unit * 20.0 + np.array([4.0, -4.0, 0.0])])
+        captured = rotate_points_about_axis(
+            zero_frame,
+            angle_deg=45.0,
+            axis_point_mm=axis_point,
+            axis_direction=axis_direction,
+        )
+
+        with mock.patch("turntable_scan.read_points", return_value=(captured, None)):
+            restored = process_capture(
+                Path("unused.ply"),
+                angle_deg=45.0,
+                axis_point_mm=axis_point,
+                axis_direction=axis_direction,
+                voxel_mm=0.0,
+                neighbors=0,
+            )
+
+        np.testing.assert_allclose(restored, zero_frame, atol=1e-9)
+
     def test_crop_circular_platform_keeps_points_inside_radius_and_height(self):
         points = np.array(
             [
@@ -77,6 +235,15 @@ class TurntableGeometryTests(unittest.TestCase):
 
         np.testing.assert_allclose(restored, zero_frame_point, atol=1e-9)
 
+    def test_inverse_turntable_rotation_preserves_legacy_positive_angle_direction(self):
+        rotated = inverse_turntable_rotation(
+            np.array([[10.0, 5.0, 0.0]], dtype=float),
+            angle_deg=90.0,
+            center_xz=(0.0, 0.0),
+        )
+
+        np.testing.assert_allclose(rotated, np.array([[0.0, 5.0, 10.0]]), atol=1e-9)
+
     def test_four_angle_merge_keeps_platform_object_and_rejects_outside_points(self):
         base_points = np.array(
             [
@@ -97,10 +264,11 @@ class TurntableGeometryTests(unittest.TestCase):
 
         merged = []
         for angle in (0.0, 90.0, 180.0, 270.0):
-            capture_points = inverse_turntable_rotation(
+            capture_points = rotate_points_about_axis(
                 base_points,
                 angle_deg=angle,
-                center_xz=(0.0, 0.0),
+                axis_point_mm=(0.0, 0.0, 0.0),
+                axis_direction=(0.0, 1.0, 0.0),
             )
             capture_points = np.vstack([capture_points, outside_points])
             processed_points = process_capture_geometry(

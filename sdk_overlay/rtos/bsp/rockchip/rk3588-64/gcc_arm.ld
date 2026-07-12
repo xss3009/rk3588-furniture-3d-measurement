@@ -11,7 +11,6 @@
 /* Kernel Device Object */
 /* RT-Thread Components */
 /* Device Drivers */
-/* defconfig sync: CONFIG_RT_USING_PIN=y */
 /* Using USB */
 /* C/C++ and POSIX layer */
 /* POSIX (Portable Operating System Interface) layer */
@@ -54,9 +53,6 @@
 /* Enable GMAC */
 /* Enable PWM */
 /* Enable UART */
-/* defconfig sync: CONFIG_RT_USING_UART=y */
-/* defconfig sync: CONFIG_RT_USING_UART1=y */
-/* defconfig sync: CONFIG_RT_USING_UART3=y */
 /* Enable Audio Card */
 /* Audio Interfaces */
 /* RT-Thread bsp test case */

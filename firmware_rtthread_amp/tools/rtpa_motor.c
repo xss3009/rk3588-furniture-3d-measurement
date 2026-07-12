@@ -27,6 +27,7 @@
 #define RTPA_MOTOR_SCALE_PPM_MAX     10000000U
 #define RTPA_MOTOR_CAL_JSON_MAX      65536U
 #define RTPA_MSH_LOCK_PATH           "/tmp/rtpa_msh.lock"
+#define RTPA_LINKAGE_SNAPSHOT_RETRIES 8U
 
 struct rtpa_motor_context
 {
@@ -41,6 +42,7 @@ struct rtpa_motor_context
     volatile struct rtpa_stepper_block *stepper;
     volatile struct rtpa_gimbal_block *gimbal;
     volatile struct rtpa_msh_block *msh;
+    volatile struct rtpa_linkage_block *linkage;
 };
 
 static uint64_t monotonic_ms(void)
@@ -131,6 +133,18 @@ static uint32_t next_msh_seq(volatile struct rtpa_msh_block *block)
     return seq;
 }
 
+static uint32_t next_linkage_seq(volatile struct rtpa_linkage_block *block)
+{
+    uint32_t seq = block->cmd.seq + 1U;
+
+    if (seq == 0U)
+    {
+        seq = 1U;
+    }
+
+    return seq;
+}
+
 static int32_t apply_calibration(int32_t value, uint32_t scale_ppm)
 {
     int64_t scaled;
@@ -205,6 +219,23 @@ static int wait_msh_ack(volatile struct rtpa_msh_block *block, uint32_t seq, uin
     {
         rtpa_barrier();
         if (block->ack == seq)
+        {
+            return 0;
+        }
+        usleep(RTPA_MOTOR_POLL_US);
+    }
+
+    return -ETIMEDOUT;
+}
+
+static int wait_linkage_ack(volatile struct rtpa_linkage_block *block, uint32_t seq, uint32_t timeout_ms)
+{
+    uint64_t start = monotonic_ms();
+
+    while ((monotonic_ms() - start) < timeout_ms)
+    {
+        rtpa_barrier();
+        if (block->cmd.ack == seq)
         {
             return 0;
         }
@@ -305,6 +336,89 @@ static int check_gimbal_magic(struct rtpa_motor_context *ctx)
     return 0;
 }
 
+static int check_linkage_magic(struct rtpa_motor_context *ctx)
+{
+    if ((ctx == NULL) || (ctx->linkage == NULL) || (ctx->linkage->magic != RTPA_LINKAGE_MAGIC))
+    {
+        return -ENODEV;
+    }
+    if ((ctx->linkage->version != RTPA_LINKAGE_VERSION) ||
+        (ctx->linkage->size != RTPA_LINKAGE_SIZE))
+    {
+        return -EPROTONOSUPPORT;
+    }
+    return 0;
+}
+
+static int32_t rtpa_linkage_ring_mdeg(int32_t angle_mdeg)
+{
+    int32_t normalized = angle_mdeg % 360000;
+
+    if (normalized < 0)
+    {
+        normalized += 360000;
+    }
+    return normalized;
+}
+
+static int rtpa_linkage_status_invariants(const struct rtpa_linkage_status *status)
+{
+    static const int32_t scan4_angles_mdeg[4] = {0, 90000, 180000, 270000};
+
+    if ((status->magic != RTPA_LINKAGE_MAGIC) ||
+        (status->version != RTPA_LINKAGE_VERSION) ||
+        (status->size != RTPA_LINKAGE_STATUS_SIZE) ||
+        ((status->update_seq & 1U) != 0U))
+    {
+        return -EPROTO;
+    }
+    if ((status->task_type > RTPA_LINKAGE_TASK_SCAN4) ||
+        (status->task_state > RTPA_LINKAGE_STATE_ABORTED) ||
+        (status->capture_index > 4U) ||
+        (status->capture_ready_seq > 4U) ||
+        (status->capture_done_seq > status->capture_ready_seq))
+    {
+        return -EPROTO;
+    }
+    if ((status->task_type == RTPA_LINKAGE_TASK_SCAN4) &&
+        (status->capture_index < 4U) &&
+        (rtpa_linkage_ring_mdeg(status->target_turntable_mdeg) !=
+         scan4_angles_mdeg[status->capture_index]))
+    {
+        return -EPROTO;
+    }
+    if ((status->flags & RTPA_LINKAGE_FLAG_CAPTURE_READY) != 0U)
+    {
+        if ((status->task_type != RTPA_LINKAGE_TASK_SCAN4) ||
+            (status->task_state != RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE) ||
+            (status->capture_index >= 4U) ||
+            (status->capture_ready_seq != status->capture_index + 1U) ||
+            (status->capture_done_seq >= status->capture_ready_seq))
+        {
+            return -EPROTO;
+        }
+    }
+    if (status->task_state == RTPA_LINKAGE_STATE_DONE)
+    {
+        if ((status->task_type != RTPA_LINKAGE_TASK_NONE) ||
+            (status->capture_index != 4U) ||
+            (status->capture_ready_seq != 4U) ||
+            (status->capture_done_seq != 4U))
+        {
+            return -EPROTO;
+        }
+    }
+    if ((status->task_type == RTPA_LINKAGE_TASK_NONE) &&
+        (status->task_state != RTPA_LINKAGE_STATE_IDLE) &&
+        (status->task_state != RTPA_LINKAGE_STATE_DONE) &&
+        (status->task_state != RTPA_LINKAGE_STATE_ABORTED))
+    {
+        return -EPROTO;
+    }
+
+    return 0;
+}
+
 static int send_cmd(struct rtpa_motor_context *ctx, const struct rtpa_stepper_cmd *src)
 {
     volatile struct rtpa_stepper_block *block = ctx->stepper;
@@ -399,6 +513,159 @@ static int send_gimbal_cmd(struct rtpa_motor_context *ctx, struct rtpa_gimbal_cm
     return (block->cmd.result == RTPA_GIMBAL_RESULT_OK) ? 0 : (int)block->cmd.result;
 }
 
+static int wait_stepper_motion_complete(struct rtpa_motor_context *ctx,
+                                        uint32_t motor,
+                                        uint32_t timeout_ms)
+{
+    struct rtpa_stepper_motor_status status;
+    uint64_t start;
+    int64_t error;
+    int result;
+
+    if ((ctx == NULL) || (motor >= RTPA_STEPPER_MOTOR_COUNT))
+    {
+        return -EINVAL;
+    }
+    if (timeout_ms == 0U)
+    {
+        timeout_ms = RTPA_MOTOR_DEFAULT_MOTION_TIMEOUT_MS;
+    }
+
+    start = monotonic_ms();
+    while ((monotonic_ms() - start) < timeout_ms)
+    {
+        rtpa_barrier();
+        rtpa_volatile_memcpy_from(&status, &ctx->stepper->motors[motor], sizeof(status));
+        if (status.is_moving == 0U)
+        {
+            error = status.target_position_counts - status.actual_position_counts;
+            if ((status.last_result == RTPA_STEPPER_RESULT_OK) &&
+                (status.in_position != 0U))
+            {
+                return 0;
+            }
+            result = (status.last_result == RTPA_STEPPER_RESULT_OK) ?
+                     -ERANGE : (int)status.last_result;
+            fprintf(stderr,
+                    "rtpa stepper move failed: motor=%u result=%d target=%" PRId64
+                    " actual=%" PRId64 " error=%" PRId64 "\n",
+                    motor, result, status.target_position_counts,
+                    status.actual_position_counts, error);
+            return result;
+        }
+        usleep(RTPA_MOTOR_POLL_US);
+    }
+
+    rtpa_barrier();
+    rtpa_volatile_memcpy_from(&status, &ctx->stepper->motors[motor], sizeof(status));
+    error = status.target_position_counts - status.actual_position_counts;
+    fprintf(stderr,
+            "rtpa stepper move timeout: motor=%u result=%d target=%" PRId64
+            " actual=%" PRId64 " error=%" PRId64 "\n",
+            motor, -ETIMEDOUT, status.target_position_counts,
+            status.actual_position_counts, error);
+    return -ETIMEDOUT;
+}
+
+static int wait_gimbal_motion_complete(struct rtpa_motor_context *ctx,
+                                       uint32_t axis,
+                                       uint32_t timeout_ms)
+{
+    struct rtpa_gimbal_axis_status status;
+    uint64_t start;
+    int64_t error;
+    int result;
+
+    if ((ctx == NULL) || (axis >= RTPA_GIMBAL_AXIS_COUNT))
+    {
+        return -EINVAL;
+    }
+    if (timeout_ms == 0U)
+    {
+        timeout_ms = RTPA_MOTOR_DEFAULT_MOTION_TIMEOUT_MS;
+    }
+
+    start = monotonic_ms();
+    while ((monotonic_ms() - start) < timeout_ms)
+    {
+        rtpa_barrier();
+        rtpa_volatile_memcpy_from(&status, &ctx->gimbal->axes[axis], sizeof(status));
+        if (status.moving == 0U)
+        {
+            error = (int64_t)status.target_mdeg - (int64_t)status.actual_mdeg;
+            if (error < 0)
+            {
+                error = -error;
+            }
+            if ((status.last_result == RTPA_GIMBAL_RESULT_OK) && (error <= 500LL))
+            {
+                return 0;
+            }
+            result = (status.last_result == RTPA_GIMBAL_RESULT_OK) ?
+                     -ERANGE : (int)status.last_result;
+            fprintf(stderr,
+                    "rtpa gimbal move failed: axis=%u result=%d target=%d actual=%d error=%" PRId64 "\n",
+                    axis, result, status.target_mdeg, status.actual_mdeg, error);
+            return result;
+        }
+        usleep(RTPA_MOTOR_POLL_US);
+    }
+
+    rtpa_barrier();
+    rtpa_volatile_memcpy_from(&status, &ctx->gimbal->axes[axis], sizeof(status));
+    error = (int64_t)status.target_mdeg - (int64_t)status.actual_mdeg;
+    fprintf(stderr,
+            "rtpa gimbal move timeout: axis=%u result=%d target=%d actual=%d error=%" PRId64 "\n",
+            axis, -ETIMEDOUT, status.target_mdeg, status.actual_mdeg, error);
+    return -ETIMEDOUT;
+}
+
+static int send_linkage_cmd(struct rtpa_motor_context *ctx, const struct rtpa_linkage_cmd *src)
+{
+    volatile struct rtpa_linkage_block *block;
+    uint32_t seq;
+    uint32_t timeout_ms;
+    int ret;
+
+    ret = check_linkage_magic(ctx);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    block = ctx->linkage;
+    seq = next_linkage_seq(block);
+    timeout_ms = ctx->timeout_ms;
+    if ((src != NULL) && (src->timeout_ms != 0U))
+    {
+        timeout_ms = src->timeout_ms;
+    }
+
+    block->cmd.magic = RTPA_LINKAGE_MAGIC;
+    block->cmd.version = RTPA_LINKAGE_VERSION;
+    block->cmd.size = RTPA_LINKAGE_CMD_SIZE;
+    block->cmd.cmd = src->cmd;
+    block->cmd.task_type = src->task_type;
+    block->cmd.flags = src->flags;
+    block->cmd.capture_done_seq = src->capture_done_seq;
+    block->cmd.timeout_ms = src->timeout_ms;
+    block->cmd.target_turntable_mdeg = src->target_turntable_mdeg;
+    block->cmd.target_height_um = src->target_height_um;
+    block->cmd.target_pan_mdeg = src->target_pan_mdeg;
+    block->cmd.target_tilt_mdeg = src->target_tilt_mdeg;
+    block->cmd.result = UINT32_MAX;
+    rtpa_barrier();
+    block->cmd.seq = seq;
+    rtpa_barrier();
+
+    if (wait_linkage_ack(block, seq, timeout_ms) != 0)
+    {
+        return -ETIMEDOUT;
+    }
+
+    return (block->cmd.result == RTPA_LINKAGE_RESULT_OK) ? 0 : (int)block->cmd.result;
+}
+
 int rtpa_motor_open(struct rtpa_motor_context **out, const struct rtpa_motor_options *options)
 {
     struct rtpa_motor_context *ctx;
@@ -452,6 +719,7 @@ int rtpa_motor_open(struct rtpa_motor_context **out, const struct rtpa_motor_opt
     ctx->stepper = (volatile struct rtpa_stepper_block *)(ctx->base + RTPA_STEPPER_OFFSET);
     ctx->gimbal = (volatile struct rtpa_gimbal_block *)(ctx->base + RTPA_GIMBAL_OFFSET);
     ctx->msh = (volatile struct rtpa_msh_block *)(ctx->base + RTPA_MSH_OFFSET);
+    ctx->linkage = (volatile struct rtpa_linkage_block *)(ctx->base + RTPA_LINKAGE_OFFSET);
     ret = check_magic(ctx);
     if (ret != 0)
     {
@@ -773,9 +1041,9 @@ int rtpa_motor_home(struct rtpa_motor_context *ctx, uint32_t motor,
     return send_cmd(ctx, &req);
 }
 
-static int move_axis(struct rtpa_motor_context *ctx, uint32_t motor, uint32_t cmd,
-                     int32_t mdeg, int32_t um, int64_t counts,
-                     bool use_counts, uint32_t speed_rpm, uint32_t timeout_ms)
+static int move_axis_async(struct rtpa_motor_context *ctx, uint32_t motor, uint32_t cmd,
+                           int32_t mdeg, int32_t um, int64_t counts,
+                           bool use_counts, uint32_t speed_rpm, uint32_t timeout_ms)
 {
     struct rtpa_stepper_cmd req;
 
@@ -800,37 +1068,79 @@ static int move_axis(struct rtpa_motor_context *ctx, uint32_t motor, uint32_t cm
 int rtpa_motor_move_rel_angle_mdeg(struct rtpa_motor_context *ctx, uint32_t motor,
                                    int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, mdeg, 0, 0, false, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_rel_angle_mdeg_async(ctx, motor, mdeg, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
 }
 
 int rtpa_motor_move_abs_angle_mdeg(struct rtpa_motor_context *ctx, uint32_t motor,
                                    int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, mdeg, 0, 0, false, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_abs_angle_mdeg_async(ctx, motor, mdeg, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
 }
 
 int rtpa_motor_move_rel_linear_um(struct rtpa_motor_context *ctx, uint32_t motor,
                                   int32_t um, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, 0, um, 0, false, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_rel_linear_um_async(ctx, motor, um, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
 }
 
 int rtpa_motor_move_abs_linear_um(struct rtpa_motor_context *ctx, uint32_t motor,
                                   int32_t um, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, 0, um, 0, false, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_abs_linear_um_async(ctx, motor, um, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
 }
 
 int rtpa_motor_move_rel_counts(struct rtpa_motor_context *ctx, uint32_t motor,
                                int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, 0, 0, counts, true, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_rel_counts_async(ctx, motor, counts, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
 }
 
 int rtpa_motor_move_abs_counts(struct rtpa_motor_context *ctx, uint32_t motor,
                                int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms)
 {
-    return move_axis(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, 0, 0, counts, true, speed_rpm, timeout_ms);
+    int ret = rtpa_motor_move_abs_counts_async(ctx, motor, counts, speed_rpm, timeout_ms);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, timeout_ms) : ret;
+}
+
+int rtpa_motor_move_rel_angle_mdeg_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                         int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, mdeg, 0, 0, false, speed_rpm, timeout_ms);
+}
+
+int rtpa_motor_move_abs_angle_mdeg_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                         int32_t mdeg, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, mdeg, 0, 0, false, speed_rpm, timeout_ms);
+}
+
+int rtpa_motor_move_rel_linear_um_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                        int32_t um, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, 0, um, 0, false, speed_rpm, timeout_ms);
+}
+
+int rtpa_motor_move_abs_linear_um_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                        int32_t um, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, 0, um, 0, false, speed_rpm, timeout_ms);
+}
+
+int rtpa_motor_move_rel_counts_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                     int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_REL, 0, 0, counts, true, speed_rpm, timeout_ms);
+}
+
+int rtpa_motor_move_abs_counts_async(struct rtpa_motor_context *ctx, uint32_t motor,
+                                     int64_t counts, uint32_t speed_rpm, uint32_t timeout_ms)
+{
+    return move_axis_async(ctx, motor, RTPA_STEPPER_CMD_MOVE_ABS, 0, 0, counts, true, speed_rpm, timeout_ms);
 }
 
 int rtpa_gimbal_get_status(struct rtpa_motor_context *ctx, struct rtpa_gimbal_status_snapshot *status)
@@ -911,14 +1221,34 @@ int rtpa_gimbal_move_abs_mdeg(struct rtpa_motor_context *ctx, uint32_t axis,
                               uint32_t velocity_dps, uint32_t power_mw,
                               uint32_t timeout_ms)
 {
-    return gimbal_move_cmd(ctx, RTPA_GIMBAL_CMD_MOVE_ABS, axis,
-                           target_mdeg, interval_ms, velocity_dps, power_mw, timeout_ms);
+    int ret = rtpa_gimbal_move_abs_mdeg_async(ctx, axis, target_mdeg, interval_ms,
+                                              velocity_dps, power_mw, timeout_ms);
+    return (ret == 0) ? wait_gimbal_motion_complete(ctx, axis, timeout_ms) : ret;
 }
 
 int rtpa_gimbal_move_rel_mdeg(struct rtpa_motor_context *ctx, uint32_t axis,
                               int32_t delta_mdeg, uint32_t interval_ms,
                               uint32_t velocity_dps, uint32_t power_mw,
                               uint32_t timeout_ms)
+{
+    int ret = rtpa_gimbal_move_rel_mdeg_async(ctx, axis, delta_mdeg, interval_ms,
+                                              velocity_dps, power_mw, timeout_ms);
+    return (ret == 0) ? wait_gimbal_motion_complete(ctx, axis, timeout_ms) : ret;
+}
+
+int rtpa_gimbal_move_abs_mdeg_async(struct rtpa_motor_context *ctx, uint32_t axis,
+                                    int32_t target_mdeg, uint32_t interval_ms,
+                                    uint32_t velocity_dps, uint32_t power_mw,
+                                    uint32_t timeout_ms)
+{
+    return gimbal_move_cmd(ctx, RTPA_GIMBAL_CMD_MOVE_ABS, axis,
+                           target_mdeg, interval_ms, velocity_dps, power_mw, timeout_ms);
+}
+
+int rtpa_gimbal_move_rel_mdeg_async(struct rtpa_motor_context *ctx, uint32_t axis,
+                                    int32_t delta_mdeg, uint32_t interval_ms,
+                                    uint32_t velocity_dps, uint32_t power_mw,
+                                    uint32_t timeout_ms)
 {
     return gimbal_move_cmd(ctx, RTPA_GIMBAL_CMD_MOVE_REL, axis,
                            delta_mdeg, interval_ms, velocity_dps, power_mw, timeout_ms);
@@ -1242,4 +1572,91 @@ int rtpa_msh_read_console_log(struct rtpa_motor_context *ctx, char *output,
     }
 
     return 0;
+}
+
+int rtpa_linkage_get_status(struct rtpa_motor_context *ctx, struct rtpa_linkage_status *status)
+{
+    uint32_t attempt;
+    uint32_t seq_before;
+    uint32_t seq_after;
+    int ret;
+
+    if ((ctx == NULL) || (status == NULL))
+    {
+        return -EINVAL;
+    }
+
+    ret = check_linkage_magic(ctx);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    for (attempt = 0U; attempt < RTPA_LINKAGE_SNAPSHOT_RETRIES; ++attempt)
+    {
+        seq_before = ctx->linkage->status.update_seq;
+        rtpa_barrier();
+        if ((seq_before & 1U) != 0U)
+        {
+            continue;
+        }
+        rtpa_volatile_memcpy_from(status, &ctx->linkage->status, sizeof(*status));
+        rtpa_barrier();
+        seq_after = ctx->linkage->status.update_seq;
+        if ((seq_before == seq_after) && ((seq_after & 1U) == 0U))
+        {
+            ret = rtpa_linkage_status_invariants(status);
+            if (ret == 0)
+            {
+                return 0;
+            }
+        }
+    }
+
+    return -EAGAIN;
+}
+
+int rtpa_linkage_start_scan4(struct rtpa_motor_context *ctx, uint32_t capture_timeout_ms)
+{
+    struct rtpa_linkage_cmd req;
+
+    if (ctx == NULL)
+    {
+        return -EINVAL;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.cmd = RTPA_LINKAGE_CMD_START_SCAN4;
+    req.task_type = RTPA_LINKAGE_TASK_SCAN4;
+    req.timeout_ms = capture_timeout_ms;
+    return send_linkage_cmd(ctx, &req);
+}
+
+int rtpa_linkage_abort(struct rtpa_motor_context *ctx)
+{
+    struct rtpa_linkage_cmd req;
+
+    if (ctx == NULL)
+    {
+        return -EINVAL;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.cmd = RTPA_LINKAGE_CMD_ABORT;
+    return send_linkage_cmd(ctx, &req);
+}
+
+int rtpa_linkage_mark_capture_done(struct rtpa_motor_context *ctx, uint32_t capture_ready_seq)
+{
+    struct rtpa_linkage_cmd req;
+
+    if (ctx == NULL)
+    {
+        return -EINVAL;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.cmd = RTPA_LINKAGE_CMD_CAPTURE_DONE;
+    req.capture_done_seq = capture_ready_seq;
+    return send_linkage_cmd(ctx, &req);
 }

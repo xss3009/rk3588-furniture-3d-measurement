@@ -92,7 +92,6 @@
 #define RT_SERIAL_RB_BUFSZ 512
 #define RT_USING_CAN
 #define RT_USING_PIN
-/* defconfig sync: CONFIG_RT_USING_PIN=y */
 
 /* Using USB */
 
@@ -227,11 +226,8 @@
 /* Enable UART */
 
 #define RT_USING_UART
-/* defconfig sync: CONFIG_RT_USING_UART=y */
 #define RT_USING_UART1
 #define RT_USING_UART3
-/* defconfig sync: CONFIG_RT_USING_UART1=y */
-/* defconfig sync: CONFIG_RT_USING_UART3=y */
 
 /* Enable Audio Card */
 

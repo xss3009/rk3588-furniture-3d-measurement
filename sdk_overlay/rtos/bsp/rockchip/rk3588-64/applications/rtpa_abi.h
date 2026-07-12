@@ -85,6 +85,22 @@ extern "C" {
 #define RTPA_MSH_FLAG_TRUNCATED      (1U << 0)
 #define RTPA_MSH_FLAG_TIMEOUT        (1U << 1)
 
+#define RTPA_LINKAGE_OFFSET          (0x0C00U)
+#define RTPA_LINKAGE_SIZE            (0x0400U)
+#define RTPA_LINKAGE_MAGIC           (0x4B4E4C52U) /* RLNK */
+#define RTPA_LINKAGE_VERSION         (1U)
+#define RTPA_LINKAGE_CMD_SIZE        (96U)
+#define RTPA_LINKAGE_STATUS_SIZE     (192U)
+
+#define RTPA_LINKAGE_FLAG_BUSY       (1U << 0)
+#define RTPA_LINKAGE_FLAG_CAPTURE_READY (1U << 1)
+#define RTPA_LINKAGE_FLAG_ABORT_REQUESTED (1U << 2)
+
+#define RTPA_LINKAGE_MOVING_TURNTABLE (1U << 0)
+#define RTPA_LINKAGE_MOVING_HEIGHT    (1U << 1)
+#define RTPA_LINKAGE_MOVING_PAN       (1U << 2)
+#define RTPA_LINKAGE_MOVING_TILT      (1U << 3)
+
 enum rtpa_stepper_cmd_id
 {
     RTPA_STEPPER_CMD_IDLE = 0,
@@ -143,6 +159,54 @@ enum rtpa_msh_status
     RTPA_MSH_STATUS_BUSY = 2,
     RTPA_MSH_STATUS_DONE = 3,
     RTPA_MSH_STATUS_ERROR = 4,
+};
+
+enum rtpa_linkage_cmd_id
+{
+    RTPA_LINKAGE_CMD_IDLE = 0,
+    RTPA_LINKAGE_CMD_START_SCAN4 = 1,
+    RTPA_LINKAGE_CMD_ABORT = 2,
+    RTPA_LINKAGE_CMD_CAPTURE_DONE = 3,
+};
+
+enum rtpa_linkage_result
+{
+    RTPA_LINKAGE_RESULT_OK = 0,
+    RTPA_LINKAGE_RESULT_BUSY = 1,
+    RTPA_LINKAGE_RESULT_BAD_CMD = 2,
+    RTPA_LINKAGE_RESULT_BAD_PARAM = 3,
+    RTPA_LINKAGE_RESULT_HW_ERROR = 4,
+    RTPA_LINKAGE_RESULT_ABORTED = 5,
+    RTPA_LINKAGE_RESULT_TIMEOUT = 6,
+};
+
+enum rtpa_linkage_task_type
+{
+    RTPA_LINKAGE_TASK_NONE = 0,
+    RTPA_LINKAGE_TASK_SCAN4 = 1,
+};
+
+enum rtpa_linkage_task_state
+{
+    RTPA_LINKAGE_STATE_IDLE = 0,
+    RTPA_LINKAGE_STATE_PRECHECK = 1,
+    RTPA_LINKAGE_STATE_SAFETY_CORRECT = 2,
+    RTPA_LINKAGE_STATE_MOVE_TO_POSE = 3,
+    RTPA_LINKAGE_STATE_WAIT_STABLE = 4,
+    RTPA_LINKAGE_STATE_CAPTURE_READY = 5,
+    RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE = 6,
+    RTPA_LINKAGE_STATE_NEXT_STEP = 7,
+    RTPA_LINKAGE_STATE_DONE = 8,
+    RTPA_LINKAGE_STATE_FAULT = 9,
+    RTPA_LINKAGE_STATE_ABORTED = 10,
+};
+
+enum rtpa_linkage_safety_reason
+{
+    RTPA_LINKAGE_SAFETY_OK = 0,
+    RTPA_LINKAGE_SAFETY_LOW_HEIGHT_TILT_NEG = 1,
+    RTPA_LINKAGE_SAFETY_LOW_HEIGHT_PAN_LIMIT = 2,
+    RTPA_LINKAGE_SAFETY_AXIS_FAULT = 3,
 };
 
 struct rtpa_shm_header
@@ -350,6 +414,84 @@ struct rtpa_msh_block
     volatile uint32_t console_write;
     volatile uint32_t console_dropped;
     volatile uint32_t reserved[22];
+};
+
+struct rtpa_linkage_cmd
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    volatile uint32_t seq;
+    volatile uint32_t ack;
+    volatile uint32_t cmd;
+    volatile uint32_t task_type;
+    volatile uint32_t flags;
+    volatile uint32_t capture_done_seq;
+    volatile uint32_t timeout_ms;
+    volatile uint32_t result;
+    volatile int32_t target_turntable_mdeg;
+    volatile int32_t target_height_um;
+    volatile int32_t target_pan_mdeg;
+    volatile int32_t target_tilt_mdeg;
+    volatile uint32_t reserved[9];
+};
+
+struct rtpa_linkage_status
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    volatile uint32_t heartbeat;
+    volatile uint32_t last_seq;
+    volatile uint32_t last_ack;
+    volatile uint32_t last_result;
+    volatile uint32_t last_error;
+    volatile uint32_t rt_boot_count;
+    volatile uint32_t flags;
+    volatile uint32_t task_type;
+    volatile uint32_t task_state;
+    volatile uint32_t current_step;
+    volatile uint32_t capture_index;
+    volatile uint32_t capture_ready_seq;
+    volatile uint32_t capture_done_seq;
+    volatile uint32_t safety_state;
+    volatile uint32_t block_reason;
+    volatile uint32_t updated_tick;
+    volatile uint32_t started_tick;
+    volatile uint32_t deadline_tick;
+    volatile uint32_t stable_since_tick;
+    volatile int32_t target_turntable_mdeg;
+    volatile int32_t target_height_um;
+    volatile int32_t target_pan_mdeg;
+    volatile int32_t target_tilt_mdeg;
+    volatile int32_t actual_turntable_mdeg;
+    volatile int32_t actual_height_um;
+    volatile int32_t actual_pan_mdeg;
+    volatile int32_t actual_tilt_mdeg;
+    volatile uint32_t moving_flags;
+    volatile uint32_t fault_flags;
+    volatile uint32_t stable_flags;
+    volatile uint32_t abort_requested;
+    volatile uint32_t update_seq;
+    volatile uint32_t reserved[13];
+};
+
+struct rtpa_linkage_block
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    volatile uint32_t heartbeat;
+    volatile uint32_t last_seq;
+    volatile uint32_t last_ack;
+    volatile uint32_t last_result;
+    volatile uint32_t last_error;
+    volatile uint32_t rt_boot_count;
+    volatile uint32_t flags;
+    volatile uint32_t reserved0[6];
+    struct rtpa_linkage_cmd cmd;
+    struct rtpa_linkage_status status;
+    volatile uint32_t reserved1[168];
 };
 
 #ifdef __cplusplus

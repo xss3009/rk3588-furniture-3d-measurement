@@ -1,0 +1,32 @@
+RK3588 RTPA MKS CAN smoke test
+time=2026-06-16T04:20:00+08:00
+cli=./rtpa_stepper_cli
+bitrate=500000
+move_test=1
+log=./smoke_logs/rtpa_mks_can_smoke_20260616_042000.log
+
+### status: initial
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":500,"last_seq":30,"last_ack":30,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### status: after_1s
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":501,"last_seq":30,"last_ack":30,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### tiny motion tests enabled
+
++ ./rtpa_stepper_cli --bitrate 500000 enable turntable
++ ./rtpa_stepper_cli --bitrate 500000 set-zero turntable
++ ./rtpa_stepper_cli --bitrate 500000 move-rel turntable --mdeg 1000 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 stop turntable
++ ./rtpa_stepper_cli --bitrate 500000 enable linear
++ ./rtpa_stepper_cli --bitrate 500000 set-zero linear
++ ./rtpa_stepper_cli --bitrate 500000 move-rel linear --um 1000 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 stop linear
+
+### status: after_move_test
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":510,"last_seq":40,"last_ack":40,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":0,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":0,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}

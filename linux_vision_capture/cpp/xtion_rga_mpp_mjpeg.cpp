@@ -15,6 +15,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -75,6 +76,11 @@ struct Stats {
     double depth_rga_ms = 0.0;
     uint64_t depth_frame_count = 0;
     uint64_t depth_dropped_frames = 0;
+    uint64_t depth_read_error_count = 0;
+    int depth_last_status = openni::STATUS_OK;
+    bool depth_available = false;
+    std::string depth_state = "initializing";
+    std::string depth_last_error;
     std::string backend = "cpp-rga-mpp";
     std::string last_error;
 };
@@ -162,6 +168,11 @@ std::string status_json(const Stats &s) {
     out << "\"depth_rga_ms\":" << s.depth_rga_ms << ",";
     out << "\"depth_frame_count\":" << s.depth_frame_count << ",";
     out << "\"depth_dropped_frames\":" << s.depth_dropped_frames << ",";
+    out << "\"depth_read_error_count\":" << s.depth_read_error_count << ",";
+    out << "\"depth_last_status\":" << s.depth_last_status << ",";
+    out << "\"depth_available\":" << (s.depth_available ? "true" : "false") << ",";
+    out << "\"depth_state\":\"" << json_escape(s.depth_state) << "\",";
+    out << "\"depth_last_error\":\"" << json_escape(s.depth_last_error) << "\",";
     out << "\"backend\":\"" << json_escape(s.backend) << "\",";
     out << "\"last_error\":\"" << json_escape(s.last_error) << "\"";
     out << "}\n";
@@ -442,6 +453,13 @@ std::vector<uint8_t> depth_to_rgb888(const uint16_t *depth, int width, int heigh
 
 class OpenNiCamera {
 public:
+    enum class DepthReadResult {
+        Frame,
+        NotReady,
+        Error,
+        Unavailable,
+    };
+
     explicit OpenNiCamera(const Options &opt) : opt_(opt) {
         open();
     }
@@ -450,8 +468,8 @@ public:
         try {
             color_stream_.stop();
             color_stream_.destroy();
-            depth_stream_.stop();
-            depth_stream_.destroy();
+            if (depth_started_) depth_stream_.stop();
+            if (depth_created_) depth_stream_.destroy();
             device_.close();
             openni::OpenNI::shutdown();
         } catch (...) {
@@ -462,8 +480,37 @@ public:
         return color_stream_.readFrame(&frame) == openni::STATUS_OK && frame.isValid();
     }
 
-    bool read_depth(openni::VideoFrameRef &frame) {
-        return depth_stream_.readFrame(&frame) == openni::STATUS_OK && frame.isValid();
+    DepthReadResult read_depth_nonblocking(
+        openni::VideoFrameRef &frame, openni::Status &status, std::string &error) {
+        if (!depth_started_) {
+            status = depth_status_;
+            error = depth_error_;
+            return DepthReadResult::Unavailable;
+        }
+
+        openni::VideoStream *streams[] = {&depth_stream_};
+        int changed_index = -1;
+        status = openni::OpenNI::waitForAnyStream(streams, 1, &changed_index, 0);
+        if (status == openni::STATUS_TIME_OUT) {
+            error.clear();
+            return DepthReadResult::NotReady;
+        }
+        if (status != openni::STATUS_OK || changed_index != 0) {
+            error = status_error("depth waitForAnyStream", status);
+            return DepthReadResult::Error;
+        }
+
+        status = depth_stream_.readFrame(&frame);
+        if (status != openni::STATUS_OK) {
+            error = status_error("depth readFrame", status);
+            return DepthReadResult::Error;
+        }
+        if (!frame.isValid()) {
+            error = "depth readFrame returned an invalid frame";
+            return DepthReadResult::Error;
+        }
+        error.clear();
+        return DepthReadResult::Frame;
     }
 
     openni::VideoMode color_mode() const {
@@ -474,7 +521,27 @@ public:
         return depth_stream_.getVideoMode();
     }
 
+    bool depth_available() const {
+        return depth_started_;
+    }
+
+    openni::Status depth_status() const {
+        return depth_status_;
+    }
+
+    const std::string &depth_error() const {
+        return depth_error_;
+    }
+
 private:
+    static std::string status_error(const char *operation, openni::Status status) {
+        std::ostringstream msg;
+        msg << operation << " failed status=" << static_cast<int>(status);
+        const char *detail = openni::OpenNI::getExtendedError();
+        if (detail && *detail) msg << ": " << detail;
+        return msg.str();
+    }
+
     void open() {
         openni::Status rc = openni::OpenNI::initialize();
         if (rc != openni::STATUS_OK) {
@@ -488,11 +555,6 @@ private:
         if (rc != openni::STATUS_OK) {
             throw std::runtime_error(openni::OpenNI::getExtendedError());
         }
-        rc = depth_stream_.create(device_, openni::SENSOR_DEPTH);
-        if (rc != openni::STATUS_OK) {
-            throw std::runtime_error(openni::OpenNI::getExtendedError());
-        }
-
         openni::VideoMode color_mode;
         color_mode.setPixelFormat(openni::PIXEL_FORMAT_RGB888);
         color_mode.setResolution(opt_.width, opt_.height);
@@ -502,23 +564,11 @@ private:
             throw std::runtime_error(openni::OpenNI::getExtendedError());
         }
 
-        openni::VideoMode depth_mode;
-        depth_mode.setPixelFormat(openni::PIXEL_FORMAT_DEPTH_1_MM);
-        depth_mode.setResolution(640, 480);
-        depth_mode.setFps(30);
-        rc = depth_stream_.setVideoMode(depth_mode);
-        if (rc != openni::STATUS_OK) {
-            throw std::runtime_error(openni::OpenNI::getExtendedError());
-        }
-
         rc = color_stream_.start();
         if (rc != openni::STATUS_OK) {
             throw std::runtime_error(openni::OpenNI::getExtendedError());
         }
-        rc = depth_stream_.start();
-        if (rc != openni::STATUS_OK) {
-            throw std::runtime_error(openni::OpenNI::getExtendedError());
-        }
+        try_open_depth();
 
         openni::VideoMode actual = color_stream_.getVideoMode();
         std::cout << "openni: color mode "
@@ -526,18 +576,57 @@ private:
                   << " fps=" << actual.getFps()
                   << " format=" << actual.getPixelFormat()
                   << std::endl;
-        actual = depth_stream_.getVideoMode();
-        std::cout << "openni: depth mode "
-                  << actual.getResolutionX() << "x" << actual.getResolutionY()
-                  << " fps=" << actual.getFps()
-                  << " format=" << actual.getPixelFormat()
-                  << std::endl;
+        if (depth_started_) {
+            actual = depth_stream_.getVideoMode();
+            std::cout << "openni: depth mode "
+                      << actual.getResolutionX() << "x" << actual.getResolutionY()
+                      << " fps=" << actual.getFps()
+                      << " format=" << actual.getPixelFormat()
+                      << std::endl;
+        } else {
+            std::cerr << "openni: depth unavailable: " << depth_error_ << std::endl;
+        }
+    }
+
+    void try_open_depth() {
+        depth_status_ = depth_stream_.create(device_, openni::SENSOR_DEPTH);
+        if (depth_status_ != openni::STATUS_OK) {
+            depth_error_ = status_error("depth create", depth_status_);
+            return;
+        }
+        depth_created_ = true;
+
+        openni::VideoMode mode;
+        mode.setPixelFormat(openni::PIXEL_FORMAT_DEPTH_1_MM);
+        mode.setResolution(640, 480);
+        mode.setFps(30);
+        depth_status_ = depth_stream_.setVideoMode(mode);
+        if (depth_status_ != openni::STATUS_OK) {
+            depth_error_ = status_error("depth setVideoMode", depth_status_);
+            depth_stream_.destroy();
+            depth_created_ = false;
+            return;
+        }
+
+        depth_status_ = depth_stream_.start();
+        if (depth_status_ != openni::STATUS_OK) {
+            depth_error_ = status_error("depth start", depth_status_);
+            depth_stream_.destroy();
+            depth_created_ = false;
+            return;
+        }
+        depth_started_ = true;
+        depth_error_.clear();
     }
 
     Options opt_;
     openni::Device device_;
     openni::VideoStream color_stream_;
     openni::VideoStream depth_stream_;
+    bool depth_created_ = false;
+    bool depth_started_ = false;
+    openni::Status depth_status_ = openni::STATUS_ERROR;
+    std::string depth_error_;
 };
 
 void capture_loop(const Options &opt, FrameStore &store) {
@@ -545,10 +634,24 @@ void capture_loop(const Options &opt, FrameStore &store) {
         try {
             OpenNiCamera camera(opt);
             openni::VideoMode actual_mode = camera.color_mode();
-            openni::VideoMode actual_depth_mode = camera.depth_mode();
             MppJpegEncoder encoder(opt.output_width, opt.output_height, opt.quality);
-            const int depth_quality = std::max(35, std::min(opt.quality, 55));
-            MppJpegEncoder depth_encoder(actual_depth_mode.getResolutionX(), actual_depth_mode.getResolutionY(), depth_quality);
+            int depth_width = 0;
+            int depth_height = 0;
+            int depth_fps = 0;
+            std::unique_ptr<MppJpegEncoder> depth_encoder;
+            std::string depth_setup_error = camera.depth_error();
+            if (camera.depth_available()) {
+                const openni::VideoMode actual_depth_mode = camera.depth_mode();
+                depth_width = actual_depth_mode.getResolutionX();
+                depth_height = actual_depth_mode.getResolutionY();
+                depth_fps = actual_depth_mode.getFps();
+                const int depth_quality = std::max(35, std::min(opt.quality, 55));
+                try {
+                    depth_encoder = std::make_unique<MppJpegEncoder>(depth_width, depth_height, depth_quality);
+                } catch (const std::exception &e) {
+                    depth_setup_error = std::string("depth encoder init failed: ") + e.what();
+                }
+            }
             uint64_t last_report_us = now_us();
             uint64_t frames_since_report = 0;
             uint64_t depth_frames_since_report = 0;
@@ -560,9 +663,13 @@ void capture_loop(const Options &opt, FrameStore &store) {
                 store.stats.source_fps = actual_mode.getFps();
                 store.stats.output_width = opt.output_width;
                 store.stats.output_height = opt.output_height;
-                store.stats.depth_source_width = actual_depth_mode.getResolutionX();
-                store.stats.depth_source_height = actual_depth_mode.getResolutionY();
-                store.stats.depth_source_fps = actual_depth_mode.getFps();
+                store.stats.depth_source_width = depth_width;
+                store.stats.depth_source_height = depth_height;
+                store.stats.depth_source_fps = depth_fps;
+                store.stats.depth_available = depth_encoder != nullptr;
+                store.stats.depth_state = depth_encoder ? "waiting" : "unavailable";
+                store.stats.depth_last_status = static_cast<int>(camera.depth_status());
+                store.stats.depth_last_error = depth_setup_error;
                 store.stats.backend = "cpp-rga-mpp";
                 store.stats.last_error.clear();
             }
@@ -603,34 +710,56 @@ void capture_loop(const Options &opt, FrameStore &store) {
                 }
                 store.cv.notify_all();
 
-                const uint64_t depth_capture_t0 = now_us();
-                if (camera.read_depth(depth_frame)) {
-                    const uint64_t depth_capture_t1 = now_us();
-                    const auto *depth = static_cast<const uint16_t *>(depth_frame.getData());
-                    const int depth_stride_pixels = depth_frame.getStrideInBytes() / static_cast<int>(sizeof(uint16_t));
-                    std::vector<uint8_t> depth_rgb = depth_to_rgb888(
-                        depth, depth_frame.getWidth(), depth_frame.getHeight(), depth_stride_pixels);
-                    double depth_rga_ms = 0.0;
-                    double depth_encode_ms = 0.0;
-                    rga_rgb888_to_nv12(depth_rgb.data(), depth_frame.getWidth(), depth_frame.getHeight(), depth_frame.getWidth(),
-                                       depth_encoder,
-                                       actual_depth_mode.getResolutionX(), actual_depth_mode.getResolutionY(),
-                                       false, 0, &depth_rga_ms);
-                    std::vector<uint8_t> depth_jpeg = depth_encoder.encode(&depth_encode_ms);
-                    {
+                if (depth_encoder) {
+                    const uint64_t depth_capture_t0 = now_us();
+                    openni::Status depth_status = openni::STATUS_OK;
+                    std::string depth_error;
+                    OpenNiCamera::DepthReadResult depth_result =
+                        camera.read_depth_nonblocking(depth_frame, depth_status, depth_error);
+                    if (depth_result == OpenNiCamera::DepthReadResult::Frame) {
+                        try {
+                            const uint64_t depth_capture_t1 = now_us();
+                            const auto *depth = static_cast<const uint16_t *>(depth_frame.getData());
+                            const int depth_stride_pixels =
+                                depth_frame.getStrideInBytes() / static_cast<int>(sizeof(uint16_t));
+                            std::vector<uint8_t> depth_rgb = depth_to_rgb888(
+                                depth, depth_frame.getWidth(), depth_frame.getHeight(), depth_stride_pixels);
+                            double depth_rga_ms = 0.0;
+                            double depth_encode_ms = 0.0;
+                            rga_rgb888_to_nv12(
+                                depth_rgb.data(), depth_frame.getWidth(), depth_frame.getHeight(), depth_frame.getWidth(),
+                                *depth_encoder, depth_width, depth_height,
+                                false, 0, &depth_rga_ms);
+                            std::vector<uint8_t> depth_jpeg = depth_encoder->encode(&depth_encode_ms);
+                            {
+                                std::lock_guard<std::mutex> lock(store.mutex);
+                                store.depth_jpeg = std::move(depth_jpeg);
+                                store.depth_sequence++;
+                                store.stats.depth_frame_count++;
+                                store.stats.depth_capture_ms =
+                                    static_cast<double>(depth_capture_t1 - depth_capture_t0) / 1000.0;
+                                store.stats.depth_rga_ms = depth_rga_ms;
+                                store.stats.depth_encode_ms = depth_encode_ms;
+                                store.stats.depth_state = "streaming";
+                                store.stats.depth_last_status = static_cast<int>(depth_status);
+                                store.stats.depth_last_error.clear();
+                            }
+                            store.cv.notify_all();
+                            depth_frames_since_report++;
+                        } catch (const std::exception &e) {
+                            std::lock_guard<std::mutex> lock(store.mutex);
+                            store.stats.depth_dropped_frames++;
+                            store.stats.depth_state = "processing_error";
+                            store.stats.depth_last_error = std::string("depth processing failed: ") + e.what();
+                        }
+                    } else if (depth_result == OpenNiCamera::DepthReadResult::Error) {
                         std::lock_guard<std::mutex> lock(store.mutex);
-                        store.depth_jpeg = std::move(depth_jpeg);
-                        store.depth_sequence++;
-                        store.stats.depth_frame_count++;
-                        store.stats.depth_capture_ms = static_cast<double>(depth_capture_t1 - depth_capture_t0) / 1000.0;
-                        store.stats.depth_rga_ms = depth_rga_ms;
-                        store.stats.depth_encode_ms = depth_encode_ms;
+                        store.stats.depth_dropped_frames++;
+                        store.stats.depth_read_error_count++;
+                        store.stats.depth_state = "read_error";
+                        store.stats.depth_last_status = static_cast<int>(depth_status);
+                        store.stats.depth_last_error = depth_error;
                     }
-                    store.cv.notify_all();
-                    depth_frames_since_report++;
-                } else {
-                    std::lock_guard<std::mutex> lock(store.mutex);
-                    store.stats.depth_dropped_frames++;
                 }
 
                 frames_since_report++;

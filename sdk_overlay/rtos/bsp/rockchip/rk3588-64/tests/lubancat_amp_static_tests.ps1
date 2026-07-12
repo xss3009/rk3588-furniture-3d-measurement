@@ -81,7 +81,7 @@ foreach ($name in @('LubanCat 5', 'LubanCat 5IO')) {
     Require-Text $dts '#include "rk3588-amp\.dtsi"' "$name AMP DTS must include rk3588-amp.dtsi."
     Require-Text $dts '/delete-node/\s*&cpu_l3' "$name AMP DTS must delete cpu_l3 from Linux."
     Require-Text $dts '/delete-node/\s*core3' "$name AMP DTS must remove CPU map core3."
-    Require-Text $dts 'amp_reserved:\s*amp@1800000' "$name AMP DTS must reserve the CPU3 RT load memory."
+    Require-Text $dts 'amp_reserved:\s*amp@1800000' "$name AMP DTS must reserve the verified CPU3 RT load address."
     Require-Text $dts 'reg\s*=\s*<0x0 0x01800000 0x0 0x00800000>' "$name AMP DTS must reserve 0x01800000..0x01ffffff for RT-Thread."
     Require-Text $dts 'no-map' "$name AMP DTS reserved memory must be no-map."
     Require-Text $dts '&arm_pmu' "$name AMP DTS must adjust PMU interrupt affinity."
@@ -113,7 +113,7 @@ Require-Text $amp5Base 'gpios\s*=\s*<&gpio0 RK_PD3 GPIO_ACTIVE_LOW>' 'LubanCat 5
 
 Require-Text $parameter '0x01c00000@0x0007e000\(rootfs\)' 'AMP parameter rootfs partition must remain at least 8GiB; current layout keeps about 14GiB for rootfs.'
 
-Require-Text $ampIts 'load\s*=\s*<0x01800000>' 'AMP FIT must load RT-Thread at 0x01800000.'
+Require-Text $ampIts 'load\s*=\s*<0x01800000>' 'AMP FIT must load RT-Thread at the verified CPU3 address 0x01800000.'
 Require-Text $ampIts 'description\s*=\s*"rtthread-cpu3"' 'AMP FIT firmware description must identify RT-Thread CPU3, not the old bare-mental-cpu3 label.'
 if ($ampIts -match 'bare-mental-cpu3') {
     throw 'AMP FIT must not keep the misleading bare-mental-cpu3 description for the RK3588 RT-Thread image.'

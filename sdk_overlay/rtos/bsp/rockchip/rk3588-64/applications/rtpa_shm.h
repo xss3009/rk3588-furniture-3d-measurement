@@ -22,6 +22,7 @@ struct rtpa_system_stats *rtpa_system_stats_block(void);
 struct rtpa_stepper_block *rtpa_stepper_block(void);
 struct rtpa_gimbal_block *rtpa_gimbal_block(void);
 struct rtpa_msh_block *rtpa_msh_block(void);
+struct rtpa_linkage_block *rtpa_linkage_block(void);
 void rtpa_shm_dump(void);
 
 #ifdef __cplusplus

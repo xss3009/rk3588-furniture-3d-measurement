@@ -1,51 +1,47 @@
-# Python caches
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
+﻿# GitHub upload ignores
 
-# Build outputs and binaries
 build/
-dist/
-out/
-output/
 Image/
-sdk_overlay/**/Image/
-sdk_overlay/**/build/
 exports/
-sdk_overlay/**/exports/
+tmp/
 .sconsign.dblite
-sdk_overlay/**/.sconsign.dblite
-*.o
-*.a
-*.so
-*.bin
 *.img
+*.bin
 *.elf
 *.map
-*.log
+*.so
+*.a
+*.o
+rtpa_motor_cpp_example
+rtpa_motor_daemon
+rtpa_stepper_cli
+dashboard_static_under_test/
+board_dashboard_current/
 
-# Capture/session data
-session_*/
-captures/
-capture_*/
-results/
+*.log
+!firmware_rtthread_amp/tools/testdata/*.log
+!sdk_overlay/rtos/bsp/rockchip/rk3588-64/tools/testdata/*.log
+__pycache__/
+tests/acceptance_logs/
+*.py[cod]
+.pytest_cache/
+.cache/
+
 *.ply
 *.pcd
 *.tiff
-*.tif
-depth_raw_*.*
-rgb_*.png
-depth_*.png
-session.json
+*.raw
+sessions/
+captures/
+xtion_color_*.png
+xtion_depth_*.png
+merged_turntable.ply
 
-# Report render intermediates
 rendered*/
 render_qc*/
+report_final.pdf
 *.pdf
-
-# IDE/system files
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+.code-review-graph/
+*.tmp
+*.bak*
+~$*

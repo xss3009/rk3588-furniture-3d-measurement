@@ -10,6 +10,8 @@ const PAN_MIN_DEG = -180;
 const PAN_MAX_DEG = 180;
 const TILT_MIN_DEG = -180;
 const TILT_MAX_DEG = 180;
+const TURNTABLE_MIN_DEG = -180;
+const TURNTABLE_MAX_DEG = 180;
 const HEIGHT_MIN_MM = 0;
 const HEIGHT_MAX_MM = 399;
 
@@ -69,7 +71,7 @@ const previewStatus = {
       points_raw: 0,
       points_filtered: 0,
       size_mm: [0, 0, 0],
-      warp_mm: 0,
+      warp_mm: null,
       crop_rule: "full-frame point cloud AABB; foreground segmentation pending",
     },
     capture: {
@@ -111,6 +113,7 @@ const mshHistory = [];
 let mshHistoryIndex = 0;
 let mshHistoryDraft = "";
 let lastMshConsoleSeq = 0;
+let lastMshConsoleText = "";
 let mshAutoFollow = true;
 let mshUnreadWhilePinned = false;
 
@@ -135,6 +138,7 @@ function rememberUiEvent(message, level = "info") {
 }
 
 function fmt(value, digits = 1) {
+  if (value == null || value === "") return "--";
   const n = Number(value);
   if (!Number.isFinite(n)) return "--";
   return n.toFixed(digits);
@@ -220,8 +224,13 @@ function axisHasFault(axis) {
 }
 
 function axisHasWarning(axis, state) {
+  if (axisIsBusy(axis)) return false;
   const status = String(axis?.status || axis?.state || "").toLowerCase();
+  const error = Math.abs(Number(axis?.error));
+  const tolerance = Number(axis?.position_tolerance);
   return Boolean(axis?.warning || axis?.warn)
+    || Boolean(axis?.position_warning)
+    || (Number.isFinite(error) && Number.isFinite(tolerance) && tolerance > 0 && error > tolerance)
     || status.includes("warn")
     || state === "disabled";
 }
@@ -241,12 +250,25 @@ function isFallbackStatus(data) {
 }
 
 function axisState(axis) {
-  return axisHasFault(axis) ? "fault" : axis?.moving ? "moving" : axis?.enabled ? "ready" : "disabled";
+  return axisIsBusy(axis) ? "moving" : axisHasFault(axis) ? "fault" : axis?.enabled ? "ready" : "disabled";
 }
 
 function axisSeverity(axis, state) {
   if (state === "fault") return "fault";
   return axisHasWarning(axis, state) ? "warning" : "normal";
+}
+
+const AXIS_STATE_LABELS = {
+  "ready": "就绪",
+  "moving": "运动中",
+  "fault": "故障",
+  "disabled": "未使能",
+  "warning": "偏差",
+};
+
+function axisStateLabel(state, severity) {
+  if (severity === "warning") return AXIS_STATE_LABELS.warning;
+  return AXIS_STATE_LABELS[state] || String(state || "未知");
 }
 
 function axisValue(axis, key = "actual", fallback = 0) {
@@ -290,17 +312,21 @@ function motionAxisTile(name, axis, transport = "can") {
   const severity = axisSeverity(axis, state);
   const actual = axisValue(axis, "actual");
   const target = axisValue(axis, "target");
+  const error = axisValue(axis, "error");
   const unit = axis?.unit || "";
   const transportMeta = axisTransportMeta(axis, transport);
+  const stateText = axisStateLabel(state, severity);
+  const deviationClass = severity === "warning" ? "motion-axis-deviation-warning" : "";
   return `
     <article class="motion-axis-card motion-axis-${state} motion-axis-${severity}">
       <div class="motion-axis-card-head">
         <strong>${escapeHtml(name)}</strong>
-        <span>${state}</span>
+        <span>${stateText}</span>
       </div>
       <dl class="motion-axis-kv">
         <div><dt>实际</dt><dd>${fmt(actual, 2)} ${escapeHtml(unit)}</dd></div>
         <div><dt>目标</dt><dd>${fmt(target, 2)} ${escapeHtml(unit)}</dd></div>
+        <div><dt>偏差</dt><dd class="${deviationClass}">${fmt(error, 2)} ${escapeHtml(unit)}</dd></div>
         <div><dt>${transportMeta.errorLabel}</dt><dd>${escapeHtml(transportMeta.errorText)}</dd></div>
         <div><dt>${transportMeta.idLabel}</dt><dd>${transportMeta.idText}</dd></div>
       </dl>
@@ -313,7 +339,7 @@ function renderMotionTwin(motion) {
   const turntable = motion.turntable || {};
   const pan = motion.pan || {};
   const tilt = motion.tilt || {};
-  const twinState = [turntable, heightAxis, pan, tilt].some(axisHasFault) ? "fault" : "normal";
+  const twinState = [turntable, heightAxis, pan, tilt].some((axis) => !axisIsBusy(axis) && axisHasFault(axis)) ? "fault" : "normal";
 
   return `
     <div class="motion-text-status" data-motion-state="${twinState}">
@@ -461,6 +487,9 @@ const controlDebounce = {
 let visionMode = "rgb";
 let lastVisionSrc = { rgb: "", depth: "" };
 let latestVisionRoiHidden = true;
+let visionCaptureIndicatorTimer = null;
+const CAPTURE_DOT_FRAMES = [".", "..", "...", ".."];
+const VISION_CAPTURE_LABEL = "数据采集中";
 const THEME_KEY = "rtpa.dashboard.theme";
 const BACKGROUND_KEY = "rtpa.dashboard.background";
 const SCALE_KEY = "rtpa.dashboard.scale";
@@ -645,7 +674,7 @@ function syncDraftFromInputs() {
   const height = $("height-value");
   if (pan) controlDraft.pan = clampNumber(pan.value, PAN_MIN_DEG, PAN_MAX_DEG);
   if (tilt) controlDraft.tilt = clampNumber(tilt.value, TILT_MIN_DEG, TILT_MAX_DEG);
-  if (turntable) controlDraft.turntable = clampNumber(turntable.value, 0, 360);
+  if (turntable) controlDraft.turntable = clampNumber(turntable.value, TURNTABLE_MIN_DEG, TURNTABLE_MAX_DEG);
   if (height) controlDraft.height = clampNumber(height.value, HEIGHT_MIN_MM, HEIGHT_MAX_MM);
 }
 
@@ -653,7 +682,7 @@ function syncInputsFromDraft() {
   const pairs = [
     ["pan-angle", "pan-value", controlDraft.pan, PAN_MIN_DEG, PAN_MAX_DEG],
     ["tilt-angle", "tilt-value", controlDraft.tilt, TILT_MIN_DEG, TILT_MAX_DEG],
-    ["turntable-angle", "turntable-value", controlDraft.turntable, 0, 360],
+    ["turntable-angle", "turntable-value", controlDraft.turntable, TURNTABLE_MIN_DEG, TURNTABLE_MAX_DEG],
     ["height-mm", "height-value", controlDraft.height, HEIGHT_MIN_MM, HEIGHT_MAX_MM],
   ];
   for (const [rangeId, valueId, raw, min, max] of pairs) {
@@ -672,22 +701,31 @@ const ACTION_LABELS = {
   "linkage-abort": "停止联动",
   "merge-ply": "生成 PLY",
   "measure-refresh": "刷新检测",
+  "events-clear": "清空事件记录",
   "height-home": "高度回零",
-  "height-up-50": "高度上升50mm",
-  "height-down-50": "高度下降50mm",
   "height-up-25": "高度上升25mm",
+  "height-up-50": "高度上升50mm",
+  "height-up-75": "高度上升75mm",
+  "height-up-100": "高度上升100mm",
   "height-down-25": "高度下降25mm",
+  "height-down-50": "高度下降50mm",
+  "height-down-75": "高度下降75mm",
+  "height-down-100": "高度下降100mm",
   "turntable-zero": "转盘清零",
   "turntable-rel--45": "转盘 -45°",
   "turntable-rel-45": "转盘 +45°",
   "turntable-rel--90": "转盘 -90°",
   "turntable-rel-90": "转盘 +90°",
-  "gimbal--60": "云台 Pan -60°",
+  "gimbal--10": "云台 Pan -10°",
+  "gimbal--5": "云台 Pan -5°",
   "gimbal-0": "云台 Pan 0°",
-  "gimbal-60": "云台 Pan +60°",
-  "tilt--60": "云台 Tilt -60°",
+  "gimbal-5": "云台 Pan +5°",
+  "gimbal-10": "云台 Pan +10°",
+  "tilt--10": "云台 Tilt -10°",
+  "tilt--5": "云台 Tilt -5°",
   "tilt-0": "云台 Tilt 0°",
-  "tilt-60": "云台 Tilt +60°",
+  "tilt-5": "云台 Tilt +5°",
+  "tilt-10": "云台 Tilt +10°",
   "apply-control": "发送当前值",
 };
 
@@ -703,15 +741,20 @@ function setActionFeedback(message, state = "idle") {
 }
 
 function updateMotionButtonsDisabled() {
-  const requestBusy = Boolean(captureControlsBusy || actionRequestBusy || controlRequestBusy);
-  const busy = Boolean(requestBusy || motionHardwareBusy);
-  document.body.classList.toggle("capture-busy", busy);
+  const requestBusy = Boolean(actionRequestBusy || controlRequestBusy);
+  const captureBusy = Boolean(captureControlsBusy);
+  document.body.classList.toggle("capture-busy", requestBusy);
+  document.body.classList.toggle("capture-running", captureBusy && !requestBusy);
   document.querySelectorAll("button[data-action], #apply-control").forEach((button) => {
     const action = button.dataset.action || (button.id === "apply-control" ? "apply-control" : "");
     const waitsForHardware = motionHardwareBusy && !isActionAllowedWhileMotionBusy(action);
-    button.disabled = requestBusy;
+    const locksCaptureAction = captureBusy && ["scan-4", "merge-ply"].includes(action);
+    const blockedByRequest = requestBusy && action !== "events-clear";
+    button.disabled = blockedByRequest || locksCaptureAction;
     if (waitsForHardware) {
       button.title = `${motionHardwareBusyMessage}；点击后最多等待 500ms 自动下发`;
+    } else if (locksCaptureAction) {
+      button.title = "采集任务运行中，当前按钮暂时锁定";
     } else if (motionHardwareBusy) {
       button.title = motionHardwareBusyMessage;
     } else {
@@ -721,12 +764,20 @@ function updateMotionButtonsDisabled() {
 }
 
 function axisIsBusy(axis) {
-  return Boolean(axis?.is_moving || axis?.moving || axis?.homing);
+  return Boolean(
+    axis?.is_moving ||
+    axis?.moving ||
+    axis?.homing ||
+    axis?.target_confirm_pending ||
+    axis?.home_confirm_pending
+  );
 }
 
 function axisBusyText(name, axis) {
   if (axis?.homing) return `${name}正在回零`;
   if (axis?.is_moving || axis?.moving) return `${name}正在运动`;
+  if (axis?.target_confirm_pending) return `${name}正在等待到位确认`;
+  if (axis?.home_confirm_pending) return `${name}正在等待回零确认`;
   return "";
 }
 
@@ -741,7 +792,7 @@ function linkageIsBusy(linkage) {
 }
 
 function isActionAllowedWhileMotionBusy(action) {
-  return ["linkage-abort", "measure-refresh", "merge-ply"].includes(action);
+  return ["linkage-abort", "measure-refresh", "merge-ply", "events-clear"].includes(action);
 }
 
 function updateMotionReadiness(data) {
@@ -813,14 +864,38 @@ function renderCaptureStatus(data) {
 
 function actionResultMessage(action, result) {
   if (!result) return `${actionLabel(action)}：无返回`;
+  const resultState = String(result.state || "").toLowerCase();
+  if (resultState === "busy") {
+    return String(result.warning || result.message || `${actionLabel(action)}：正在运动，未重复下发`);
+  }
+  if (result.background || ["running", "accepted"].includes(resultState)) {
+    return `${actionLabel(action)}：已接受，运动中`;
+  }
   if (result.partial_ok || actionHasPartialResult(result)) {
     return `${actionLabel(action)}：部分执行，详情见事件记录`;
   }
   if (result.ok === false) {
     return `${actionLabel(action)}：执行失败，详情见事件记录`;
   }
+  if (Array.isArray(result.pending_axes) && result.pending_axes.length) {
+    return `${actionLabel(action)}：运动中，等待位置反馈`;
+  }
   if (Array.isArray(result.warnings) && result.warnings.length) {
     return `${actionLabel(action)}：部分跳过，详情见事件记录`;
+  }
+  const reachedResults = Object.values(result.results || {}).filter((item) => item?.ok === true);
+  if (reachedResults.length && reachedResults.every((item) => ["reached", "completed"].includes(String(item.state || "").toLowerCase()))) {
+    return `${actionLabel(action)}：到位完成`;
+  }
+  const heightResult = result.results?.height;
+  if (action === "height-home" && heightResult?.mode === "already-zero") {
+    return `${actionLabel(action)}：已在 0 点，零点有效`;
+  }
+  if (action === "height-home" && heightResult?.mode === "set-zero") {
+    return `${actionLabel(action)}：已同步当前位置为 0 点`;
+  }
+  if (action === "height-home" && heightResult?.ok === true) {
+    return `${actionLabel(action)}：完成`;
   }
   return `${actionLabel(action)}：已下发`;
 }
@@ -856,17 +931,32 @@ function actionSuccessDetail(result) {
 }
 
 function actionResultState(result) {
+  if (!result) return "error";
+  if (String(result?.state || "").toLowerCase() === "busy") return "busy";
   if (result?.partial_ok || actionHasPartialResult(result)) return "warn";
-  if (!result || result.ok === false) return "error";
+  if (result.ok === false) return "error";
+  if (result.background || ["running", "accepted", "busy"].includes(String(result.state || "").toLowerCase())) return "busy";
+  if (Array.isArray(result.pending_axes) && result.pending_axes.length) return "busy";
   if (Array.isArray(result.warnings) && result.warnings.length) return "warn";
   return "ok";
 }
 
 function actionResultEvent(label, result) {
   const detail = actionErrorDetail(result);
+  const resultState = String(result?.state || "").toLowerCase();
+  if (resultState === "busy") return String(result.warning || result.message || `${label}：正在运动，未重复下发`);
+  if (result?.background || ["running", "accepted"].includes(resultState)) return `${label}：已接受，运动中`;
+  if (result && result.ok !== false && !result.partial_ok && Array.isArray(result.pending_axes) && result.pending_axes.length) return `${label}：运动中，等待位置反馈`;
   if (result?.partial_ok || actionHasPartialResult(result)) return `${label}：部分执行 - ${actionSuccessDetail(result)}；失败：${detail}`;
   if (!result || result.ok === false) return `${label}：执行失败 - ${detail}`;
   if (Array.isArray(result.warnings) && result.warnings.length) return `${label}：部分跳过 - ${detail}`;
+  const reachedResults = Object.values(result.results || {}).filter((item) => item?.ok === true);
+  if (reachedResults.length && reachedResults.every((item) => ["reached", "completed"].includes(String(item.state || "").toLowerCase()))) {
+    return `${label}：到位完成`;
+  }
+  const heightResult = result.results?.height;
+  if (heightResult?.mode === "already-zero") return `${label}：已在 0 点，零点有效`;
+  if (heightResult?.mode === "set-zero") return `${label}：已同步当前位置为 0 点`;
   return `${label}：已下发`;
 }
 
@@ -882,7 +972,8 @@ function buildControlPayload() {
     height: controlDraft.height,
   };
   const payload = {};
-  controlDraft.dirtyAxes.forEach((axis) => {
+  const axesToSend = new Set(controlDraft.dirtyAxes);
+  axesToSend.forEach((axis) => {
     if (Object.prototype.hasOwnProperty.call(values, axis)) {
       payload[axis] = values[axis];
     }
@@ -1061,7 +1152,24 @@ function clearMshOutput() {
     syncMshJumpLatestButton();
   }
   lastMshConsoleSeq = Number(latestStatus?.rtthread?.msh_console?.write_seq || 0);
+  lastMshConsoleText = String(latestStatus?.rtthread?.msh_console?.output || "");
   setMshState("等待命令", "idle");
+}
+
+function mshConsoleDeltaText(previousText, nextText) {
+  const previous = String(previousText || "");
+  const next = String(nextText || "");
+  if (!next || next === previous) return "";
+  if (!previous) return next;
+  if (next.startsWith(previous)) return next.slice(previous.length);
+
+  const maxOverlap = Math.min(previous.length, next.length);
+  for (let length = maxOverlap; length > 0; length -= 1) {
+    if (previous.endsWith(next.slice(0, length))) {
+      return next.slice(length);
+    }
+  }
+  return next;
 }
 
 function appendMshConsoleLog(consoleLog) {
@@ -1071,11 +1179,14 @@ function appendMshConsoleLog(consoleLog) {
   const text = String(consoleLog.output || "");
   if (!text) {
     lastMshConsoleSeq = writeSeq;
+    lastMshConsoleText = "";
     return;
   }
-  const delta = lastMshConsoleSeq > 0 ? writeSeq - lastMshConsoleSeq : text.length;
-  const chunk = delta > 0 && delta < text.length ? text.slice(text.length - delta) : text;
-  appendMshOutput(chunk, "console");
+  const chunk = mshConsoleDeltaText(lastMshConsoleText, text);
+  if (chunk) {
+    appendMshOutput(chunk, "console");
+  }
+  lastMshConsoleText = text;
   lastMshConsoleSeq = writeSeq;
 }
 
@@ -1186,6 +1297,13 @@ async function postMshCommand(command, confirmToken = "", echoCommand = true) {
       return;
     }
 
+    if (String(result.state || "").toLowerCase() === "busy") {
+      appendMshOutput(result.warning || result.error || "联动任务运行中，MSH 运动命令已阻断。", "warn");
+      setMshState("联动忙", "busy");
+      rememberUiEvent(`MSH 已阻断：${trimmed}`, "warn");
+      return;
+    }
+
     const outputText = result.output ?? result.stdout ?? result.stderr ?? result.text ?? result.log ?? "";
     if (outputText) {
       appendMshOutput(outputText);
@@ -1215,7 +1333,8 @@ async function postMshCommand(command, confirmToken = "", echoCommand = true) {
 
 async function postAction(action) {
   const label = actionLabel(action);
-  if (actionRequestBusy || controlRequestBusy) {
+  const isEventsClear = action === "events-clear";
+  if (!isEventsClear && (actionRequestBusy || controlRequestBusy)) {
     rememberUiEvent(`${label}：上一条命令未完成，已忽略重复点击`, "warn");
     return;
   }
@@ -1225,8 +1344,15 @@ async function postAction(action) {
     setCaptureControlsBusy(true);
   }
   setActionFeedback(`${label}：正在执行...`, "busy");
-  rememberUiEvent(`${label}：开始执行`, "info");
   if (IS_FILE_PREVIEW) {
+    if (isEventsClear) {
+      uiEvents.length = 0;
+      previewStatus.events = [];
+      setActionFeedback("事件记录：已清空", "ok");
+      renderShell(previewStatus);
+      setActionRequestBusy(false);
+      return;
+    }
     previewStatus.events.unshift({ time: "--", level: "warn", message: `preview action: ${action}` });
     setActionFeedback(`${label}：预览模式`, "warn");
     renderShell(previewStatus);
@@ -1238,10 +1364,20 @@ async function postAction(action) {
   }
 
   try {
-    const result = await postJson(`${API_ROOT}/api/action`, { action });
+    const timeoutMs = action === "scan-4" ? 180000 : action === "merge-ply" ? 120000 : 45000;
+    const result = await postJson(`${API_ROOT}/api/action`, { action }, timeoutMs);
     const state = actionResultState(result);
-    setActionFeedback(actionResultMessage(action, result), state);
-    rememberUiEvent(actionResultEvent(label, result), state === "ok" ? "info" : state);
+    if (isEventsClear && result.ok !== false) {
+      uiEvents.length = 0;
+      if (latestStatus && Array.isArray(latestStatus.events)) {
+        latestStatus.events = [];
+      }
+      setActionFeedback("事件记录：已清空", "ok");
+      renderEvents([]);
+    } else {
+      setActionFeedback(actionResultMessage(action, result), state);
+      rememberUiEvent(actionResultEvent(label, result), state === "ok" ? "info" : state);
+    }
   } catch (err) {
     const message = err.name === "AbortError" ? "执行超时" : err.message;
     setActionFeedback(`${label}：执行失败，详情见事件记录`, "error");
@@ -1443,10 +1579,63 @@ function renderVisionRoi(data, hiddenByMedia = false) {
   roiEl.style.top = `${top.toFixed(1)}px`;
   roiEl.style.width = `${width.toFixed(1)}px`;
   roiEl.style.height = `${height.toFixed(1)}px`;
-  roiEl.title = `${roi.source || "ROI"} ${Math.round((Number(roi.confidence) || 0) * 100)}%`;
+  const calibration = roi.calibration || {};
+  const offsetX = Number(calibration.offset_x_px || 0);
+  const offsetY = Number(calibration.offset_y_px || 0);
+  const expand = Number(calibration.expand_px || 0);
+  const calibrationText = (offsetX || offsetY || expand)
+    ? ` offset=(${offsetX}, ${offsetY}) expand=${expand}px`
+    : "";
+  roiEl.title = `${roi.source || "ROI"} ${Math.round((Number(roi.confidence) || 0) * 100)}%${calibrationText}`;
   roiEl.hidden = false;
   stage.classList.add("has-roi");
   latestVisionRoiHidden = false;
+}
+
+function captureActivityDots(now = Date.now()) {
+  const frame = Math.floor(now / 360) % CAPTURE_DOT_FRAMES.length;
+  return CAPTURE_DOT_FRAMES[frame];
+}
+
+function captureConnectionLabel(data = latestStatus) {
+  const capture = data?.vision?.capture || {};
+  if (!capture?.busy) return "";
+  return `${VISION_CAPTURE_LABEL}${captureActivityDots() || "..."}`;
+}
+
+function updateConnectionCaptureDots() {
+  const label = captureConnectionLabel(latestStatus);
+  if (label) setText("connection", label);
+}
+
+function updateVisionCaptureDots() {
+  const dots = $("vision-capture-dots");
+  if (dots) dots.textContent = captureActivityDots();
+  updateConnectionCaptureDots();
+}
+
+function setVisionCaptureIndicatorTimer(active) {
+  if (active && !visionCaptureIndicatorTimer) {
+    visionCaptureIndicatorTimer = window.setInterval(updateVisionCaptureDots, 360);
+  } else if (!active && visionCaptureIndicatorTimer) {
+    window.clearInterval(visionCaptureIndicatorTimer);
+    visionCaptureIndicatorTimer = null;
+  }
+}
+
+function renderVisionCaptureIndicator(data) {
+  const indicator = $("vision-capture-indicator");
+  if (!indicator) return;
+  const label = indicator.querySelector(".vision-capture-label");
+  const capture = data.vision?.capture || previewStatus.vision.capture || {};
+  const active = Boolean(capture.busy);
+  indicator.hidden = !active;
+  indicator.classList.toggle("is-active", active);
+  setVisionCaptureIndicatorTimer(active);
+  if (active) {
+    if (label) label.textContent = VISION_CAPTURE_LABEL;
+    updateVisionCaptureDots();
+  }
 }
 
 function bindVisionFallback() {
@@ -1488,6 +1677,7 @@ function renderVisionMedia(data) {
 
   setImageSrc(isDepth ? "vision-depth" : "vision-rgb", rawSrc, visionMode);
   renderVisionRoi(data, isPlaceholder);
+  renderVisionCaptureIndicator(data);
 
   document.querySelectorAll(".vision-mode").forEach((button) => {
     const active = button.dataset.visionMode === visionMode;
@@ -1503,7 +1693,8 @@ function setVisionMode(nextMode) {
 
 function renderConnection(data) {
   const fallback = isFallbackStatus(data);
-  const label = fallback ? backendLabel(data) : "在线";
+  const captureLabel = captureConnectionLabel(data);
+  const label = captureLabel || (fallback ? backendLabel(data) : "在线");
   setText("connection", label);
   setText("sidebar-backend", backendLabel(data));
   setText("sidebar-host", data.host || "--");
@@ -1511,7 +1702,7 @@ function renderConnection(data) {
 
   const el = $("connection");
   if (el) {
-    el.style.color = fallback ? "var(--amber)" : "var(--cyan)";
+    el.style.color = captureLabel || fallback ? "var(--amber)" : "var(--cyan)";
   }
   document.body.classList.toggle("fallback-data", fallback);
 }
@@ -1526,7 +1717,13 @@ function renderRtThreadRuntime(data) {
     ? `${fmtBytes(heapUsed)} / ${fmtBytes(heapTotal)} (${heapUsage})`
     : "--";
 
-  setText("rt-thread-runtime-state", available ? "ABI 在线" : "等待 ABI");
+  const runtimeError = String(runtime.error || "");
+  const runtimeLabel = available
+    ? "统计在线"
+    : runtimeError.includes("fast status")
+      ? "统计关闭"
+      : "等待统计";
+  setText("rt-thread-runtime-state", runtimeLabel);
   setText("rt-thread-cpu", fmtRuntimePercent(runtime.cpu_usage_percent));
   setText("rt-thread-idle", fmtRuntimePercent(runtime.cpu_idle_percent));
   setText("rt-thread-heartbeat", available ? Number(runtime.heartbeat || 0).toLocaleString() : "--");
@@ -1621,8 +1818,9 @@ function renderEvents(serverEvents) {
 }
 
 function fmtResult(value, digits = 1) {
+  if (value == null || value === "") return "--";
   const n = Number(value);
-  if (!Number.isFinite(n)) return (0).toFixed(digits);
+  if (!Number.isFinite(n)) return "--";
   return n.toFixed(digits);
 }
 
@@ -2186,7 +2384,7 @@ function renderControl(data) {
 
     controlDraft.pan = axisDraft(motion.pan);
     controlDraft.tilt = axisDraft(motion.tilt);
-    controlDraft.turntable = axisDraft(motion.turntable);
+    controlDraft.turntable = axisDraft(motion.turntable, TURNTABLE_MIN_DEG, TURNTABLE_MAX_DEG);
     controlDraft.height = axisDraft(heightAxis, HEIGHT_MIN_MM, HEIGHT_MAX_MM);
     syncInputsFromDraft();
   }

@@ -13,6 +13,10 @@
 #include "rtpa_mks_servo_can.h"
 
 #define RTPA_MKS_CMD_READ_POS        0x31U
+#define RTPA_MKS_CMD_READ_IO_STATUS  0x34U
+#define RTPA_MKS_CMD_READ_POSITION_ERROR 0x39U
+#define RTPA_MKS_CMD_READ_ENABLE_STATUS 0x3AU
+#define RTPA_MKS_CMD_READ_RUN_STATUS 0xF1U
 #define RTPA_MKS_CMD_WORK_MODE       0x82U
 #define RTPA_MKS_CMD_ENABLE          0xF3U
 #define RTPA_MKS_CMD_REPLY_MODE      0x8CU
@@ -27,6 +31,7 @@
 #define RTPA_MKS_CMD_SET_HOME_LIMIT  0x94U
 #define RTPA_MKS_CMD_SET_ZERO        0x92U
 #define RTPA_MKS_CMD_READ_HOME_STAT  0x3BU
+#define RTPA_MKS_CMD_READ_VERSION    0x40U
 #define RTPA_MKS_CMD_SYNC_ENABLE     0x4AU
 #define RTPA_MKS_CMD_SYNC_RUN        0x4BU
 #define RTPA_MKS_CMD_REBOOT          0x41U
@@ -39,12 +44,15 @@
 #define RTPA_MKS_FIXED_CRC_VALUE     0x6BU
 #define RTPA_MKS_DEFAULT_ACCEL       4U
 #define RTPA_MKS_CAN_WRITE_RETRIES   12U
-#define RTPA_MKS_CAN_MOVE_WRITE_RETRIES 3U
+#define RTPA_MKS_CAN_MOVE_WRITE_RETRIES 1U
 #define RTPA_MKS_CAN_HOME_WRITE_RETRIES 3U
 #define RTPA_MKS_CAN_WRITE_RETRY_MS  100U
 #define RTPA_MKS_SYNC_RUN_GAP_MS     1U
-#define RTPA_MKS_HOME_LIMIT_RETRIES  5U
+#define RTPA_MKS_HOME_LIMIT_STATUS_TIMEOUT_MS 2000U
+#define RTPA_MKS_HOME_LIMIT_RETRIES  3U
 #define RTPA_MKS_HOME_LIMIT_RETRY_MS 200U
+#define RTPA_MKS_READ_TIMEOUT_REOPEN_LIMIT 2U
+#define RTPA_MKS_READ_TIMEOUT_REOPEN_COOLDOWN_MS 3000U
 
 #define MKS_PRINTF(...) do { if (g_mks_log_enabled) rt_kprintf(__VA_ARGS__); } while (0)
 
@@ -57,6 +65,8 @@ static rt_uint32_t g_can_mode = RT_CAN_MODE_NORMAL;
 static rt_bool_t g_can_mode_valid = RT_FALSE;
 static struct rt_mutex g_can_lock;
 static rt_bool_t g_can_lock_ready = RT_FALSE;
+static rt_uint32_t g_read_position_timeout_streak = 0U;
+static rt_tick_t g_last_hard_reopen_tick = 0U;
 
 static void rtpa_mks_lock(void)
 {
@@ -71,6 +81,31 @@ static void rtpa_mks_unlock(void)
     if (g_can_lock_ready)
     {
         rt_mutex_release(&g_can_lock);
+    }
+}
+
+int rtpa_mks_servo_can_transaction_begin(void)
+{
+    rt_err_t ret;
+
+    if (!g_can_lock_ready)
+    {
+        ret = rt_mutex_init(&g_can_lock, "mks_can", RT_IPC_FLAG_FIFO);
+        if (ret != RT_EOK)
+        {
+            return ret;
+        }
+        g_can_lock_ready = RT_TRUE;
+    }
+
+    return rt_mutex_take(&g_can_lock, RT_WAITING_FOREVER);
+}
+
+void rtpa_mks_servo_can_transaction_end(void)
+{
+    if (g_can_lock_ready)
+    {
+        (void)rt_mutex_release(&g_can_lock);
     }
 }
 
@@ -291,12 +326,12 @@ static void rtpa_mks_print_can_msg(const char *tag, const struct rt_can_msg *msg
 
 static rt_bool_t rtpa_mks_should_log_tx(rt_uint8_t cmd)
 {
-    return ((cmd == RTPA_MKS_CMD_ENABLE) ||
+    return ((cmd == RTPA_MKS_CMD_READ_VERSION) ||
+            (cmd == RTPA_MKS_CMD_ENABLE) ||
             (cmd == RTPA_MKS_CMD_WORK_MODE) ||
             (cmd == RTPA_MKS_CMD_REPLY_MODE) ||
             (cmd == RTPA_MKS_CMD_MOVE_REL) ||
             (cmd == RTPA_MKS_CMD_MOVE_ABS) ||
-            (cmd == RTPA_MKS_CMD_MOVE_PULSE_REL) ||
             (cmd == RTPA_MKS_CMD_EMERGENCY_STOP) ||
             (cmd == RTPA_MKS_CMD_CLEAR_STALL) ||
             (cmd == RTPA_MKS_CMD_HOME) ||
@@ -311,12 +346,15 @@ static rt_bool_t rtpa_mks_should_log_tx(rt_uint8_t cmd)
 static rt_bool_t rtpa_mks_is_position_move_cmd(rt_uint8_t cmd)
 {
     return ((cmd == RTPA_MKS_CMD_MOVE_REL) ||
-            (cmd == RTPA_MKS_CMD_MOVE_ABS) ||
-            (cmd == RTPA_MKS_CMD_MOVE_PULSE_REL)) ? RT_TRUE : RT_FALSE;
+            (cmd == RTPA_MKS_CMD_MOVE_ABS)) ? RT_TRUE : RT_FALSE;
 }
 
 static rt_uint32_t rtpa_mks_write_retries_for_cmd(rt_uint8_t cmd)
 {
+    if (cmd == RTPA_MKS_CMD_SET_HOME_LIMIT)
+    {
+        return 1U;
+    }
     if (rtpa_mks_is_position_move_cmd(cmd))
     {
         return RTPA_MKS_CAN_MOVE_WRITE_RETRIES;
@@ -333,7 +371,6 @@ static rt_uint32_t rtpa_mks_status_timeout_for_cmd(rt_uint8_t cmd)
 {
     if ((cmd == RTPA_MKS_CMD_MOVE_REL) ||
         (cmd == RTPA_MKS_CMD_MOVE_ABS) ||
-        (cmd == RTPA_MKS_CMD_MOVE_PULSE_REL) ||
         (cmd == RTPA_MKS_CMD_HOME) ||
         (cmd == RTPA_MKS_CMD_SET_HOME_PARAMS) ||
         (cmd == RTPA_MKS_CMD_SET_HOME_LIMIT))
@@ -342,6 +379,81 @@ static rt_uint32_t rtpa_mks_status_timeout_for_cmd(rt_uint8_t cmd)
     }
 
     return RTPA_MKS_CAN_STATUS_TIMEOUT_MS;
+}
+
+static rt_err_t rtpa_mks_hard_reopen_locked(rt_uint32_t baud, const char *tag)
+{
+    rt_err_t ret;
+    rt_err_t config_ret = RT_EOK;
+
+    if (g_can_dev == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+    if (g_can_dev->ref_count != 1U)
+    {
+        MKS_PRINTF("mks can hard-reopen refused: ref=%u open=0x%x\n",
+                   (unsigned)g_can_dev->ref_count,
+                   (unsigned)g_can_dev->open_flag);
+        return -RT_EBUSY;
+    }
+
+    rtpa_mks_drain_rx_locked();
+    ret = rt_device_close(g_can_dev);
+    if (ret != RT_EOK)
+    {
+        MKS_PRINTF("mks can hard-reopen close failed ret=%d ref=%u open=0x%x\n",
+                   ret,
+                   (unsigned)g_can_dev->ref_count,
+                   (unsigned)g_can_dev->open_flag);
+        return ret;
+    }
+
+    g_can_bitrate = 0U;
+    g_can_mode_valid = RT_FALSE;
+
+#ifdef RT_CAN_USING_CANFD
+    config_ret = rt_device_control(g_can_dev, RT_CAN_CMD_SET_CANFD, (void *)(uintptr_t)0U);
+    if (config_ret != RT_EOK)
+    {
+        goto reopen_device;
+    }
+#endif
+    config_ret = rt_device_control(g_can_dev, RT_CAN_CMD_SET_BAUD, (void *)(uintptr_t)baud);
+    if (config_ret != RT_EOK)
+    {
+        goto reopen_device;
+    }
+
+    g_can_bitrate = baud;
+    config_ret = rtpa_mks_set_can_mode_locked(RT_CAN_MODE_NORMAL);
+
+reopen_device:
+    rt_thread_mdelay(2);
+    ret = rt_device_open(g_can_dev, RT_DEVICE_FLAG_INT_RX | RT_DEVICE_FLAG_INT_TX);
+    if (ret != RT_EOK)
+    {
+        MKS_PRINTF("mks can hard-reopen open failed ret=%d ref=%u open=0x%x\n",
+                   ret,
+                   (unsigned)g_can_dev->ref_count,
+                   (unsigned)g_can_dev->open_flag);
+        return ret;
+    }
+    if (config_ret != RT_EOK)
+    {
+        MKS_PRINTF("mks can hard-reopen configure failed ret=%d\n", config_ret);
+        return config_ret;
+    }
+
+    rt_thread_mdelay(2);
+    rtpa_mks_drain_rx_locked();
+    g_last_hard_reopen_tick = rt_tick_get();
+    if (tag != RT_NULL)
+    {
+        rtpa_mks_print_can_status(tag);
+        rtpa_mks_print_can_fifo(tag);
+    }
+    return RT_EOK;
 }
 
 static rt_err_t rtpa_mks_recover_can_locked(const char *tag)
@@ -373,6 +485,44 @@ static rt_err_t rtpa_mks_recover_can_locked(const char *tag)
         }
     }
     return ret;
+}
+
+static int rtpa_mks_send_checked_once_locked(rt_uint32_t node_id,
+                                             rt_uint8_t *payload,
+                                             rt_uint32_t payload_without_sum)
+{
+    struct rt_can_msg msg;
+    rt_size_t written;
+    rt_uint32_t len;
+
+    if ((g_can_dev == RT_NULL) || (payload == RT_NULL) ||
+        (payload_without_sum >= RTPA_MKS_MAX_PAYLOAD))
+    {
+        return -RT_EINVAL;
+    }
+
+    payload[payload_without_sum] =
+        rtpa_mks_checksum(node_id, payload, payload_without_sum);
+    len = payload_without_sum + 1U;
+    rt_memset(&msg, 0, sizeof(msg));
+    msg.id = node_id;
+    msg.ide = RT_CAN_STDID;
+    msg.rtr = RT_CAN_DTR;
+    msg.len = len;
+    rt_memcpy(msg.data, payload, len);
+    rtpa_mks_print_can_msg("diag-tx-once", &msg);
+
+    written = rt_device_write(g_can_dev, 0, &msg, sizeof(msg));
+    if (written != sizeof(msg))
+    {
+        MKS_PRINTF("mks diagnostic write failed without recovery: id=%u cmd=0x%02x written=%u\n",
+                   (unsigned)node_id,
+                   (unsigned)payload[0],
+                   (unsigned)written);
+        return -RT_ERROR;
+    }
+
+    return RT_EOK;
 }
 
 static int rtpa_mks_write_frame(rt_uint32_t node_id, const rt_uint8_t *payload, rt_uint32_t len)
@@ -426,20 +576,18 @@ static int rtpa_mks_write_frame(rt_uint32_t node_id, const rt_uint8_t *payload, 
         }
     }
 
-    if (rtpa_mks_is_position_move_cmd(payload[0]))
-    {
-        MKS_PRINTF("mks can motion write completion uncertain: id=%u cmd=0x%02x written=%u, accept single-shot dispatch\n",
-                   (unsigned)node_id,
-                   (unsigned)payload[0],
-                   (unsigned)written);
-        rtpa_mks_print_can_status("motion-write-uncertain");
-        return RT_EOK;
-    }
-
     MKS_PRINTF("mks can write failed: id=%u cmd=0x%02x written=%u\n",
                (unsigned)node_id,
                (unsigned)payload[0],
                (unsigned)written);
+    if (rtpa_mks_is_position_move_cmd(payload[0]))
+    {
+        MKS_PRINTF("mks can motion write completion uncertain: id=%u cmd=0x%02x, verify by feedback\n",
+                   (unsigned)node_id,
+                   (unsigned)payload[0]);
+        rtpa_mks_print_can_status("write-uncertain");
+        return RT_EOK;
+    }
     rtpa_mks_print_can_status("write-fail");
     (void)rtpa_mks_recover_can_locked("write-fail-recover");
     return -RT_ERROR;
@@ -507,6 +655,33 @@ static int rtpa_mks_send_checked_with_status(rt_uint32_t node_id,
         MKS_PRINTF("mks %s: no status reply for cmd=0x%02x\n",
                    tag,
                    (unsigned)payload[0]);
+        if ((ret == -RT_ETIMEOUT) &&
+            ((payload[0] == RTPA_MKS_CMD_MOVE_ABS) ||
+             (payload[0] == RTPA_MKS_CMD_HOME)))
+        {
+            /*
+             * F5 and HOME are single logical dispatches. A missing immediate
+             * ACK does not prove that the driver rejected the command. Keep
+             * the axis pending and let position feedback (F5) or the strict
+             * 3BH mechanical-home gate (HOME) decide the final result. Do not
+             * reset CAN here: recovery traffic can disturb an accepted move.
+             */
+            if (status_out != RT_NULL)
+            {
+                *status_out = 1U;
+            }
+            if (payload[0] == RTPA_MKS_CMD_HOME)
+            {
+                MKS_PRINTF("mks %s: HOME dispatch uncertain, defer to strict 3BH confirmation\n",
+                           tag);
+            }
+            else
+            {
+                MKS_PRINTF("mks %s: F5 dispatch uncertain, defer to position feedback\n",
+                           tag);
+            }
+            return RT_EOK;
+        }
         (void)rtpa_mks_recover_can_locked("status-read-timeout");
         return ret;
     }
@@ -536,6 +711,167 @@ static int rtpa_mks_send_checked_with_status(rt_uint32_t node_id,
     }
     rtpa_mks_print_can_msg(tag, &rxmsg);
     return RT_EOK;
+}
+
+static int rtpa_mks_verify_home_limit_readback_locked(rt_uint32_t node_id,
+                                                      const rt_uint8_t *write_payload,
+                                                      rt_uint8_t *status_out)
+{
+    rt_uint8_t read_payload[3];
+    struct rt_can_msg rxmsg;
+    rt_uint32_t frame_attempt;
+    int ret;
+
+    if (write_payload == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    read_payload[0] = 0x00U;
+    read_payload[1] = RTPA_MKS_CMD_SET_HOME_LIMIT;
+
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked(node_id, read_payload, 2U);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    for (frame_attempt = 0U; frame_attempt < 3U; frame_attempt++)
+    {
+        rtpa_mks_prepare_rx_msg(&rxmsg);
+        ret = rtpa_mks_read_frame(node_id,
+                                  RTPA_MKS_CMD_SET_HOME_LIMIT,
+                                  3U,
+                                  &rxmsg,
+                                  RTPA_MKS_HOME_LIMIT_STATUS_TIMEOUT_MS);
+        if (ret != RT_EOK)
+        {
+            return ret;
+        }
+
+        if (rxmsg.len == 3U)
+        {
+            MKS_PRINTF("mks home-limit-readback: ignored delayed status frame status=%u\n",
+                       (unsigned)rxmsg.data[1]);
+            continue;
+        }
+        if (rxmsg.len != 8U)
+        {
+            MKS_PRINTF("mks home-limit-readback: unexpected dlc=%u\n",
+                       (unsigned)rxmsg.len);
+            rtpa_mks_print_can_msg("home-limit-readback", &rxmsg);
+            return -RT_EINVAL;
+        }
+        if (rtpa_mks_checksum(node_id, rxmsg.data, rxmsg.len - 1U) !=
+            rxmsg.data[rxmsg.len - 1U])
+        {
+            MKS_PRINTF("mks home-limit-readback: bad checksum\n");
+            rtpa_mks_print_can_msg("home-limit-readback", &rxmsg);
+            return -RT_EINVAL;
+        }
+        if (rt_memcmp(&rxmsg.data[1], &write_payload[1], 6U) != 0)
+        {
+            MKS_PRINTF("mks home-limit-readback: persisted values do not match request\n");
+            rtpa_mks_print_can_msg("home-limit-readback", &rxmsg);
+            return -RT_ERROR;
+        }
+
+        if (status_out != RT_NULL)
+        {
+            *status_out = 1U;
+        }
+        rtpa_mks_print_can_msg("home-limit-readback-verified", &rxmsg);
+        return RT_EOK;
+    }
+
+    return -RT_ETIMEOUT;
+}
+
+static int rtpa_mks_send_home_limit_checked(rt_uint32_t node_id,
+                                            rt_uint8_t *payload,
+                                            rt_uint32_t payload_without_sum,
+                                            rt_uint8_t *status_out)
+{
+    struct rt_can_msg rxmsg;
+    rt_uint32_t attempt;
+    int ret = -RT_ETIMEOUT;
+
+    for (attempt = 0U; attempt < RTPA_MKS_HOME_LIMIT_RETRIES; attempt++)
+    {
+        if (attempt > 0U)
+        {
+            (void)rtpa_mks_set_can_mode_locked(RT_CAN_MODE_NORMAL);
+        }
+        rtpa_mks_drain_rx_locked();
+
+        ret = rtpa_mks_send_checked(node_id, payload, payload_without_sum);
+        if (ret == RT_EOK)
+        {
+            rtpa_mks_prepare_rx_msg(&rxmsg);
+            ret = rtpa_mks_read_frame(node_id,
+                                      RTPA_MKS_CMD_SET_HOME_LIMIT,
+                                      3U,
+                                      &rxmsg,
+                                      RTPA_MKS_HOME_LIMIT_STATUS_TIMEOUT_MS);
+        }
+        if (ret == RT_EOK)
+        {
+            if (rxmsg.len != 3U)
+            {
+                MKS_PRINTF("mks home-limit-status: unexpected dlc=%u attempt=%u\n",
+                           (unsigned)rxmsg.len,
+                           (unsigned)(attempt + 1U));
+                rtpa_mks_print_can_msg("home-limit-status", &rxmsg);
+                ret = -RT_EINVAL;
+            }
+            else if (rtpa_mks_checksum(node_id, rxmsg.data, rxmsg.len - 1U) !=
+                rxmsg.data[rxmsg.len - 1U])
+            {
+                MKS_PRINTF("mks home-limit-status: bad checksum len=%u attempt=%u\n",
+                           (unsigned)rxmsg.len,
+                           (unsigned)(attempt + 1U));
+                rtpa_mks_print_can_msg("home-limit-status", &rxmsg);
+                ret = -RT_EINVAL;
+            }
+            else
+            {
+                if (status_out != RT_NULL)
+                {
+                    *status_out = rxmsg.data[1];
+                }
+                rtpa_mks_print_can_msg("home-limit-status", &rxmsg);
+                return RT_EOK;
+            }
+        }
+        else
+        {
+            int readback_ret;
+
+            MKS_PRINTF("mks home-limit-status: no status reply after %u ms attempt=%u/%u result=%d\n",
+                       (unsigned)RTPA_MKS_HOME_LIMIT_STATUS_TIMEOUT_MS,
+                       (unsigned)(attempt + 1U),
+                       (unsigned)RTPA_MKS_HOME_LIMIT_RETRIES,
+                       ret);
+            readback_ret = rtpa_mks_verify_home_limit_readback_locked(node_id,
+                                                                      payload,
+                                                                      status_out);
+            if (readback_ret == RT_EOK)
+            {
+                MKS_PRINTF("mks home-limit-status: accepted verified 0x94 readback after missing status reply\n");
+                return RT_EOK;
+            }
+            MKS_PRINTF("mks home-limit-status: readback verification failed result=%d\n",
+                       readback_ret);
+        }
+
+        if ((attempt + 1U) < RTPA_MKS_HOME_LIMIT_RETRIES)
+        {
+            rt_thread_mdelay(RTPA_MKS_HOME_LIMIT_RETRY_MS);
+        }
+    }
+
+    return ret;
 }
 
 int rtpa_mks_servo_can_init(rt_uint32_t bitrate)
@@ -622,32 +958,12 @@ int rtpa_mks_servo_can_reset(rt_uint32_t bitrate)
     }
 
     rtpa_mks_lock();
-#ifdef RT_CAN_USING_CANFD
-    ret = rt_device_control(g_can_dev, RT_CAN_CMD_SET_CANFD, (void *)(uintptr_t)0U);
-    if (ret != RT_EOK)
-    {
-        rtpa_mks_unlock();
-        return ret;
-    }
-#endif
-    ret = rt_device_control(g_can_dev, RT_CAN_CMD_SET_BAUD, (void *)(uintptr_t)baud);
-    if (ret != RT_EOK)
-    {
-        rtpa_mks_unlock();
-        return ret;
-    }
-
-    g_can_bitrate = baud;
-    g_can_mode_valid = RT_FALSE;
-    ret = rtpa_mks_set_can_mode_locked(RT_CAN_MODE_NORMAL);
+    ret = rtpa_mks_hard_reopen_locked(baud, "hard-reopen-after");
     if (ret == RT_EOK)
     {
-        rtpa_mks_drain_rx_locked();
-        rtpa_mks_print_can_status("reset-after");
-        rtpa_mks_print_can_fifo("reset-after");
+        g_read_position_timeout_streak = 0U;
     }
     rtpa_mks_unlock();
-
     return ret;
 }
 
@@ -898,6 +1214,100 @@ int rtpa_mks_servo_can_read_stall_status(const struct rtpa_mks_motor_cfg *cfg,
     return RT_EOK;
 }
 
+int rtpa_mks_servo_can_read_stall_diagnostic(const struct rtpa_mks_motor_cfg *cfg,
+                                              rt_uint8_t *status)
+{
+    rt_uint8_t payload[3];
+    struct rt_can_msg rxmsg;
+    struct rt_can_msg matched_msg;
+    rt_tick_t start;
+    rt_tick_t timeout;
+    rt_uint32_t rx_count = 0U;
+    rt_uint32_t log_count = 0U;
+    rt_bool_t matched = RT_FALSE;
+    int ret;
+
+    if ((cfg == RT_NULL) || (status == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = RTPA_MKS_CMD_READ_STALL;
+    rtpa_mks_lock();
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked_once_locked(cfg->node_id, payload, 1U);
+    if (ret == RT_EOK)
+    {
+        start = rt_tick_get();
+        timeout = rt_tick_from_millisecond(RTPA_MKS_CAN_READ_TIMEOUT_MS);
+        while ((rt_tick_t)(rt_tick_get() - start) < timeout)
+        {
+            rtpa_mks_poll_can_rx();
+            rtpa_mks_prepare_rx_msg(&rxmsg);
+            if (rt_device_read(g_can_dev, 0, &rxmsg, sizeof(rxmsg)) == sizeof(rxmsg))
+            {
+                rx_count++;
+                if (log_count < 16U)
+                {
+                    rtpa_mks_print_can_msg("stall-rx-any", &rxmsg);
+                    log_count++;
+                }
+                if ((!matched) &&
+                    (rxmsg.id == cfg->node_id) &&
+                    (rxmsg.len >= 1U) &&
+                    (rxmsg.data[0] == RTPA_MKS_CMD_READ_STALL))
+                {
+                    matched_msg = rxmsg;
+                    matched = RT_TRUE;
+                }
+            }
+            else
+            {
+                rt_thread_mdelay(1);
+            }
+        }
+        MKS_PRINTF("mks stall diagnostic: rx_count=%u matched=%u\n",
+                   (unsigned)rx_count,
+                   matched ? 1U : 0U);
+        if (matched)
+        {
+            rxmsg = matched_msg;
+            ret = RT_EOK;
+        }
+        else
+        {
+            ret = -RT_ETIMEOUT;
+        }
+    }
+    if (ret == RT_EOK)
+    {
+        rtpa_mks_print_can_msg("stall-raw", &rxmsg);
+    }
+    if ((ret == RT_EOK) && (rxmsg.len != 3U))
+    {
+        ret = -RT_EINVAL;
+    }
+    if ((ret == RT_EOK) &&
+        (rtpa_mks_checksum(cfg->node_id, rxmsg.data, rxmsg.len - 1U) !=
+         rxmsg.data[rxmsg.len - 1U]))
+    {
+        ret = -RT_EINVAL;
+    }
+    if (ret == RT_EOK)
+    {
+        *status = rxmsg.data[1];
+    }
+    rtpa_mks_unlock();
+
+    return ret;
+}
+
 int rtpa_mks_servo_can_clear_stall(const struct rtpa_mks_motor_cfg *cfg)
 {
     rt_uint8_t payload[3];
@@ -1012,6 +1422,54 @@ int rtpa_mks_servo_can_move_start(const struct rtpa_mks_motor_cfg *cfg,
                                             RT_FALSE, RT_TRUE, status_out);
 }
 
+int rtpa_mks_servo_can_read_move_status(const struct rtpa_mks_motor_cfg *cfg,
+                                        rt_bool_t absolute,
+                                        rt_uint8_t *status_out,
+                                        rt_uint32_t timeout_ms)
+{
+    struct rt_can_msg rxmsg;
+    rt_uint8_t cmd;
+    int ret;
+
+    if ((cfg == RT_NULL) || (status_out == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    cmd = absolute ? RTPA_MKS_CMD_MOVE_ABS : RTPA_MKS_CMD_MOVE_REL;
+    if (timeout_ms == 0U)
+    {
+        timeout_ms = 1U;
+    }
+
+    rtpa_mks_lock();
+    ret = rtpa_mks_read_frame(cfg->node_id, cmd, 3U, &rxmsg, timeout_ms);
+    if (ret != RT_EOK)
+    {
+        rtpa_mks_unlock();
+        return ret;
+    }
+
+    if ((rxmsg.len < 3U) ||
+        (rtpa_mks_checksum(cfg->node_id, rxmsg.data, rxmsg.len - 1U) != rxmsg.data[rxmsg.len - 1U]))
+    {
+        rtpa_mks_print_can_msg("move-active-status", &rxmsg);
+        rtpa_mks_unlock();
+        return -RT_EINVAL;
+    }
+
+    *status_out = rxmsg.data[1];
+    rtpa_mks_print_can_msg("move-active-status", &rxmsg);
+    rtpa_mks_unlock();
+    return RT_EOK;
+}
+
 int rtpa_mks_servo_can_move_nowait(const struct rtpa_mks_motor_cfg *cfg,
                                    rt_bool_t absolute,
                                    rt_int64_t counts,
@@ -1065,63 +1523,18 @@ int rtpa_mks_servo_can_move_pulse_rel_start(const struct rtpa_mks_motor_cfg *cfg
                                             rt_uint32_t speed_rpm,
                                             rt_uint8_t *status_out)
 {
-    rt_uint8_t payload[8];
-    rt_uint8_t status = 0U;
-    rt_uint32_t rpm;
-    rt_uint32_t abs_pulses;
-    rt_bool_t reverse;
-    int ret;
+    (void)cfg;
+    (void)pulses;
+    (void)speed_rpm;
 
-    if (cfg == RT_NULL)
-    {
-        return -RT_EINVAL;
-    }
-
-    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
-    if (ret != RT_EOK)
-    {
-        return ret;
-    }
-
-    rpm = speed_rpm;
-    if (rpm == 0U)
-    {
-        rpm = cfg->default_speed_rpm;
-    }
-    if (rpm > 0x0FFFU)
-    {
-        return -RT_EINVAL;
-    }
-    if ((pulses > 0xFFFFFFLL) || (pulses < -0xFFFFFFLL))
-    {
-        return -RT_EINVAL;
-    }
-
-    reverse = (pulses < 0) ? RT_TRUE : RT_FALSE;
-    abs_pulses = reverse ? (rt_uint32_t)(-pulses) : (rt_uint32_t)pulses;
-
-    payload[0] = RTPA_MKS_CMD_MOVE_PULSE_REL;
-    payload[1] = (rt_uint8_t)((reverse ? 0x80U : 0x00U) | ((rpm >> 8) & 0x0FU));
-    payload[2] = (rt_uint8_t)(rpm & 0xFFU);
-    payload[3] = (rt_uint8_t)g_mks_move_accel;
-    payload[4] = (rt_uint8_t)((abs_pulses >> 16) & 0xFFU);
-    payload[5] = (rt_uint8_t)((abs_pulses >> 8) & 0xFFU);
-    payload[6] = (rt_uint8_t)(abs_pulses & 0xFFU);
-
-    rtpa_mks_lock();
-    ret = rtpa_mks_send_checked_with_status(cfg->node_id, payload, 7U, &status, "pulse-status");
-    rtpa_mks_unlock();
     if (status_out != RT_NULL)
     {
-        *status_out = status;
-    }
-    if ((ret == RT_EOK) && (status != 1U) && (status != 2U) && (status != 5U))
-    {
-        MKS_PRINTF("mks pulse: rejected status=%u\n", (unsigned)status);
-        return -RT_ERROR;
+        *status_out = 0U;
     }
 
-    return ret;
+    MKS_PRINTF("mks pulse-relative command disabled: unsupported 0x%02x command avoided\n",
+               (unsigned)RTPA_MKS_CMD_MOVE_PULSE_REL);
+    return -RT_ENOSYS;
 }
 
 int rtpa_mks_servo_can_queue_sync_move(const struct rtpa_mks_motor_cfg *cfg,
@@ -1300,33 +1713,158 @@ int rtpa_mks_servo_can_set_home_limit(const struct rtpa_mks_motor_cfg *cfg,
     payload[5] = (rt_uint8_t)((current_ma >> 8) & 0xFFU);
     payload[6] = (rt_uint8_t)(current_ma & 0xFFU);
 
-    for (rt_uint32_t attempt = 0U; attempt < RTPA_MKS_HOME_LIMIT_RETRIES; attempt++)
-    {
-        rtpa_mks_lock();
-        if (attempt > 0U)
-        {
-            (void)rtpa_mks_set_can_mode_locked(RT_CAN_MODE_NORMAL);
-            rtpa_mks_drain_rx_locked();
-        }
-        ret = rtpa_mks_send_checked_with_status(cfg->node_id, payload, 7U, &status, "home-limit-status");
-        rtpa_mks_unlock();
-        if (ret == RT_EOK)
-        {
-            break;
-        }
-        if ((attempt + 1U) < RTPA_MKS_HOME_LIMIT_RETRIES)
-        {
-            MKS_PRINTF("mks home limit: retry after result=%d attempt=%u\n",
-                       ret,
-                       (unsigned)(attempt + 1U));
-            rt_thread_mdelay(RTPA_MKS_HOME_LIMIT_RETRY_MS);
-        }
-    }
+    rtpa_mks_lock();
+    ret = rtpa_mks_send_home_limit_checked(cfg->node_id, payload, 7U, &status);
+    rtpa_mks_unlock();
     if ((ret == RT_EOK) && (status != 1U))
     {
         MKS_PRINTF("mks home limit: rejected status=%u\n", (unsigned)status);
         return -RT_ERROR;
     }
+
+    return ret;
+}
+
+int rtpa_mks_servo_can_set_home_limit_once(const struct rtpa_mks_motor_cfg *cfg,
+                                           rt_int64_t return_counts,
+                                           rt_uint32_t current_ma,
+                                           rt_uint32_t timeout_ms,
+                                           rt_uint8_t *status_out)
+{
+    rt_uint8_t payload[8];
+    struct rt_can_msg rxmsg;
+    int ret;
+
+    if ((cfg == RT_NULL) || (timeout_ms == 0U))
+    {
+        return -RT_EINVAL;
+    }
+
+    if ((current_ma > RTPA_MKS_MAX_HOME_CURRENT_MA) ||
+        (return_counts > 0x7FFFFFFFLL) || (return_counts < -0x80000000LL))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = RTPA_MKS_CMD_SET_HOME_LIMIT;
+    payload[1] = (rt_uint8_t)(((rt_uint32_t)return_counts >> 24) & 0xFFU);
+    payload[2] = (rt_uint8_t)(((rt_uint32_t)return_counts >> 16) & 0xFFU);
+    payload[3] = (rt_uint8_t)(((rt_uint32_t)return_counts >> 8) & 0xFFU);
+    payload[4] = (rt_uint8_t)((rt_uint32_t)return_counts & 0xFFU);
+    payload[5] = (rt_uint8_t)((current_ma >> 8) & 0xFFU);
+    payload[6] = (rt_uint8_t)(current_ma & 0xFFU);
+
+    rtpa_mks_lock();
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked(cfg->node_id, payload, 7U);
+    if (ret == RT_EOK)
+    {
+        rtpa_mks_prepare_rx_msg(&rxmsg);
+        ret = rtpa_mks_read_frame(cfg->node_id,
+                                  RTPA_MKS_CMD_SET_HOME_LIMIT,
+                                  3U,
+                                  &rxmsg,
+                                  timeout_ms);
+    }
+    if (ret == RT_EOK)
+    {
+        if (rtpa_mks_checksum(cfg->node_id, rxmsg.data, rxmsg.len - 1U) !=
+            rxmsg.data[rxmsg.len - 1U])
+        {
+            ret = -RT_EINVAL;
+        }
+        else if (status_out != RT_NULL)
+        {
+            *status_out = rxmsg.data[1];
+        }
+        rtpa_mks_print_can_msg("home-limit-once-status", &rxmsg);
+    }
+    else
+    {
+        MKS_PRINTF("mks home-limit-once: no reply after %u ms ret=%d; CAN state left untouched for readback\n",
+                   (unsigned)timeout_ms,
+                   ret);
+    }
+    rtpa_mks_unlock();
+
+    return ret;
+}
+
+int rtpa_mks_servo_can_read_config(const struct rtpa_mks_motor_cfg *cfg,
+                                   rt_uint8_t function_code,
+                                   rt_uint8_t *param,
+                                   rt_uint32_t param_capacity,
+                                   rt_uint32_t *param_len)
+{
+    rt_uint8_t payload[3];
+    struct rt_can_msg rxmsg;
+    rt_uint32_t value_len;
+    int ret;
+
+    if ((cfg == RT_NULL) || (param == RT_NULL) ||
+        (param_len == RT_NULL) || (param_capacity == 0U) ||
+        (function_code == 0U))
+    {
+        return -RT_EINVAL;
+    }
+
+    *param_len = 0U;
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = 0x00U;
+    payload[1] = function_code;
+
+    rtpa_mks_lock();
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked(cfg->node_id, payload, 2U);
+    if (ret == RT_EOK)
+    {
+        rtpa_mks_prepare_rx_msg(&rxmsg);
+        ret = rtpa_mks_read_frame(cfg->node_id,
+                                  function_code,
+                                  3U,
+                                  &rxmsg,
+                                  RTPA_MKS_HOME_LIMIT_STATUS_TIMEOUT_MS);
+    }
+    if (ret == RT_EOK)
+    {
+        if (rtpa_mks_checksum(cfg->node_id, rxmsg.data, rxmsg.len - 1U) !=
+            rxmsg.data[rxmsg.len - 1U])
+        {
+            ret = -RT_EINVAL;
+        }
+        else
+        {
+            value_len = rxmsg.len - 2U;
+            if (value_len > param_capacity)
+            {
+                ret = -RT_EFULL;
+            }
+            else
+            {
+                rt_memcpy(param, &rxmsg.data[1], value_len);
+                *param_len = value_len;
+            }
+        }
+        rtpa_mks_print_can_msg("read-config", &rxmsg);
+    }
+    else
+    {
+        MKS_PRINTF("mks read-config: code=0x%02x no reply ret=%d\n",
+                   (unsigned)function_code,
+                   ret);
+    }
+    rtpa_mks_unlock();
 
     return ret;
 }
@@ -1387,6 +1925,43 @@ int rtpa_mks_servo_can_set_zero(const struct rtpa_mks_motor_cfg *cfg)
     rtpa_mks_lock();
     ret = rtpa_mks_send_checked(cfg->node_id, payload, 1U);
     rtpa_mks_unlock();
+    return ret;
+}
+
+int rtpa_mks_servo_can_set_zero_status(const struct rtpa_mks_motor_cfg *cfg,
+                                       rt_uint8_t *status_out)
+{
+    rt_uint8_t payload[3];
+    rt_uint8_t status = 0U;
+    int ret;
+
+    if ((cfg == RT_NULL) || (status_out == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = RTPA_MKS_CMD_SET_ZERO;
+    rtpa_mks_lock();
+    ret = rtpa_mks_send_checked_with_status(cfg->node_id,
+                                            payload,
+                                            1U,
+                                            &status,
+                                            "set-zero-status");
+    rtpa_mks_unlock();
+    *status_out = status;
+
+    if ((ret == RT_EOK) && (status != 1U))
+    {
+        MKS_PRINTF("mks set zero: rejected status=%u\n", (unsigned)status);
+        return -RT_ERROR;
+    }
+
     return ret;
 }
 
@@ -1455,11 +2030,137 @@ int rtpa_mks_servo_can_read_home_status(const struct rtpa_mks_motor_cfg *cfg,
     return RT_EOK;
 }
 
+static int rtpa_mks_servo_can_read_direct(const struct rtpa_mks_motor_cfg *cfg,
+                                          rt_uint8_t command,
+                                          rt_uint8_t expected_len,
+                                          struct rt_can_msg *rxmsg)
+{
+    rt_uint8_t payload[3];
+    int ret;
+
+    if ((cfg == RT_NULL) || (rxmsg == RT_NULL) || (expected_len < 3U))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = command;
+    rtpa_mks_lock();
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked(cfg->node_id, payload, 1U);
+    if (ret == RT_EOK)
+    {
+        ret = rtpa_mks_read_frame(cfg->node_id,
+                                  command,
+                                  expected_len,
+                                  rxmsg,
+                                  RTPA_MKS_CAN_READ_TIMEOUT_MS);
+    }
+    if ((ret == RT_EOK) &&
+        ((rxmsg->len != expected_len) ||
+         (rtpa_mks_checksum(cfg->node_id, rxmsg->data, rxmsg->len - 1U) !=
+          rxmsg->data[rxmsg->len - 1U])))
+    {
+        ret = -RT_EINVAL;
+    }
+    if (ret == RT_EOK)
+    {
+        rtpa_mks_print_can_msg("diag-read", rxmsg);
+    }
+    rtpa_mks_unlock();
+    return ret;
+}
+
+int rtpa_mks_servo_can_read_run_status(const struct rtpa_mks_motor_cfg *cfg,
+                                       rt_uint8_t *status)
+{
+    struct rt_can_msg rxmsg;
+    int ret;
+
+    if (status == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    ret = rtpa_mks_servo_can_read_direct(cfg, RTPA_MKS_CMD_READ_RUN_STATUS, 3U, &rxmsg);
+    if (ret == RT_EOK)
+    {
+        *status = rxmsg.data[1];
+    }
+    return ret;
+}
+
+int rtpa_mks_servo_can_read_position_error(const struct rtpa_mks_motor_cfg *cfg,
+                                           rt_int32_t *error_counts)
+{
+    struct rt_can_msg rxmsg;
+    rt_uint32_t raw;
+    int ret;
+
+    if (error_counts == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    ret = rtpa_mks_servo_can_read_direct(cfg, RTPA_MKS_CMD_READ_POSITION_ERROR, 6U, &rxmsg);
+    if (ret == RT_EOK)
+    {
+        raw = ((rt_uint32_t)rxmsg.data[1] << 24) |
+              ((rt_uint32_t)rxmsg.data[2] << 16) |
+              ((rt_uint32_t)rxmsg.data[3] << 8) |
+              (rt_uint32_t)rxmsg.data[4];
+        *error_counts = (rt_int32_t)raw;
+    }
+    return ret;
+}
+
+int rtpa_mks_servo_can_read_enable_status(const struct rtpa_mks_motor_cfg *cfg,
+                                          rt_uint8_t *enabled)
+{
+    struct rt_can_msg rxmsg;
+    int ret;
+
+    if (enabled == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    ret = rtpa_mks_servo_can_read_direct(cfg, RTPA_MKS_CMD_READ_ENABLE_STATUS, 3U, &rxmsg);
+    if (ret == RT_EOK)
+    {
+        *enabled = rxmsg.data[1];
+    }
+    return ret;
+}
+
+int rtpa_mks_servo_can_read_io_status(const struct rtpa_mks_motor_cfg *cfg,
+                                      rt_uint8_t *status)
+{
+    struct rt_can_msg rxmsg;
+    int ret;
+
+    if (status == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    ret = rtpa_mks_servo_can_read_direct(cfg, RTPA_MKS_CMD_READ_IO_STATUS, 3U, &rxmsg);
+    if (ret == RT_EOK)
+    {
+        *status = rxmsg.data[1];
+    }
+    return ret;
+}
+
 int rtpa_mks_servo_can_read_position(const struct rtpa_mks_motor_cfg *cfg,
                                      struct rtpa_mks_motor_feedback *feedback)
 {
     rt_uint8_t payload[3];
     struct rt_can_msg rxmsg;
+    rt_tick_t now;
+    rt_tick_t reopen_cooldown;
+    rt_err_t reopen_ret = -RT_ERROR;
     int ret;
 
     if ((cfg == RT_NULL) || (feedback == RT_NULL))
@@ -1491,7 +2192,26 @@ int rtpa_mks_servo_can_read_position(const struct rtpa_mks_motor_cfg *cfg,
                               RTPA_MKS_CAN_READ_TIMEOUT_MS);
     if (ret != RT_EOK)
     {
-        (void)rtpa_mks_recover_can_locked("read-pos-timeout");
+        g_read_position_timeout_streak++;
+        now = rt_tick_get();
+        reopen_cooldown = rt_tick_from_millisecond(
+            (rt_int32_t)RTPA_MKS_READ_TIMEOUT_REOPEN_COOLDOWN_MS);
+        if ((g_read_position_timeout_streak >= RTPA_MKS_READ_TIMEOUT_REOPEN_LIMIT) &&
+            ((g_last_hard_reopen_tick == 0U) ||
+             ((rt_tick_t)(now - g_last_hard_reopen_tick) >= reopen_cooldown)))
+        {
+            MKS_PRINTF("mks read-position timeout streak=%u, hard-reopen CAN RX/TX FIFO\n",
+                       (unsigned)g_read_position_timeout_streak);
+            reopen_ret = rtpa_mks_hard_reopen_locked(g_can_bitrate, "read-pos-timeout");
+            if (reopen_ret == RT_EOK)
+            {
+                g_read_position_timeout_streak = 0U;
+            }
+        }
+        if (reopen_ret != RT_EOK)
+        {
+            (void)rtpa_mks_recover_can_locked("read-pos-timeout");
+        }
         rtpa_mks_unlock();
         feedback->can_error_count++;
         return ret;
@@ -1512,9 +2232,113 @@ int rtpa_mks_servo_can_read_position(const struct rtpa_mks_motor_cfg *cfg,
     }
     feedback->actual_position_counts = rtpa_mks_get_i48(&rxmsg.data[1]);
     feedback->mks_status = 0U;
+    g_read_position_timeout_streak = 0U;
     rtpa_mks_unlock();
 
     return RT_EOK;
+}
+
+int rtpa_mks_servo_can_read_version(const struct rtpa_mks_motor_cfg *cfg,
+                                    rt_uint8_t *calibration_status,
+                                    rt_uint8_t *hardware_version,
+                                    rt_uint32_t *firmware_version)
+{
+    rt_uint8_t payload[3];
+    struct rt_can_msg rxmsg;
+    struct rt_can_msg matched_msg;
+    rt_tick_t start;
+    rt_tick_t timeout;
+    rt_uint32_t rx_count = 0U;
+    rt_uint32_t log_count = 0U;
+    rt_bool_t matched = RT_FALSE;
+    int ret;
+
+    if ((cfg == RT_NULL) || (calibration_status == RT_NULL) ||
+        (hardware_version == RT_NULL) || (firmware_version == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    ret = rtpa_mks_servo_can_init(cfg->can_bitrate);
+    if (ret != RT_EOK)
+    {
+        return ret;
+    }
+
+    payload[0] = RTPA_MKS_CMD_READ_VERSION;
+    rtpa_mks_lock();
+    rtpa_mks_drain_rx_locked();
+    ret = rtpa_mks_send_checked_once_locked(cfg->node_id, payload, 1U);
+    if (ret == RT_EOK)
+    {
+        start = rt_tick_get();
+        timeout = rt_tick_from_millisecond(RTPA_MKS_CAN_READ_TIMEOUT_MS);
+        while ((rt_tick_t)(rt_tick_get() - start) < timeout)
+        {
+            rtpa_mks_poll_can_rx();
+            rtpa_mks_prepare_rx_msg(&rxmsg);
+            if (rt_device_read(g_can_dev, 0, &rxmsg, sizeof(rxmsg)) == sizeof(rxmsg))
+            {
+                rx_count++;
+                if (log_count < 16U)
+                {
+                    rtpa_mks_print_can_msg("version-rx-any", &rxmsg);
+                    log_count++;
+                }
+                if ((!matched) &&
+                    (rxmsg.id == cfg->node_id) &&
+                    (rxmsg.len >= 1U) &&
+                    (rxmsg.data[0] == RTPA_MKS_CMD_READ_VERSION))
+                {
+                    matched_msg = rxmsg;
+                    matched = RT_TRUE;
+                }
+            }
+            else
+            {
+                rt_thread_mdelay(1);
+            }
+        }
+        MKS_PRINTF("mks version diagnostic: rx_count=%u matched=%u\n",
+                   (unsigned)rx_count,
+                   matched ? 1U : 0U);
+        if (matched)
+        {
+            rxmsg = matched_msg;
+            ret = RT_EOK;
+        }
+        else
+        {
+            ret = -RT_ETIMEOUT;
+        }
+    }
+    if (ret == RT_EOK)
+    {
+        rtpa_mks_print_can_msg("version-raw", &rxmsg);
+    }
+    if ((ret == RT_EOK) && (rxmsg.len != 7U))
+    {
+        ret = -RT_EINVAL;
+    }
+    if ((ret == RT_EOK) &&
+        (rtpa_mks_checksum(cfg->node_id, rxmsg.data, rxmsg.len - 1U) !=
+         rxmsg.data[rxmsg.len - 1U]))
+    {
+        ret = -RT_EINVAL;
+    }
+    if (ret == RT_EOK)
+    {
+        *calibration_status = (rt_uint8_t)((rxmsg.data[1] >> 4) & 0x0FU);
+        *hardware_version = (rt_uint8_t)(rxmsg.data[1] & 0x0FU);
+        *firmware_version =
+            ((rt_uint32_t)rxmsg.data[2] << 16) |
+            ((rt_uint32_t)rxmsg.data[3] << 8) |
+            (rt_uint32_t)rxmsg.data[4];
+        rtpa_mks_print_can_msg("version", &rxmsg);
+    }
+    rtpa_mks_unlock();
+
+    return ret;
 }
 
 

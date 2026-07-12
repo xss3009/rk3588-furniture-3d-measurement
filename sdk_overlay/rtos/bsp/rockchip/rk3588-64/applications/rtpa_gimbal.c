@@ -9,6 +9,7 @@
 
 #include "rtpa_fsus_servo.h"
 #include "rtpa_gimbal.h"
+#include "rtpa_motion.h"
 #include "rtpa_shm.h"
 
 #ifdef RT_USING_FINSH
@@ -16,12 +17,21 @@
 #endif
 
 #define RTPA_GIMBAL_QUERY_MS            50U
-#define RTPA_GIMBAL_OFFLINE_QUERY_MS    1000U
+#define RTPA_GIMBAL_IDLE_QUERY_MS       500U
+#define RTPA_GIMBAL_OFFLINE_QUERY_MS    5000U
+#define RTPA_GIMBAL_QUERY_FAIL_LIMIT    3U
 #define RTPA_GIMBAL_INFO_MS             500U
-#define RTPA_GIMBAL_TOL_MDEG            2000
+#define RTPA_GIMBAL_TOL_MDEG            500
+#define RTPA_GIMBAL_STABLE_SAMPLES     3U
+#define RTPA_GIMBAL_SETTLE_RETRY_LIMIT 3U
+#define RTPA_GIMBAL_SETTLE_MIN_MS      500U
+#define RTPA_GIMBAL_SETTLE_PAD_MS      250U
+#define RTPA_GIMBAL_SETTLE_MAX_MS      5000U
+#define RTPA_GIMBAL_IDLE_HOLD_MS       600U
 #define RTPA_GIMBAL_SAFE_HEIGHT_MM      20
 #define RTPA_GIMBAL_SAFE_TILT_MIN_MDEG  0
-#define RTPA_GIMBAL_SAFE_TILT_EPS_MDEG  500
+#define RTPA_GIMBAL_SAFE_TILT_EPS_MDEG  5000
+#define RTPA_GIMBAL_SAFE_TILT_FEEDBACK_MDEG 1000
 #define RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG 30000
 #define RTPA_GIMBAL_MOVE_MIN_MS         1500U
 #define RTPA_GIMBAL_MOVE_PAD_MS         2500U
@@ -30,6 +40,11 @@
 #define RTPA_GIMBAL_DEF_INTERVAL_MS     1000U
 #define RTPA_GIMBAL_DEF_VEL_DPS         120U
 #define RTPA_GIMBAL_DEF_DAMP_MW         300U
+#define RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED (1U << 8)
+#define RTPA_GIMBAL_CORRECTION_MIN_MDEG 1100
+#define RTPA_GIMBAL_CORRECTION_MAX_MDEG 2000
+#define RTPA_GIMBAL_FULL_TURN_MDEG      360000
+#define RTPA_GIMBAL_HALF_TURN_MDEG      180000
 
 struct rtpa_gimbal_axis_rt
 {
@@ -39,13 +54,18 @@ struct rtpa_gimbal_axis_rt
     rt_bool_t enabled;
     rt_bool_t moving;
     rt_bool_t use_velocity;
+    rt_bool_t target_valid;
+    rt_bool_t hold_authorized;
     rt_int32_t target_mdeg;
     rt_int32_t actual_mdeg;
     rt_uint32_t speed_dps;
     rt_uint32_t last_result;
     rt_uint32_t last_error;
     rt_uint32_t error_count;
+    rt_uint32_t query_fail_count;
     rt_uint32_t recover_count;
+    rt_uint32_t settle_ok_count;
+    rt_uint32_t settle_retry_count;
     rt_uint32_t voltage_mv;
     rt_uint32_t current_ma;
     rt_uint32_t flags;
@@ -56,6 +76,7 @@ struct rtpa_gimbal_axis_rt
     rt_tick_t next_query_tick;
     rt_tick_t next_info_tick;
     rt_tick_t deadline_tick;
+    rt_tick_t settle_check_tick;
 };
 
 static struct rt_mutex g_gimbal_lock;
@@ -84,57 +105,246 @@ static rt_bool_t rtpa_gimbal_axis_ok(rt_uint32_t axis)
     return (axis < RTPA_GIMBAL_AXIS_COUNT) ? RT_TRUE : RT_FALSE;
 }
 
+static rt_bool_t rtpa_gimbal_low_height_envelope_locked(rt_int32_t *height_um_out);
+
 static rt_int32_t rtpa_gimbal_abs32(rt_int32_t value)
 {
     return (value < 0) ? -value : value;
 }
 
-static rt_uint32_t rtpa_gimbal_guard_target_locked(rt_uint32_t axis_id,
-                                                   rt_int32_t target_mdeg)
+static rt_int32_t rtpa_gimbal_clamp32(rt_int32_t value, rt_int32_t min_value, rt_int32_t max_value)
+{
+    if (value < min_value)
+    {
+        return min_value;
+    }
+    if (value > max_value)
+    {
+        return max_value;
+    }
+    return value;
+}
+
+static rt_int32_t rtpa_gimbal_normalize_near(rt_int32_t angle_mdeg,
+                                             rt_int32_t reference_mdeg)
+{
+    while ((angle_mdeg - reference_mdeg) > RTPA_GIMBAL_HALF_TURN_MDEG)
+    {
+        angle_mdeg -= RTPA_GIMBAL_FULL_TURN_MDEG;
+    }
+    while ((reference_mdeg - angle_mdeg) > RTPA_GIMBAL_HALF_TURN_MDEG)
+    {
+        angle_mdeg += RTPA_GIMBAL_FULL_TURN_MDEG;
+    }
+    return angle_mdeg;
+}
+
+static rt_bool_t rtpa_gimbal_low_height_tilt_near_safe_locked(const struct rtpa_gimbal_axis_rt *axis)
+{
+    rt_int32_t height_um = 0;
+
+    if (axis == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (axis->axis != RTPA_GIMBAL_AXIS_TILT)
+    {
+        return RT_FALSE;
+    }
+    if (!rtpa_gimbal_low_height_envelope_locked(&height_um))
+    {
+        return RT_FALSE;
+    }
+
+    return ((axis->target_mdeg >= RTPA_GIMBAL_SAFE_TILT_MIN_MDEG) &&
+            (axis->target_mdeg <= (RTPA_GIMBAL_SAFE_TILT_MIN_MDEG + RTPA_GIMBAL_TOL_MDEG)) &&
+            (axis->actual_mdeg >= RTPA_GIMBAL_SAFE_TILT_MIN_MDEG) &&
+            (axis->actual_mdeg <= (RTPA_GIMBAL_SAFE_TILT_MIN_MDEG +
+                                   RTPA_GIMBAL_SAFE_TILT_FEEDBACK_MDEG))) ?
+           RT_TRUE : RT_FALSE;
+}
+
+static rt_bool_t rtpa_gimbal_axis_trusted_locked(rt_uint32_t axis_id)
+{
+    const struct rtpa_gimbal_axis_rt *axis;
+
+    if (!rtpa_gimbal_axis_ok(axis_id))
+    {
+        return RT_FALSE;
+    }
+
+    axis = &g_axes[axis_id];
+    if (!axis->online)
+    {
+        return RT_FALSE;
+    }
+    if ((axis->last_error != RTPA_GIMBAL_RESULT_OK) ||
+        (axis->last_result > RTPA_GIMBAL_RESULT_BUSY))
+    {
+        return RT_FALSE;
+    }
+    if ((axis->flags & (RTPA_GIMBAL_AXIS_FLAG_FAULT |
+                        RTPA_GIMBAL_AXIS_FLAG_ESTOP |
+                        RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED)) != 0U)
+    {
+        return RT_FALSE;
+    }
+
+    return RT_TRUE;
+}
+
+static rt_bool_t rtpa_gimbal_height_axis_trusted(const struct rtpa_stepper_motor_status *height)
+{
+    if (height == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (height->magic != RTPA_STEPPER_MAGIC)
+    {
+        return RT_FALSE;
+    }
+    if ((height->zero_valid == 0U) || (height->last_error != RTPA_STEPPER_RESULT_OK))
+    {
+        return RT_FALSE;
+    }
+    if (height->last_result > RTPA_STEPPER_RESULT_BUSY)
+    {
+        return RT_FALSE;
+    }
+    if ((height->is_moving != 0U) || (height->homing != 0U))
+    {
+        return RT_FALSE;
+    }
+    return RT_TRUE;
+}
+
+static rt_bool_t rtpa_gimbal_low_height_envelope_locked(rt_int32_t *height_um_out)
 {
     struct rtpa_stepper_block *stepper;
     const struct rtpa_stepper_motor_status *height;
-    rt_int32_t actual_linear_um;
-
-    if (axis_id == RTPA_GIMBAL_AXIS_TILT)
-    {
-        if (target_mdeg < RTPA_GIMBAL_SAFE_TILT_MIN_MDEG)
-        {
-            return RTPA_GIMBAL_RESULT_BAD_PARAM;
-        }
-    }
+    rt_int32_t actual_linear_um = 0;
 
     stepper = rtpa_stepper_block();
     if ((stepper == RT_NULL) || (stepper->magic != RTPA_STEPPER_MAGIC))
     {
-        return RTPA_GIMBAL_RESULT_OK;
+        if (height_um_out != RT_NULL)
+        {
+            *height_um_out = 0;
+        }
+        return RT_TRUE;
     }
 
     height = &stepper->motors[RTPA_STEPPER_AXIS_LINEAR];
     actual_linear_um = height->actual_linear_um;
-    if (actual_linear_um <= (RTPA_GIMBAL_SAFE_HEIGHT_MM * 1000))
+    if (height_um_out != RT_NULL)
     {
+        *height_um_out = actual_linear_um;
+    }
+
+    if (!rtpa_gimbal_height_axis_trusted(height))
+    {
+        return RT_TRUE;
+    }
+
+    return (actual_linear_um <= (RTPA_GIMBAL_SAFE_HEIGHT_MM * 1000)) ? RT_TRUE : RT_FALSE;
+}
+
+static rt_int32_t rtpa_gimbal_projected_peer_mdeg_locked(rt_uint32_t axis_id)
+{
+    const struct rtpa_gimbal_axis_rt *axis;
+
+    if (!rtpa_gimbal_axis_ok(axis_id))
+    {
+        return 0;
+    }
+
+    axis = &g_axes[axis_id];
+    if ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) != 0U)
+    {
+        return axis->target_mdeg;
+    }
+
+    return axis->actual_mdeg;
+}
+
+static rt_uint32_t rtpa_gimbal_guard_target_locked(rt_uint32_t axis_id,
+                                                   rt_int32_t target_mdeg)
+{
+    rt_int32_t actual_linear_um;
+    rt_int32_t peer_mdeg;
+    rt_bool_t tilt_negative_recovery = RT_FALSE;
+
+    if (rtpa_gimbal_low_height_envelope_locked(&actual_linear_um))
+    {
+        if ((axis_id == RTPA_GIMBAL_AXIS_TILT) &&
+            (g_axes[RTPA_GIMBAL_AXIS_TILT].actual_mdeg < RTPA_GIMBAL_SAFE_TILT_MIN_MDEG) &&
+            (target_mdeg >= RTPA_GIMBAL_SAFE_TILT_MIN_MDEG))
+        {
+            tilt_negative_recovery = RT_TRUE;
+        }
+
         if (axis_id == RTPA_GIMBAL_AXIS_PAN)
         {
-            if ((g_axes[RTPA_GIMBAL_AXIS_TILT].actual_mdeg <= RTPA_GIMBAL_SAFE_TILT_EPS_MDEG) &&
+            if (!rtpa_gimbal_axis_trusted_locked(RTPA_GIMBAL_AXIS_TILT))
+            {
+                rt_kprintf("gimbal safety reject: low-height pan blocked because tilt axis is not trusted\n");
+                return RTPA_GIMBAL_RESULT_BAD_PARAM;
+            }
+            peer_mdeg = rtpa_gimbal_projected_peer_mdeg_locked(RTPA_GIMBAL_AXIS_TILT);
+            if ((peer_mdeg <= RTPA_GIMBAL_SAFE_TILT_EPS_MDEG) &&
                 (rtpa_gimbal_abs32(target_mdeg) > RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG))
             {
+                rt_kprintf("gimbal safety reject: low-height pan target=%d tilt=%d height_um=%d\n",
+                           (int)target_mdeg,
+                           (int)peer_mdeg,
+                           (int)actual_linear_um);
                 return RTPA_GIMBAL_RESULT_BAD_PARAM;
             }
         }
         else if (axis_id == RTPA_GIMBAL_AXIS_TILT)
         {
-            if ((target_mdeg <= RTPA_GIMBAL_SAFE_TILT_EPS_MDEG) &&
-                (rtpa_gimbal_abs32(g_axes[RTPA_GIMBAL_AXIS_PAN].actual_mdeg) >
-                 RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG))
+            if (target_mdeg < RTPA_GIMBAL_SAFE_TILT_MIN_MDEG)
             {
+                rt_kprintf("gimbal safety reject: low-height tilt target below 0deg target=%d height_um=%d\n",
+                           (int)target_mdeg,
+                           (int)actual_linear_um);
+                return RTPA_GIMBAL_RESULT_BAD_PARAM;
+            }
+            if ((target_mdeg <= RTPA_GIMBAL_SAFE_TILT_EPS_MDEG) &&
+                !rtpa_gimbal_axis_trusted_locked(RTPA_GIMBAL_AXIS_PAN) &&
+                !tilt_negative_recovery)
+            {
+                rt_kprintf("gimbal safety reject: low-height tilt blocked because pan axis is not trusted\n");
+                return RTPA_GIMBAL_RESULT_BAD_PARAM;
+            }
+            peer_mdeg = rtpa_gimbal_projected_peer_mdeg_locked(RTPA_GIMBAL_AXIS_PAN);
+            if ((target_mdeg <= RTPA_GIMBAL_SAFE_TILT_EPS_MDEG) &&
+                (rtpa_gimbal_abs32(peer_mdeg) > RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG) &&
+                !tilt_negative_recovery)
+            {
+                rt_kprintf("gimbal safety reject: low-height tilt target=%d pan=%d height_um=%d\n",
+                           (int)target_mdeg,
+                           (int)peer_mdeg,
+                           (int)actual_linear_um);
                 return RTPA_GIMBAL_RESULT_BAD_PARAM;
             }
         }
     }
-    else
+
+    return RTPA_GIMBAL_RESULT_OK;
+}
+
+static rt_uint32_t rtpa_gimbal_guard_wheel_locked(rt_uint32_t axis_id,
+                                                  rt_uint32_t velocity_dps)
+{
+    if (!rtpa_gimbal_axis_ok(axis_id))
     {
-        return RTPA_GIMBAL_RESULT_OK;
+        return RTPA_GIMBAL_RESULT_BAD_AXIS;
+    }
+    if (velocity_dps != 0U)
+    {
+        rt_kprintf("gimbal safety reject: wheel mode with nonzero speed is disabled\n");
+        return RTPA_GIMBAL_RESULT_BAD_PARAM;
     }
 
     return RTPA_GIMBAL_RESULT_OK;
@@ -147,33 +357,8 @@ static rt_bool_t rtpa_gimbal_tick_hit(rt_tick_t now, rt_tick_t target)
 
 static rt_bool_t rtpa_gimbal_try_fallback_servo_id_locked(rt_uint32_t axis_id)
 {
-    struct rtpa_gimbal_axis_rt *axis;
-    rt_bool_t online = RT_FALSE;
-
-    if (!rtpa_gimbal_axis_ok(axis_id))
-    {
-        return RT_FALSE;
-    }
-
-    axis = &g_axes[axis_id];
-    if ((axis_id != RTPA_GIMBAL_AXIS_TILT) ||
-        (axis->servo_id != RTPA_GIMBAL_DEFAULT_TILT_ID) ||
-        (g_axes[RTPA_GIMBAL_AXIS_PAN].servo_id == 0U))
-    {
-        return RT_FALSE;
-    }
-
-    if ((rtpa_fsus_servo_ping(0U, &online) != RT_EOK) || !online)
-    {
-        return RT_FALSE;
-    }
-
-    axis->servo_id = 0U;
-    axis->recover_count = 0U;
-    rt_kprintf("gimbal%u fallback servo id: %u -> 0\n",
-               (unsigned)axis_id,
-               (unsigned)RTPA_GIMBAL_DEFAULT_TILT_ID);
-    return RT_TRUE;
+    RT_UNUSED(axis_id);
+    return RT_FALSE;
 }
 
 static void rtpa_gimbal_set_flag_locked(struct rtpa_gimbal_axis_rt *axis,
@@ -214,7 +399,35 @@ static void rtpa_gimbal_set_fault_locked(struct rtpa_gimbal_axis_rt *axis,
     {
         axis->moving = RT_FALSE;
     }
+    axis->settle_ok_count = 0U;
     axis->deadline_tick = rt_tick_get() + rt_tick_from_millisecond(RTPA_GIMBAL_QUERY_MS);
+    axis->settle_check_tick = axis->deadline_tick;
+}
+
+static rt_uint32_t rtpa_gimbal_axis_status_result_locked(const struct rtpa_gimbal_axis_rt *axis)
+{
+    if ((axis != RT_NULL) &&
+        axis->moving &&
+        (axis->last_result == RTPA_GIMBAL_RESULT_OK) &&
+        ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_FAULT) == 0U))
+    {
+        return RTPA_GIMBAL_RESULT_BUSY;
+    }
+
+    return (axis != RT_NULL) ? axis->last_result : RTPA_GIMBAL_RESULT_HW_ERROR;
+}
+
+static rt_uint32_t rtpa_gimbal_axis_status_error_locked(const struct rtpa_gimbal_axis_rt *axis)
+{
+    if ((axis != RT_NULL) &&
+        axis->moving &&
+        (axis->last_result == RTPA_GIMBAL_RESULT_OK) &&
+        ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_FAULT) == 0U))
+    {
+        return 0U;
+    }
+
+    return (axis != RT_NULL) ? axis->last_error : RTPA_GIMBAL_RESULT_HW_ERROR;
 }
 
 static void rtpa_gimbal_axis_to_block_locked(rt_uint32_t axis_id)
@@ -242,8 +455,8 @@ static void rtpa_gimbal_axis_to_block_locked(rt_uint32_t axis_id)
     axis->target_mdeg = src->target_mdeg;
     axis->actual_mdeg = src->actual_mdeg;
     axis->speed_dps = src->speed_dps;
-    axis->last_result = src->last_result;
-    axis->last_error = src->last_error;
+    axis->last_result = rtpa_gimbal_axis_status_result_locked(src);
+    axis->last_error = rtpa_gimbal_axis_status_error_locked(src);
     axis->error_count = src->error_count;
     axis->recover_count = src->recover_count;
     axis->voltage_mv = src->voltage_mv;
@@ -303,6 +516,39 @@ static rt_uint32_t rtpa_gimbal_move_timeout(rt_int32_t current_mdeg,
     return timeout_ms;
 }
 
+static rt_uint32_t rtpa_gimbal_settle_check_ms(rt_int32_t current_mdeg,
+                                               rt_int32_t target_mdeg,
+                                               rt_uint32_t interval_ms,
+                                               rt_uint32_t velocity_dps)
+{
+    rt_uint32_t settle_ms = interval_ms;
+
+    if (settle_ms == 0U)
+    {
+        rt_int32_t delta = rtpa_gimbal_abs32(target_mdeg - current_mdeg);
+
+        if (velocity_dps == 0U)
+        {
+            velocity_dps = RTPA_GIMBAL_DEF_VEL_DPS;
+        }
+
+        settle_ms = (rt_uint32_t)(delta / (rt_int32_t)velocity_dps);
+    }
+
+    if (settle_ms < RTPA_GIMBAL_SETTLE_MIN_MS)
+    {
+        settle_ms = RTPA_GIMBAL_SETTLE_MIN_MS;
+    }
+
+    settle_ms += RTPA_GIMBAL_SETTLE_PAD_MS;
+    if (settle_ms > RTPA_GIMBAL_SETTLE_MAX_MS)
+    {
+        settle_ms = RTPA_GIMBAL_SETTLE_MAX_MS;
+    }
+
+    return settle_ms;
+}
+
 static int rtpa_gimbal_pull_info_locked(struct rtpa_gimbal_axis_rt *axis)
 {
     rt_uint8_t data[4];
@@ -356,6 +602,7 @@ static int rtpa_gimbal_query_axis_locked(rt_uint32_t axis_id, rt_bool_t force)
     struct rtpa_gimbal_axis_rt *axis;
     rt_tick_t now = rt_tick_get();
     rt_int32_t angle_mdeg = 0;
+    rt_uint32_t query_ms;
     int ret;
 
     if (!rtpa_gimbal_axis_ok(axis_id))
@@ -369,22 +616,45 @@ static int rtpa_gimbal_query_axis_locked(rt_uint32_t axis_id, rt_bool_t force)
         return RT_EOK;
     }
 
-    ret = rtpa_fsus_servo_query_angle(axis->servo_id, &angle_mdeg);
+    ret = rtpa_fsus_servo_query_angle_mturn(axis->servo_id, &angle_mdeg);
     if (ret != RT_EOK)
     {
-        ret = rtpa_fsus_servo_query_angle_mturn(axis->servo_id, &angle_mdeg);
+        ret = rtpa_fsus_servo_query_angle(axis->servo_id, &angle_mdeg);
+        if (ret == RT_EOK)
+        {
+            angle_mdeg = rtpa_gimbal_normalize_near(angle_mdeg, axis->target_mdeg);
+        }
     }
     if ((ret != RT_EOK) && rtpa_gimbal_try_fallback_servo_id_locked(axis_id))
     {
-        ret = rtpa_fsus_servo_query_angle(axis->servo_id, &angle_mdeg);
+        ret = rtpa_fsus_servo_query_angle_mturn(axis->servo_id, &angle_mdeg);
         if (ret != RT_EOK)
         {
-            ret = rtpa_fsus_servo_query_angle_mturn(axis->servo_id, &angle_mdeg);
+            ret = rtpa_fsus_servo_query_angle(axis->servo_id, &angle_mdeg);
+            if (ret == RT_EOK)
+            {
+                angle_mdeg = rtpa_gimbal_normalize_near(angle_mdeg, axis->target_mdeg);
+            }
         }
     }
     if (ret != RT_EOK)
     {
         rt_bool_t estop_active = rtpa_fsus_servo_estop_active();
+
+        if (axis->query_fail_count < RTPA_GIMBAL_QUERY_FAIL_LIMIT)
+        {
+            axis->query_fail_count++;
+        }
+        if (!estop_active &&
+            (axis->query_fail_count < RTPA_GIMBAL_QUERY_FAIL_LIMIT))
+        {
+            query_ms = (axis->moving ||
+                        ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) != 0U)) ?
+                       RTPA_GIMBAL_QUERY_MS :
+                       RTPA_GIMBAL_IDLE_QUERY_MS;
+            axis->next_query_tick = now + rt_tick_from_millisecond(query_ms);
+            return ret;
+        }
 
         axis->online = RT_FALSE;
         if ((axis->recover_count < RTPA_GIMBAL_RECOVER_LIMIT) &&
@@ -421,10 +691,25 @@ static int rtpa_gimbal_query_axis_locked(rt_uint32_t axis_id, rt_bool_t force)
     axis->online = RT_TRUE;
     axis->enabled = RT_TRUE;
     axis->actual_mdeg = angle_mdeg;
-    axis->last_result = RTPA_GIMBAL_RESULT_OK;
-    axis->last_error = RTPA_GIMBAL_RESULT_OK;
-    rtpa_gimbal_clear_fault_locked(axis);
-    axis->next_query_tick = now + rt_tick_from_millisecond(RTPA_GIMBAL_QUERY_MS);
+    if (!axis->target_valid &&
+        !axis->moving &&
+        ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) == 0U))
+    {
+        axis->target_mdeg = angle_mdeg;
+        axis->target_valid = RT_TRUE;
+    }
+    axis->query_fail_count = 0U;
+    if ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED) == 0U)
+    {
+        axis->last_result = RTPA_GIMBAL_RESULT_OK;
+        axis->last_error = RTPA_GIMBAL_RESULT_OK;
+        rtpa_gimbal_clear_fault_locked(axis);
+    }
+    query_ms = (axis->moving ||
+                ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) != 0U)) ?
+               RTPA_GIMBAL_QUERY_MS :
+               RTPA_GIMBAL_IDLE_QUERY_MS;
+    axis->next_query_tick = now + rt_tick_from_millisecond(query_ms);
 
     if (force || rtpa_gimbal_tick_hit(now, axis->next_info_tick))
     {
@@ -435,14 +720,15 @@ static int rtpa_gimbal_query_axis_locked(rt_uint32_t axis_id, rt_bool_t force)
     return RT_EOK;
 }
 
-static rt_uint32_t rtpa_gimbal_start_locked(rt_uint32_t axis_id,
-                                            rt_int32_t target_mdeg,
-                                            rt_uint32_t interval_ms,
-                                            rt_uint32_t velocity_dps,
-                                            rt_uint16_t power_mw)
+static rt_uint32_t rtpa_gimbal_issue_target_locked(rt_uint32_t axis_id,
+                                                  rt_bool_t correction)
 {
     struct rtpa_gimbal_axis_rt *axis;
+    rt_int32_t hardware_target_mdeg;
+    rt_int32_t correction_mdeg = 0;
     rt_uint32_t timeout_ms;
+    rt_uint32_t settle_ms;
+    rt_tick_t now;
     int ret;
 
     if (!rtpa_gimbal_axis_ok(axis_id))
@@ -451,26 +737,6 @@ static rt_uint32_t rtpa_gimbal_start_locked(rt_uint32_t axis_id,
     }
 
     axis = &g_axes[axis_id];
-    timeout_ms = rtpa_gimbal_guard_target_locked(axis_id, target_mdeg);
-    if (timeout_ms != RTPA_GIMBAL_RESULT_OK)
-    {
-        axis->last_result = timeout_ms;
-        axis->last_error = timeout_ms;
-        axis->moving = RT_FALSE;
-        rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
-        return timeout_ms;
-    }
-    axis->target_mdeg = target_mdeg;
-    axis->enabled = RT_TRUE;
-    axis->moving = RT_FALSE;
-    axis->use_velocity = (velocity_dps != 0U) ? RT_TRUE : RT_FALSE;
-    axis->speed_dps = (velocity_dps != 0U) ? velocity_dps : RTPA_GIMBAL_DEF_VEL_DPS;
-    axis->last_interval_ms = interval_ms;
-    axis->last_accel_ms = 100U;
-    axis->last_decel_ms = 100U;
-    axis->last_power_mw = power_mw;
-    rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_TRUE);
-    rtpa_gimbal_clear_fault_locked(axis);
     if (rtpa_fsus_servo_estop_active())
     {
         rtpa_gimbal_set_fault_locked(axis,
@@ -482,27 +748,58 @@ static rt_uint32_t rtpa_gimbal_start_locked(rt_uint32_t axis_id,
         return RTPA_GIMBAL_RESULT_ESTOP;
     }
 
-    ret = rtpa_gimbal_query_axis_locked(axis_id, RT_TRUE);
-    if (ret != RT_EOK)
+    hardware_target_mdeg = axis->target_mdeg;
+    if (correction)
     {
-        return RTPA_GIMBAL_RESULT_HW_ERROR;
+        correction_mdeg = rtpa_gimbal_clamp32(axis->target_mdeg - axis->actual_mdeg,
+                                              -RTPA_GIMBAL_CORRECTION_MAX_MDEG,
+                                              RTPA_GIMBAL_CORRECTION_MAX_MDEG);
+        if ((correction_mdeg > 0) &&
+            (correction_mdeg < RTPA_GIMBAL_CORRECTION_MIN_MDEG))
+        {
+            correction_mdeg = RTPA_GIMBAL_CORRECTION_MIN_MDEG;
+        }
+        else if ((correction_mdeg < 0) &&
+                 (correction_mdeg > -RTPA_GIMBAL_CORRECTION_MIN_MDEG))
+        {
+            correction_mdeg = -RTPA_GIMBAL_CORRECTION_MIN_MDEG;
+        }
+        hardware_target_mdeg = axis->target_mdeg + correction_mdeg;
+        if ((axis_id == RTPA_GIMBAL_AXIS_TILT) &&
+            rtpa_gimbal_low_height_envelope_locked(RT_NULL) &&
+            (hardware_target_mdeg < RTPA_GIMBAL_SAFE_TILT_MIN_MDEG))
+        {
+            hardware_target_mdeg = RTPA_GIMBAL_SAFE_TILT_MIN_MDEG;
+        }
     }
 
-    if (velocity_dps != 0U)
+    ret = (int)rtpa_gimbal_guard_target_locked(axis_id, hardware_target_mdeg);
+    if (ret != (int)RTPA_GIMBAL_RESULT_OK)
+    {
+        axis->last_result = (rt_uint32_t)ret;
+        axis->last_error = (rt_uint32_t)ret;
+        axis->moving = RT_FALSE;
+        axis->settle_ok_count = 0U;
+        axis->settle_retry_count = 0U;
+        rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+        return (rt_uint32_t)ret;
+    }
+
+    if (axis->use_velocity)
     {
         ret = rtpa_fsus_servo_move_abs_velocity(axis->servo_id,
-                                                target_mdeg,
-                                                velocity_dps,
-                                                100U,
-                                                100U,
-                                                power_mw);
+                                                hardware_target_mdeg,
+                                                axis->speed_dps,
+                                                axis->last_accel_ms,
+                                                axis->last_decel_ms,
+                                                axis->last_power_mw);
     }
     else
     {
         ret = rtpa_fsus_servo_move_abs(axis->servo_id,
-                                       target_mdeg,
-                                       interval_ms,
-                                       power_mw);
+                                       hardware_target_mdeg,
+                                       axis->last_interval_ms,
+                                       axis->last_power_mw);
     }
 
     if (ret != RT_EOK)
@@ -516,14 +813,104 @@ static rt_uint32_t rtpa_gimbal_start_locked(rt_uint32_t axis_id,
     }
 
     timeout_ms = rtpa_gimbal_move_timeout(axis->actual_mdeg,
-                                          target_mdeg,
-                                          interval_ms,
-                                          velocity_dps);
+                                          axis->target_mdeg,
+                                          axis->last_interval_ms,
+                                          axis->use_velocity ? axis->speed_dps : 0U);
+    settle_ms = rtpa_gimbal_settle_check_ms(axis->actual_mdeg,
+                                            axis->target_mdeg,
+                                            axis->last_interval_ms,
+                                            axis->use_velocity ? axis->speed_dps : 0U);
+    now = rt_tick_get();
     axis->moving = RT_TRUE;
+    axis->settle_ok_count = 0U;
+    rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_TRUE);
+    rtpa_gimbal_clear_fault_locked(axis);
     axis->last_result = RTPA_GIMBAL_RESULT_OK;
     axis->last_error = RTPA_GIMBAL_RESULT_OK;
-    axis->deadline_tick = rt_tick_get() + rt_tick_from_millisecond(timeout_ms);
+    axis->deadline_tick = now + rt_tick_from_millisecond(timeout_ms);
+    axis->settle_check_tick = now + rt_tick_from_millisecond(settle_ms);
+
+    if (correction)
+    {
+        rt_int32_t err_mdeg = rtpa_gimbal_abs32(axis->target_mdeg - axis->actual_mdeg);
+
+        rt_kprintf("gimbal settle retry: axis=%u retry=%u target=%d actual=%d err=%d tol=%d\n",
+                   (unsigned)axis_id,
+                   (unsigned)axis->settle_retry_count,
+                   (int)axis->target_mdeg,
+                   (int)axis->actual_mdeg,
+                   (int)err_mdeg,
+                   (int)RTPA_GIMBAL_TOL_MDEG);
+        rt_kprintf("gimbal correction command: axis=%u hardware_target=%d correction=%d\n",
+                   (unsigned)axis_id,
+                   (int)hardware_target_mdeg,
+                   (int)correction_mdeg);
+    }
+
     return RTPA_GIMBAL_RESULT_OK;
+}
+
+static rt_uint32_t rtpa_gimbal_start_locked(rt_uint32_t axis_id,
+                                            rt_int32_t target_mdeg,
+                                            rt_uint32_t interval_ms,
+                                            rt_uint32_t velocity_dps,
+                                            rt_uint16_t power_mw)
+{
+    struct rtpa_gimbal_axis_rt *axis;
+    int ret;
+
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        return RTPA_GIMBAL_RESULT_BUSY;
+    }
+
+    if (!rtpa_gimbal_axis_ok(axis_id))
+    {
+        return RTPA_GIMBAL_RESULT_BAD_AXIS;
+    }
+
+    axis = &g_axes[axis_id];
+    if (axis->moving ||
+        ((axis->flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) != 0U))
+    {
+        return RTPA_GIMBAL_RESULT_BUSY;
+    }
+
+    ret = (int)rtpa_gimbal_guard_target_locked(axis_id, target_mdeg);
+    if (ret != (int)RTPA_GIMBAL_RESULT_OK)
+    {
+        axis->last_result = (rt_uint32_t)ret;
+        axis->last_error = (rt_uint32_t)ret;
+        axis->moving = RT_FALSE;
+        axis->settle_ok_count = 0U;
+        axis->settle_retry_count = 0U;
+        rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+        return (rt_uint32_t)ret;
+    }
+    axis->target_mdeg = target_mdeg;
+    axis->target_valid = RT_TRUE;
+    axis->hold_authorized = RT_TRUE;
+    axis->enabled = RT_TRUE;
+    axis->moving = RT_FALSE;
+    axis->use_velocity = (velocity_dps != 0U) ? RT_TRUE : RT_FALSE;
+    axis->speed_dps = (velocity_dps != 0U) ? velocity_dps : RTPA_GIMBAL_DEF_VEL_DPS;
+    axis->last_interval_ms = interval_ms;
+    axis->last_accel_ms = 100U;
+    axis->last_decel_ms = 100U;
+    axis->last_power_mw = power_mw;
+    axis->settle_ok_count = 0U;
+    axis->settle_retry_count = 0U;
+    rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_TRUE);
+    rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED, RT_FALSE);
+    rtpa_gimbal_clear_fault_locked(axis);
+
+    ret = rtpa_gimbal_query_axis_locked(axis_id, RT_TRUE);
+    if (ret != RT_EOK)
+    {
+        return RTPA_GIMBAL_RESULT_HW_ERROR;
+    }
+
+    return rtpa_gimbal_issue_target_locked(axis_id, RT_FALSE);
 }
 
 static rt_uint32_t rtpa_gimbal_resume_locked(rt_uint32_t axis_id)
@@ -572,8 +959,13 @@ static rt_uint32_t rtpa_gimbal_stop_locked(rt_uint32_t axis_id)
     }
 
     axis->target_mdeg = axis->actual_mdeg;
+    axis->target_valid = RT_TRUE;
+    axis->hold_authorized = RT_TRUE;
     axis->moving = RT_FALSE;
+    axis->settle_ok_count = 0U;
+    axis->settle_retry_count = 0U;
     rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+    rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED, RT_FALSE);
     rtpa_gimbal_clear_fault_locked(axis);
     axis->last_result = RTPA_GIMBAL_RESULT_OK;
     axis->last_error = RTPA_GIMBAL_RESULT_OK;
@@ -622,9 +1014,22 @@ static rt_uint32_t rtpa_gimbal_exec_cmd_locked(struct rtpa_gimbal_cmd *cmd)
     case RTPA_GIMBAL_CMD_STOP:
         return rtpa_gimbal_stop_locked(axis_id);
     case RTPA_GIMBAL_CMD_DAMPING:
+        if (!rtpa_motion_external_motion_allowed())
+        {
+            return RTPA_GIMBAL_RESULT_BUSY;
+        }
         ret = rtpa_fsus_servo_damping(axis->servo_id, (rt_uint16_t)cmd->power_mw);
         return (ret == RT_EOK) ? RTPA_GIMBAL_RESULT_OK : RTPA_GIMBAL_RESULT_HW_ERROR;
     case RTPA_GIMBAL_CMD_WHEEL:
+        if (!rtpa_motion_external_motion_allowed())
+        {
+            return RTPA_GIMBAL_RESULT_BUSY;
+        }
+        ret = (int)rtpa_gimbal_guard_wheel_locked(axis_id, cmd->velocity_dps);
+        if (ret != (int)RTPA_GIMBAL_RESULT_OK)
+        {
+            return (rt_uint32_t)ret;
+        }
         ret = rtpa_fsus_servo_wheel(axis->servo_id,
                                     (rt_uint8_t)(cmd->flags & 0xffU),
                                     (rt_uint16_t)cmd->velocity_dps,
@@ -637,6 +1042,14 @@ static rt_uint32_t rtpa_gimbal_exec_cmd_locked(struct rtpa_gimbal_cmd *cmd)
         ret = rtpa_gimbal_clear_error_with_fallback_locked(axis_id);
         if (ret == RT_EOK)
         {
+            axis->query_fail_count = 0U;
+            axis->recover_count = 0U;
+            axis->moving = RT_FALSE;
+            axis->last_result = RTPA_GIMBAL_RESULT_OK;
+            axis->last_error = RTPA_GIMBAL_RESULT_OK;
+            rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+            rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED, RT_FALSE);
+            rtpa_gimbal_clear_fault_locked(axis);
             (void)rtpa_gimbal_query_axis_locked(axis_id, RT_TRUE);
         }
         return (ret == RT_EOK) ? RTPA_GIMBAL_RESULT_OK : RTPA_GIMBAL_RESULT_HW_ERROR;
@@ -800,6 +1213,7 @@ void rtpa_gimbal_poll(void)
     rt_uint32_t i;
     rt_uint32_t seq;
     rt_uint32_t result = RTPA_GIMBAL_RESULT_OK;
+    rt_int32_t err_mdeg;
 
     if ((block == RT_NULL) || (block->magic != RTPA_GIMBAL_MAGIC))
     {
@@ -811,11 +1225,11 @@ void rtpa_gimbal_poll(void)
 
     for (i = 0; i < RTPA_GIMBAL_AXIS_COUNT; i++)
     {
+        (void)rtpa_gimbal_query_axis_locked(i, RT_FALSE);
+
         if (g_axes[i].moving ||
             ((g_axes[i].flags & RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING) != 0U))
         {
-            (void)rtpa_gimbal_query_axis_locked(i, RT_FALSE);
-
             if (rtpa_fsus_servo_estop_active())
             {
                 (void)rtpa_gimbal_stop_locked(i);
@@ -826,15 +1240,49 @@ void rtpa_gimbal_poll(void)
                                              RT_FALSE);
                 rtpa_gimbal_set_flag_locked(&g_axes[i], RTPA_GIMBAL_AXIS_FLAG_ESTOP, RT_TRUE);
             }
-            else if (rtpa_gimbal_abs32(g_axes[i].target_mdeg - g_axes[i].actual_mdeg) <=
-                     RTPA_GIMBAL_TOL_MDEG)
+            else if (((err_mdeg = rtpa_gimbal_abs32(g_axes[i].target_mdeg -
+                                                    g_axes[i].actual_mdeg)) <=
+                      RTPA_GIMBAL_TOL_MDEG) ||
+                     rtpa_gimbal_low_height_tilt_near_safe_locked(&g_axes[i]))
             {
-                g_axes[i].moving = RT_FALSE;
-                g_axes[i].recover_count = 0U;
-                rtpa_gimbal_set_flag_locked(&g_axes[i], RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
-                rtpa_gimbal_clear_fault_locked(&g_axes[i]);
-                g_axes[i].last_result = RTPA_GIMBAL_RESULT_OK;
-                g_axes[i].last_error = RTPA_GIMBAL_RESULT_OK;
+                if (g_axes[i].settle_ok_count < RTPA_GIMBAL_STABLE_SAMPLES)
+                {
+                    g_axes[i].settle_ok_count++;
+                }
+                if (g_axes[i].settle_ok_count >= RTPA_GIMBAL_STABLE_SAMPLES)
+                {
+                    g_axes[i].moving = RT_FALSE;
+                    g_axes[i].recover_count = 0U;
+                    g_axes[i].settle_retry_count = 0U;
+                    rtpa_gimbal_set_flag_locked(&g_axes[i], RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+                    rtpa_gimbal_set_flag_locked(&g_axes[i], RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED, RT_FALSE);
+                    rtpa_gimbal_clear_fault_locked(&g_axes[i]);
+                    g_axes[i].last_result = RTPA_GIMBAL_RESULT_OK;
+                    g_axes[i].last_error = RTPA_GIMBAL_RESULT_OK;
+                }
+            }
+            else if (rtpa_gimbal_tick_hit(now, g_axes[i].settle_check_tick) &&
+                     (g_axes[i].settle_retry_count < RTPA_GIMBAL_SETTLE_RETRY_LIMIT))
+            {
+                g_axes[i].settle_ok_count = 0U;
+                g_axes[i].settle_retry_count++;
+                result = rtpa_gimbal_issue_target_locked(i, RT_TRUE);
+            }
+            else if (rtpa_gimbal_tick_hit(now, g_axes[i].settle_check_tick) &&
+                     (g_axes[i].settle_retry_count >= RTPA_GIMBAL_SETTLE_RETRY_LIMIT))
+            {
+                rt_kprintf("gimbal settle failed: axis=%u target=%d actual=%d err=%d tol=%d\n",
+                           (unsigned)i,
+                           (int)g_axes[i].target_mdeg,
+                           (int)g_axes[i].actual_mdeg,
+                           (int)err_mdeg,
+                           (int)RTPA_GIMBAL_TOL_MDEG);
+                rtpa_gimbal_set_flag_locked(&g_axes[i], RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED, RT_TRUE);
+                rtpa_gimbal_set_fault_locked(&g_axes[i],
+                                             RTPA_GIMBAL_RESULT_HW_ERROR,
+                                             RTPA_GIMBAL_RESULT_HW_ERROR,
+                                             RT_FALSE,
+                                             RT_FALSE);
             }
             else if (!g_axes[i].moving)
             {
@@ -871,6 +1319,47 @@ void rtpa_gimbal_poll(void)
                 }
             }
         }
+        else if (g_axes[i].target_valid &&
+                 g_axes[i].hold_authorized &&
+                 g_axes[i].online &&
+                 g_axes[i].enabled &&
+                 ((g_axes[i].flags & (RTPA_GIMBAL_AXIS_FLAG_FAULT |
+                                      RTPA_GIMBAL_AXIS_FLAG_ESTOP |
+                                      RTPA_GIMBAL_AXIS_FLAG_SETTLE_FAILED)) == 0U))
+        {
+            err_mdeg = rtpa_gimbal_abs32(g_axes[i].target_mdeg -
+                                         g_axes[i].actual_mdeg);
+            if ((err_mdeg <= RTPA_GIMBAL_TOL_MDEG) ||
+                rtpa_gimbal_low_height_tilt_near_safe_locked(&g_axes[i]))
+            {
+                g_axes[i].settle_retry_count = 0U;
+            }
+            else if (rtpa_gimbal_tick_hit(now, g_axes[i].settle_check_tick))
+            {
+                if (rtpa_gimbal_guard_target_locked(i, g_axes[i].target_mdeg) ==
+                    RTPA_GIMBAL_RESULT_OK)
+                {
+                    g_axes[i].settle_ok_count = 0U;
+                    if (g_axes[i].settle_retry_count < RTPA_GIMBAL_SETTLE_RETRY_LIMIT)
+                    {
+                        g_axes[i].settle_retry_count++;
+                    }
+                    rt_kprintf("gimbal idle hold retry: axis=%u retry=%u target=%d actual=%d err=%d tol=%d\n",
+                               (unsigned)i,
+                               (unsigned)g_axes[i].settle_retry_count,
+                               (int)g_axes[i].target_mdeg,
+                               (int)g_axes[i].actual_mdeg,
+                               (int)err_mdeg,
+                               (int)RTPA_GIMBAL_TOL_MDEG);
+                    result = rtpa_gimbal_issue_target_locked(i, RT_FALSE);
+                }
+                else
+                {
+                    g_axes[i].settle_check_tick =
+                        now + rt_tick_from_millisecond(RTPA_GIMBAL_IDLE_HOLD_MS);
+                }
+            }
+        }
     }
 
     seq = block->cmd.seq;
@@ -888,21 +1377,36 @@ void rtpa_gimbal_poll(void)
     rtpa_gimbal_unlock();
 }
 
+static void rtpa_gimbal_print_mdeg(rt_int32_t value)
+{
+    if (value < 0)
+    {
+        rt_kprintf("-%u", (unsigned)(0 - value));
+    }
+    else
+    {
+        rt_kprintf("%u", (unsigned)value);
+    }
+}
+
 void rtpa_gimbal_dump(void)
 {
     rt_uint32_t i;
 
     rtpa_gimbal_lock();
+    rtpa_gimbal_to_block_locked(RTPA_GIMBAL_RESULT_OK);
     for (i = 0; i < RTPA_GIMBAL_AXIS_COUNT; i++)
     {
-        rt_kprintf("gimbal%u: id=%u online=%u en=%u moving=%u target=%d actual=%d result=%u error=%u rec=%u\n",
+        rt_kprintf("gimbal%u: id=%u online=%u en=%u moving=%u target=",
                    i,
                    (unsigned)g_axes[i].servo_id,
                    g_axes[i].online ? 1U : 0U,
                    g_axes[i].enabled ? 1U : 0U,
-                   g_axes[i].moving ? 1U : 0U,
-                   (int)g_axes[i].target_mdeg,
-                   (int)g_axes[i].actual_mdeg,
+                   g_axes[i].moving ? 1U : 0U);
+        rtpa_gimbal_print_mdeg(g_axes[i].target_mdeg);
+        rt_kprintf(" actual=");
+        rtpa_gimbal_print_mdeg(g_axes[i].actual_mdeg);
+        rt_kprintf(" result=%u error=%u rec=%u\n",
                    (unsigned)g_axes[i].last_result,
                    (unsigned)g_axes[i].last_error,
                    (unsigned)g_axes[i].recover_count);
@@ -913,6 +1417,8 @@ void rtpa_gimbal_dump(void)
 #ifdef RT_USING_FINSH
 static int gimbal_parse_axis(const char *text, rt_uint32_t *axis_out)
 {
+    char *end = RT_NULL;
+    unsigned long value;
     rt_uint32_t axis;
 
     if ((text == RT_NULL) || (axis_out == RT_NULL))
@@ -920,13 +1426,49 @@ static int gimbal_parse_axis(const char *text, rt_uint32_t *axis_out)
         return -RT_EINVAL;
     }
 
-    axis = (rt_uint32_t)strtoul(text, RT_NULL, 0);
+    if (rt_strcmp(text, "pan") == 0)
+    {
+        axis = RTPA_GIMBAL_AXIS_PAN;
+    }
+    else if (rt_strcmp(text, "tilt") == 0)
+    {
+        axis = RTPA_GIMBAL_AXIS_TILT;
+    }
+    else
+    {
+        value = strtoul(text, &end, 0);
+        if ((end == text) || ((end != RT_NULL) && (*end != '\0')))
+        {
+            return -RT_EINVAL;
+        }
+        axis = (rt_uint32_t)value;
+    }
     if (!rtpa_gimbal_axis_ok(axis))
     {
         return -RT_EINVAL;
     }
 
     *axis_out = axis;
+    return RT_EOK;
+}
+
+static int gimbal_parse_raw_id(const char *text, rt_uint32_t *id_out)
+{
+    char *end = RT_NULL;
+    unsigned long value;
+
+    if ((text == RT_NULL) || (id_out == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    value = strtoul(text, &end, 0);
+    if ((end == text) || ((end != RT_NULL) && (*end != '\0')) || (value > 255UL))
+    {
+        return -RT_EINVAL;
+    }
+
+    *id_out = (rt_uint32_t)value;
     return RT_EOK;
 }
 
@@ -943,13 +1485,24 @@ static int gimbal_ping(int argc, char **argv)
 {
     rt_bool_t online = RT_FALSE;
     rt_uint32_t axis = RTPA_GIMBAL_AXIS_PAN;
+    rt_uint32_t raw_id;
     int ret;
 
     if (argc >= 2)
     {
         if (gimbal_parse_axis(argv[1], &axis) != RT_EOK)
         {
-            rt_kprintf("usage: gimbal_ping [0|1]\n");
+            if (gimbal_parse_raw_id(argv[1], &raw_id) == RT_EOK)
+            {
+                ret = rtpa_fsus_servo_ping((rt_uint8_t)raw_id, &online);
+                rt_kprintf("gimbal_ping: raw id=%u ret=%d online=%u estop=%u\n",
+                           (unsigned)raw_id,
+                           ret,
+                           online ? 1U : 0U,
+                           rtpa_fsus_servo_estop_active() ? 1U : 0U);
+                return 0;
+            }
+            rt_kprintf("usage: gimbal_ping [AXIS 0|1|pan|tilt or RAW_ID 0..255]\n");
             return 0;
         }
     }
@@ -970,6 +1523,28 @@ static int gimbal_ping(int argc, char **argv)
 }
 MSH_CMD_EXPORT(gimbal_ping, ping one gimbal axis);
 
+static int gimbal_pingid(int argc, char **argv)
+{
+    rt_uint32_t raw_id;
+    rt_bool_t online = RT_FALSE;
+    int ret;
+
+    if ((argc < 2) || (gimbal_parse_raw_id(argv[1], &raw_id) != RT_EOK))
+    {
+        rt_kprintf("usage: gimbal_pingid ID, ID=0..255\n");
+        return 0;
+    }
+
+    ret = rtpa_fsus_servo_ping((rt_uint8_t)raw_id, &online);
+    rt_kprintf("gimbal_pingid: id=%u ret=%d online=%u estop=%u\n",
+               (unsigned)raw_id,
+               ret,
+               online ? 1U : 0U,
+               rtpa_fsus_servo_estop_active() ? 1U : 0U);
+    return 0;
+}
+MSH_CMD_EXPORT(gimbal_pingid, ping raw FSUS servo id);
+
 static int gimbal_scanid(int argc, char **argv)
 {
     rt_uint32_t start_id = 0U;
@@ -979,11 +1554,19 @@ static int gimbal_scanid(int argc, char **argv)
 
     if (argc >= 2)
     {
-        start_id = (rt_uint32_t)strtoul(argv[1], RT_NULL, 0);
+        if (gimbal_parse_raw_id(argv[1], &start_id) != RT_EOK)
+        {
+            rt_kprintf("usage: gimbal_scanid [START_ID 0..255] [END_ID 0..255]\n");
+            return 0;
+        }
     }
     if (argc >= 3)
     {
-        end_id = (rt_uint32_t)strtoul(argv[2], RT_NULL, 0);
+        if (gimbal_parse_raw_id(argv[2], &end_id) != RT_EOK)
+        {
+            rt_kprintf("usage: gimbal_scanid [START_ID 0..255] [END_ID 0..255]\n");
+            return 0;
+        }
     }
     if ((start_id > 255U) || (end_id > 255U) || (start_id > end_id))
     {
@@ -1017,11 +1600,18 @@ static int gimbal_scanid(int argc, char **argv)
 }
 MSH_CMD_EXPORT(gimbal_scanid, scan raw FSUS servo ids in range);
 
+static int gimbal_scan(int argc, char **argv)
+{
+    return gimbal_scanid(argc, argv);
+}
+MSH_CMD_EXPORT(gimbal_scan, scan raw FSUS servo ids in range);
+
 static int gimbal_setid_raw(int argc, char **argv)
 {
     rt_uint32_t current_id;
     rt_uint32_t new_id;
-    rt_bool_t online = RT_FALSE;
+    rt_bool_t new_online = RT_FALSE;
+    rt_bool_t old_online = RT_FALSE;
     int ret;
 
     if (argc < 3)
@@ -1030,9 +1620,8 @@ static int gimbal_setid_raw(int argc, char **argv)
         return 0;
     }
 
-    current_id = (rt_uint32_t)strtoul(argv[1], RT_NULL, 0);
-    new_id = (rt_uint32_t)strtoul(argv[2], RT_NULL, 0);
-    if ((current_id > 255U) || (new_id > 255U))
+    if ((gimbal_parse_raw_id(argv[1], &current_id) != RT_EOK) ||
+        (gimbal_parse_raw_id(argv[2], &new_id) != RT_EOK))
     {
         rt_kprintf("usage: gimbal_setid_raw OLD_ID NEW_ID; ids must be 0..255\n");
         return 0;
@@ -1041,16 +1630,25 @@ static int gimbal_setid_raw(int argc, char **argv)
     ret = rtpa_fsus_servo_set_servo_id((rt_uint8_t)current_id, (rt_uint8_t)new_id);
     if (ret == RT_EOK)
     {
-        (void)rtpa_fsus_servo_ping((rt_uint8_t)new_id, &online);
+        (void)rtpa_fsus_servo_ping((rt_uint8_t)new_id, &new_online);
+        (void)rtpa_fsus_servo_ping((rt_uint8_t)current_id, &old_online);
     }
-    rt_kprintf("gimbal_setid_raw: old_id=%u new_id=%u ret=%d online=%u\n",
+    rt_kprintf("gimbal_setid_raw: id %u -> %u ret=%d new_online=%u old_online=%u estop=%u\n",
                (unsigned)current_id,
                (unsigned)new_id,
                ret,
-               online ? 1U : 0U);
+               new_online ? 1U : 0U,
+               old_online ? 1U : 0U,
+               rtpa_fsus_servo_estop_active() ? 1U : 0U);
     return 0;
 }
 MSH_CMD_EXPORT(gimbal_setid_raw, set raw FSUS servo id);
+
+static int gimbal_set_id(int argc, char **argv)
+{
+    return gimbal_setid_raw(argc, argv);
+}
+MSH_CMD_EXPORT(gimbal_set_id, set raw FSUS servo id);
 
 static int gimbal_pins(int argc, char **argv)
 {
@@ -1167,6 +1765,8 @@ static int gimbal_angle(int argc, char **argv)
 {
     rt_uint32_t axis = RTPA_GIMBAL_AXIS_PAN;
     rt_int32_t angle_mdeg = 0;
+    int ret_angle;
+    int ret_mturn = RT_EOK;
 
     if (argc >= 2)
     {
@@ -1177,14 +1777,39 @@ static int gimbal_angle(int argc, char **argv)
         }
     }
 
-    if ((rtpa_fsus_servo_query_angle(g_axes[axis].servo_id, &angle_mdeg) == RT_EOK) ||
-        (rtpa_fsus_servo_query_angle_mturn(g_axes[axis].servo_id, &angle_mdeg) == RT_EOK))
+    ret_mturn = rtpa_fsus_servo_query_angle_mturn(g_axes[axis].servo_id, &angle_mdeg);
+    ret_angle = -RT_ERROR;
+    if (ret_mturn != RT_EOK)
     {
-        rt_kprintf("gimbal%u angle: %d mdeg\n", (unsigned)axis, (int)angle_mdeg);
+        ret_angle = rtpa_fsus_servo_query_angle(g_axes[axis].servo_id, &angle_mdeg);
+        if (ret_angle == RT_EOK)
+        {
+            angle_mdeg = rtpa_gimbal_normalize_near(angle_mdeg, g_axes[axis].target_mdeg);
+        }
+    }
+
+    if ((ret_angle == RT_EOK) || (ret_mturn == RT_EOK))
+    {
+        rtpa_gimbal_lock();
+        g_axes[axis].online = RT_TRUE;
+        g_axes[axis].enabled = RT_TRUE;
+        g_axes[axis].actual_mdeg = angle_mdeg;
+        g_axes[axis].last_result = RTPA_GIMBAL_RESULT_OK;
+        g_axes[axis].last_error = RTPA_GIMBAL_RESULT_OK;
+        rtpa_gimbal_clear_fault_locked(&g_axes[axis]);
+        rtpa_gimbal_axis_to_block_locked(axis);
+        rtpa_gimbal_unlock();
+        rt_kprintf("gimbal%u angle: ", (unsigned)axis);
+        rtpa_gimbal_print_mdeg(angle_mdeg);
+        rt_kprintf(" mdeg\n");
     }
     else
     {
-        rt_kprintf("gimbal%u angle: fail\n", (unsigned)axis);
+        rt_kprintf("gimbal%u angle: fail ret_angle=%d ret_mturn=%d estop=%u\n",
+                   (unsigned)axis,
+                   ret_angle,
+                   ret_mturn,
+                   rtpa_fsus_servo_estop_active() ? 1U : 0U);
     }
     return 0;
 }
@@ -1211,6 +1836,11 @@ static int gimbal_damp(int argc, char **argv)
         power_mw = (rt_uint16_t)strtoul(argv[2], RT_NULL, 0);
     }
 
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        rt_kprintf("gimbal_damp: linkage busy\n");
+        return -RT_EBUSY;
+    }
     ret = rtpa_fsus_servo_damping(g_axes[axis].servo_id, power_mw);
     rt_kprintf("gimbal_damp: axis=%u power=%u ret=%d\n",
                (unsigned)axis, (unsigned)power_mw, ret);
@@ -1244,6 +1874,20 @@ static int gimbal_wheel(int argc, char **argv)
         value = (rt_uint16_t)strtoul(argv[4], RT_NULL, 0);
     }
 
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        rt_kprintf("gimbal_wheel: linkage busy\n");
+        return -RT_EBUSY;
+    }
+
+    rtpa_gimbal_lock();
+    ret = (int)rtpa_gimbal_guard_wheel_locked(axis, speed_dps);
+    rtpa_gimbal_unlock();
+    if (ret != (int)RTPA_GIMBAL_RESULT_OK)
+    {
+        rt_kprintf("gimbal_wheel: blocked by safety result=%d\n", ret);
+        return 0;
+    }
     ret = rtpa_fsus_servo_wheel(g_axes[axis].servo_id, method, speed_dps, value);
     rt_kprintf("gimbal_wheel: axis=%u method=%u speed=%u value=%u ret=%d\n",
                (unsigned)axis, (unsigned)method, (unsigned)speed_dps, (unsigned)value, ret);
@@ -1326,7 +1970,9 @@ MSH_CMD_EXPORT(gimbal_write, write one gimbal parameter);
 static int gimbal_setid(int argc, char **argv)
 {
     rt_uint32_t axis;
-    rt_uint8_t new_id;
+    rt_uint32_t new_id;
+    rt_uint32_t old_id;
+    rt_bool_t online = RT_FALSE;
     int ret;
 
     if (argc < 3)
@@ -1339,15 +1985,26 @@ static int gimbal_setid(int argc, char **argv)
         rt_kprintf("usage: gimbal_setid AXIS NEW_ID\n");
         return 0;
     }
+    if (gimbal_parse_raw_id(argv[2], &new_id) != RT_EOK)
+    {
+        rt_kprintf("usage: gimbal_setid AXIS NEW_ID; NEW_ID must be 0..255\n");
+        return 0;
+    }
 
-    new_id = (rt_uint8_t)strtoul(argv[2], RT_NULL, 0);
-    ret = rtpa_fsus_servo_set_servo_id(g_axes[axis].servo_id, new_id);
+    old_id = g_axes[axis].servo_id;
+    ret = rtpa_fsus_servo_set_servo_id((rt_uint8_t)old_id, (rt_uint8_t)new_id);
     if (ret == RT_EOK)
     {
-        g_axes[axis].servo_id = new_id;
+        g_axes[axis].servo_id = (rt_uint8_t)new_id;
+        (void)rtpa_fsus_servo_ping((rt_uint8_t)new_id, &online);
     }
-    rt_kprintf("gimbal_setid: axis=%u new_id=%u ret=%d\n",
-               (unsigned)axis, (unsigned)new_id, ret);
+    rt_kprintf("gimbal_setid: axis=%u id %u -> %u ret=%d online=%u estop=%u\n",
+               (unsigned)axis,
+               (unsigned)old_id,
+               (unsigned)new_id,
+               ret,
+               online ? 1U : 0U,
+               rtpa_fsus_servo_estop_active() ? 1U : 0U);
     return 0;
 }
 MSH_CMD_EXPORT(gimbal_setid, set one gimbal servo id);

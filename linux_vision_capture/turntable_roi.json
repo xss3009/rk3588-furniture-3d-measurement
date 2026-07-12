@@ -1,0 +1,26 @@
+{
+  "schema": "turntable_roi",
+  "version": 1,
+  "units": "mm",
+  "axis": {
+    "point_mm": [-43.74109, 49.033187, 507.729424],
+    "direction": [0.027742146, 0.520059274, -0.853679521]
+  },
+  "pose": {
+    "height_mm": 375.0,
+    "pan_deg": 0.0,
+    "tilt_deg": 70.0
+  },
+  "roi": {
+    "diameter_mm": 250.0,
+    "radius_mm": 125.0,
+    "edge_margin_mm": 3.0,
+    "min_height_mm": 2.0,
+    "max_height_mm": 400.0
+  },
+  "pose_tolerance": {
+    "height_mm": 0.5,
+    "pan_deg": 0.5,
+    "tilt_deg": 0.5
+  }
+}

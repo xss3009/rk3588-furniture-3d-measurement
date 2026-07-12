@@ -1,14 +1,25 @@
 # SDK Overlay
 
-本目录用于覆盖回完整 RK3588 Generic SDK，保留本作品相关的 RT-Thread AMP BSP 源码、配置和构建脚本。
+本目录保持完整 RK3588 Generic SDK 的相对路径结构。
 
-完整 SDK 请按仓库根目录 `README.md` 从野火/鲁班猫官方 `LubanCat/manifests` 获取。本 overlay 不包含 rootfs、交叉工具链、编译输出、固件镜像或完整系统镜像。
+复现构建时，将本目录内容覆盖到 SDK 根目录：
 
-使用方式：
+```bash
+cp -a sdk_overlay/. /path/to/Generic_SDK/
+```
 
-1. 准备完整 RK3588 Generic SDK。
-2. 将本目录下的 `rtos/` 覆盖到 SDK 根目录。
-3. 进入 `rtos/bsp/rockchip/rk3588-64`。
-4. 使用原 SDK 工具链构建 FIT 格式 `amp.img`。
+覆盖后，作品 RT-Thread AMP BSP 位于：
 
-本目录不是完整 SDK，不包含 rootfs、交叉工具链、编译输出、固件镜像或完整系统镜像。
+```text
+rtos/bsp/rockchip/rk3588-64
+```
+
+本目录不包含完整 SDK、rootfs、工具链、构建产物或固件镜像。
+
+关键的跨 BSP 覆盖文件也按完整 SDK 相对路径保存，包括：
+
+```text
+rtos/bsp/rockchip/common/drivers/drv_canfd.c
+kernel-6.1/arch/arm64/boot/dts/rockchip/rk3588-lubancat-5-linux-amp.dts
+kernel-6.1/arch/arm64/boot/dts/rockchip/rk3588-lubancat-5io-linux-amp.dts
+```

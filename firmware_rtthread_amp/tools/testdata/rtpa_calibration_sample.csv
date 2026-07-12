@@ -1,0 +1,11 @@
+axis,command,expected,measured
+turntable,move_abs_mdeg,0,0.000
+turntable,move_abs_mdeg,1000,0.998
+turntable,move_abs_mdeg,2000,1.997
+turntable,move_abs_mdeg,3000,2.996
+turntable,move_abs_mdeg,1000,0.999
+linear,move_abs_um,0,0.000
+linear,move_abs_um,1000,0.998
+linear,move_abs_um,2000,1.999
+linear,move_abs_um,3000,3.001
+linear,move_abs_um,1000,0.997

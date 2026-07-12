@@ -1,0 +1,29 @@
+RK3588 RTPA MKS CAN smoke test
+time=2026-06-16T03:40:00+08:00
+cli=./rtpa_stepper_cli
+bitrate=500000
+move_test=0
+log=./smoke_logs/rtpa_mks_can_smoke_20260616_034000.log
+
+### status: initial
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":100,"last_seq":9,"last_ack":9,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### status: after_1s
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":101,"last_seq":9,"last_ack":9,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
++ ./rtpa_stepper_cli --bitrate 500000 clear-error
++ ./rtpa_stepper_cli --bitrate 500000 read-pos turntable
++ ./rtpa_stepper_cli --bitrate 500000 read-pos linear
+
+### status: after_read_pos
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":103,"last_seq":12,"last_ack":12,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+No motion test requested. Re-run with --move-test after wiring, node IDs, and CAN capture are verified.
+
+Smoke test completed. Review can_error_count, last_result, heartbeat, and captured CAN frames.

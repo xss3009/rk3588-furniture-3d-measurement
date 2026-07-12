@@ -1,0 +1,46 @@
+RK3588 RTPA MKS CAN smoke test
+time=2026-06-16T04:10:00+08:00
+cli=./rtpa_stepper_cli
+bitrate=500000
+move_test=1
+log=./smoke_logs/rtpa_mks_can_smoke_20260616_041000.log
+
+### status: initial
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":400,"last_seq":20,"last_ack":20,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### status: after_1s
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":401,"last_seq":20,"last_ack":20,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
++ ./rtpa_stepper_cli --bitrate 500000 clear-error
++ ./rtpa_stepper_cli --bitrate 500000 read-pos turntable
++ ./rtpa_stepper_cli --bitrate 500000 read-pos linear
+
+### status: after_read_pos
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":403,"last_seq":23,"last_ack":23,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":1,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+
+### tiny motion tests enabled
+
++ ./rtpa_stepper_cli --bitrate 500000 enable turntable
++ ./rtpa_stepper_cli --bitrate 500000 set-zero turntable
++ ./rtpa_stepper_cli --bitrate 500000 move-rel turntable --mdeg 1000 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 move-abs turntable --mdeg 0 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 stop turntable
++ ./rtpa_stepper_cli --bitrate 500000 enable linear
++ ./rtpa_stepper_cli --bitrate 500000 set-zero linear
++ ./rtpa_stepper_cli --bitrate 500000 move-rel linear --um 1000 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 move-abs linear --um 0 --rpm 60 --timeout-ms 10000
++ ./rtpa_stepper_cli --bitrate 500000 stop linear
+
+### status: after_move_test
+
++ ./rtpa_stepper_cli --bitrate 500000 status --json
+{"heartbeat":412,"last_seq":35,"last_ack":35,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":0,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":2},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"enabled":0,"zero_valid":1,"homing":0,"actual_position_counts":0,"target_position_counts":0,"actual_mdeg":0,"actual_linear_um":0,"last_result":0,"last_error":0,"can_error_count":0,"move_count":2}]}
+
+Smoke test completed. Review can_error_count, last_result, heartbeat, and captured CAN frames.
+Analyze this log with: ./rtpa_mks_can_analyze_log.py ./smoke_logs/rtpa_mks_can_smoke_20260616_041000.log

@@ -8,6 +8,7 @@
 
 #include "rtpa_app.h"
 #include "rtpa_gimbal.h"
+#include "rtpa_motion.h"
 #include "rtpa_msh.h"
 #include "rtpa_shm.h"
 #include "rtpa_stepper.h"
@@ -17,15 +18,18 @@
 #define RTPA_SYSTEM_STATS_PERIOD_MS 500U
 #define RTPA_STEPPER_POLL_PERIOD_MS 10U
 #define RTPA_GIMBAL_POLL_PERIOD_MS 5U
+#define RTPA_MOTION_POLL_PERIOD_MS 20U
 #define RTPA_MSH_POLL_PERIOD_MS 10U
 #define RTPA_HEARTBEAT_STACK_SIZE 2048U
 #define RTPA_SYSTEM_STACK_SIZE 2048U
 #define RTPA_STEPPER_STACK_SIZE 8192U
 #define RTPA_GIMBAL_STACK_SIZE 8192U
+#define RTPA_MOTION_STACK_SIZE 8192U
 #define RTPA_MSH_STACK_SIZE 8192U
 #define RTPA_HEARTBEAT_THREAD_PRIORITY 17U
 #define RTPA_MSH_THREAD_PRIORITY 18U
 #define RTPA_SYSTEM_THREAD_PRIORITY 19U
+#define RTPA_MOTION_THREAD_PRIORITY 20U
 #define RTPA_GIMBAL_THREAD_PRIORITY 22U
 #define RTPA_STEPPER_THREAD_PRIORITY 22U
 #define RTPA_ENABLE_GIMBAL_HW RT_TRUE
@@ -35,6 +39,7 @@ static struct rt_thread g_rtpa_heartbeat_thread;
 static struct rt_thread g_rtpa_system_thread;
 static struct rt_thread g_rtpa_stepper_thread;
 static struct rt_thread g_rtpa_gimbal_thread;
+static struct rt_thread g_rtpa_motion_thread;
 static struct rt_thread g_rtpa_msh_thread;
 ALIGN(RT_ALIGN_SIZE)
 static rt_uint8_t g_rtpa_heartbeat_stack[RTPA_HEARTBEAT_STACK_SIZE];
@@ -44,6 +49,8 @@ ALIGN(RT_ALIGN_SIZE)
 static rt_uint8_t g_rtpa_stepper_stack[RTPA_STEPPER_STACK_SIZE];
 ALIGN(RT_ALIGN_SIZE)
 static rt_uint8_t g_rtpa_gimbal_stack[RTPA_GIMBAL_STACK_SIZE];
+ALIGN(RT_ALIGN_SIZE)
+static rt_uint8_t g_rtpa_motion_stack[RTPA_MOTION_STACK_SIZE];
 ALIGN(RT_ALIGN_SIZE)
 static rt_uint8_t g_rtpa_msh_stack[RTPA_MSH_STACK_SIZE];
 static rt_bool_t g_rtpa_started = RT_FALSE;
@@ -99,6 +106,17 @@ static void rtpa_gimbal_thread_entry(void *parameter)
     }
 }
 
+static void rtpa_motion_thread_entry(void *parameter)
+{
+    RT_UNUSED(parameter);
+
+    while (1)
+    {
+        rtpa_motion_poll();
+        rt_thread_mdelay(RTPA_MOTION_POLL_PERIOD_MS);
+    }
+}
+
 static void rtpa_msh_thread_entry(void *parameter)
 {
     RT_UNUSED(parameter);
@@ -116,6 +134,7 @@ int rtpa_app_init(void)
     rt_err_t first_error = RT_EOK;
     rt_bool_t stepper_ready = RT_FALSE;
     rt_bool_t gimbal_ready = RT_FALSE;
+    rt_bool_t motion_ready = RT_FALSE;
 
     if (g_rtpa_started)
     {
@@ -211,6 +230,16 @@ int rtpa_app_init(void)
         }
     }
 
+    ret = rtpa_motion_init();
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("rtpa_app: motion init failed %d\n", ret);
+        if (first_error == RT_EOK)
+        {
+            first_error = ret;
+        }
+    }
+
     if (stepper_ready)
     {
         ret = rt_thread_init(&g_rtpa_stepper_thread,
@@ -253,6 +282,27 @@ int rtpa_app_init(void)
         }
     }
 
+    ret = rt_thread_init(&g_rtpa_motion_thread,
+                         "rtpa_lnk",
+                         rtpa_motion_thread_entry,
+                         RT_NULL,
+                         g_rtpa_motion_stack,
+                         sizeof(g_rtpa_motion_stack),
+                         RTPA_MOTION_THREAD_PRIORITY,
+                         10);
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("rtpa_app: motion thread init failed %d\n", ret);
+        if (first_error == RT_EOK)
+        {
+            first_error = ret;
+        }
+    }
+    else
+    {
+        motion_ready = RT_TRUE;
+    }
+
     ret = rt_thread_init(&g_rtpa_msh_thread,
                          "rtpa_msh",
                          rtpa_msh_thread_entry,
@@ -293,6 +343,20 @@ int rtpa_app_init(void)
         }
     }
 
+    if (motion_ready)
+    {
+        ret = rt_thread_startup(&g_rtpa_motion_thread);
+        if (ret != RT_EOK)
+        {
+            rt_kprintf("rtpa_app: motion thread startup failed %d\n", ret);
+            if (first_error == RT_EOK)
+            {
+                first_error = ret;
+            }
+            motion_ready = RT_FALSE;
+        }
+    }
+
     ret = rt_thread_startup(&g_rtpa_msh_thread);
     if (ret != RT_EOK)
     {
@@ -301,10 +365,11 @@ int rtpa_app_init(void)
     }
 
     g_rtpa_started = RT_TRUE;
-    rt_kprintf("rtpa_app: started first_error=%d stepper=%u gimbal=%u\n",
+    rt_kprintf("rtpa_app: started first_error=%d stepper=%u gimbal=%u linkage=%u\n",
                first_error,
                stepper_ready ? 1U : 0U,
-               gimbal_ready ? 1U : 0U);
+               gimbal_ready ? 1U : 0U,
+               motion_ready ? 1U : 0U);
 
     return first_error;
 }
