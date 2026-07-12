@@ -1,25 +1,15 @@
-# SDK Overlay
+# RK3588 SDK Overlay
 
-本目录保持完整 RK3588 Generic SDK 的相对路径结构。
-
-复现构建时，将本目录内容覆盖到 SDK 根目录：
+本目录按照完整野火/鲁班猫 RK3588 Generic SDK 的相对路径组织，用于将作品相关源码和配置覆盖回官方 SDK。
 
 ```bash
 cp -a sdk_overlay/. /path/to/Generic_SDK/
 ```
 
-覆盖后，作品 RT-Thread AMP BSP 位于：
+RT-Thread AMP BSP 覆盖后位于：
 
 ```text
 rtos/bsp/rockchip/rk3588-64
 ```
 
-本目录不包含完整 SDK、rootfs、工具链、构建产物或固件镜像。
-
-关键的跨 BSP 覆盖文件也按完整 SDK 相对路径保存，包括：
-
-```text
-rtos/bsp/rockchip/common/drivers/drv_canfd.c
-kernel-6.1/arch/arm64/boot/dts/rockchip/rk3588-lubancat-5-linux-amp.dts
-kernel-6.1/arch/arm64/boot/dts/rockchip/rk3588-lubancat-5io-linux-amp.dts
-```
+跨 BSP 的必要覆盖文件同样保留原路径，包括 CAN 驱动和 Linux AMP 设备树。该目录不包含完整 SDK、rootfs、工具链、构建产物或固件镜像。
