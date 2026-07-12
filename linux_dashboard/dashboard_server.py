@@ -130,6 +130,8 @@ GIMBAL_SAFE_TILT_MIN_DEG = 0.0
 GIMBAL_SAFE_TILT_EPS_DEG = 5.0
 GIMBAL_SAFE_PAN_LIMIT_DEG = 30.0
 GIMBAL_SAFE_PAN_WORKING_LIMIT_DEG = 28.0
+GIMBAL_HIGH_TILT_MIN_DEG = 65.0
+GIMBAL_HIGH_TILT_PAN_LIMIT_DEG = 1.0
 STEPPER_POSITION_WARNING_DEG = float(os.environ.get("RTPA_STEPPER_POSITION_WARNING_DEG", "0.3"))
 HEIGHT_POSITION_WARNING_MM = float(os.environ.get("RTPA_HEIGHT_POSITION_WARNING_MM", "0.1"))
 GIMBAL_POSITION_WARNING_DEG = float(os.environ.get("RTPA_GIMBAL_POSITION_WARNING_DEG", "0.5"))
@@ -3580,8 +3582,8 @@ class RtpaMotionBackend(MotionBackend):
             serial_bus = transport == "serial" or "gimbal" in message.lower()
             if serial_bus:
                 return (
-                    f"{message}；参数错误：目标超出云台安全范围，低位防撞约束要求高度轴 0-20mm 时 "
-                    "Tilt >= 0°，且 Tilt 接近 0° 时 Pan 限制在 ±30°"
+                    f"{message}；参数错误：目标超出云台安全范围。低位要求高度 0-20mm 时 Tilt >= 0°，"
+                    "Tilt 接近 0° 时 Pan 限制在 ±30°；高 Tilt >= 65° 时 Pan 必须保持在中心 ±1°"
                 )
             return f"{message}；参数错误：绝对位置控制前需要先完成回零或设置零点"
         return message
@@ -4050,14 +4052,37 @@ class RtpaMotionBackend(MotionBackend):
         height_trusted = self._height_axis_trusted_for_safety(height_state)
         height_actual = self._actual_axis_value(height_state, targets.height_mm) if height_trusted else 0.0
         height_target = targets.height_mm if requested_axes.get("height") else height_actual
-        if height_target > GIMBAL_SAFE_HEIGHT_MAX_MM:
-            return reasons
-
         pan_state = current_motion.get("pan", {})
         tilt_state = current_motion.get("tilt", {})
         pan_actual = self._actual_axis_value(pan_state, targets.pan_deg)
         tilt_actual = self._actual_axis_value(tilt_state, targets.tilt_deg)
+        pan_trusted = self._gimbal_axis_trusted(pan_state)
         tilt_trusted = self._gimbal_axis_trusted(tilt_state)
+
+        tilt_for_pan = targets.tilt_deg if requested_axes.get("tilt") else tilt_actual
+        pan_for_tilt = targets.pan_deg if requested_axes.get("pan") else pan_actual
+        if requested_axes.get("pan") and tilt_for_pan >= GIMBAL_HIGH_TILT_MIN_DEG:
+            if not tilt_trusted:
+                reasons["pan"] = "高 Tilt 防撞：Tilt 轴离线或故障，禁止 Pan 运动"
+            elif (
+                abs(pan_actual) > GIMBAL_HIGH_TILT_PAN_LIMIT_DEG
+                or abs(targets.pan_deg) > GIMBAL_HIGH_TILT_PAN_LIMIT_DEG
+            ):
+                reasons["pan"] = (
+                    f"高 Tilt 防撞：Tilt >= {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 时 "
+                    f"Pan 必须保持在中心 ±{GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:.0f}°，请先将 Tilt 降到 60°"
+                )
+        if requested_axes.get("tilt") and targets.tilt_deg >= GIMBAL_HIGH_TILT_MIN_DEG:
+            if not pan_trusted:
+                reasons["tilt"] = "高 Tilt 防撞：Pan 轴离线或故障，禁止继续抬升 Tilt"
+            elif abs(pan_for_tilt) > GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:
+                reasons["tilt"] = (
+                    f"高 Tilt 防撞：Tilt 升到 {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 以上前，"
+                    f"请先让 Pan 回到中心 ±{GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:.0f}°"
+                )
+
+        if height_target > GIMBAL_SAFE_HEIGHT_MAX_MM:
+            return reasons
 
         if requested_axes.get("pan") and not tilt_trusted:
             reasons["pan"] = "低位防撞：Tilt 轴离线或故障，禁止云台 Pan 运动"

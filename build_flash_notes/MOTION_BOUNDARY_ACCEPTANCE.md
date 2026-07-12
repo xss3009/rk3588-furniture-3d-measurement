@@ -52,7 +52,7 @@ Stop immediately on contact, visible clearance loss, cable tension, abnormal sou
 
 Real collision clearance and the final 3D envelope require direct visual or measured confirmation. Servo position feedback alone cannot prove that a camera bracket has not contacted the frame.
 
-High-Tilt clearance remains a manually enforced boundary: an operator must limit and visually clear high-Tilt motion. No automatic scan or software interlock currently proves the complete high-Tilt collision envelope.
+High-Tilt clearance now has a conservative RT + Dashboard interlock: at Tilt `>=65 degrees`, Pan must remain within `+/-1 degree` of center. Physical testing at Tilt `69.9 degrees` confirmed that a Pan `+5 degree` request was blocked without movement. This conservative gate does not prove the complete mechanical collision envelope, so an operator must still visually clear high-Tilt poses.
 
 ## HTTP Acceptance Harness
 
@@ -82,7 +82,7 @@ Two status snapshots must show an advancing RT heartbeat. Runtime ABI version/si
 
 The harness checks explicit emergency-stop aliases in `/api/status`, axis faults, `linkage.abort_requested`, and `linkage.fault_flags`. If `/api/status` does not expose a dedicated emergency-stop boolean, armed execution is blocked with `emergency-stop signal missing`. This is an intentional fail-closed limitation; do not weaken the harness to work around a missing safety signal.
 
-This preflight proves only that the status/gate path is visible to the harness. End-to-end GPIO E-stop coverage in software for height, turntable, Pan, and Tilt has not been demonstrated, so the system must not be represented as completely safe.
+This preflight proves only that the status/gate path is visible to the harness. The firmware now routes GPIO E-stop to CAN stop-all and a dedicated gimbal hold frame, but D7 was not physically asserted during this verification run. End-to-end GPIO timing and electrical behavior therefore remain unproven, and the system must not be represented as completely safe.
 
 ### Suites And Order
 

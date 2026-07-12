@@ -66,6 +66,7 @@ int rtpa_fsus_servo_move_abs(rt_uint8_t servo_id,
                              rt_int32_t target_mdeg,
                              rt_uint32_t interval_ms,
                              rt_uint16_t power_mw);
+int rtpa_fsus_servo_estop_hold(rt_uint8_t servo_id, rt_int32_t actual_mdeg);
 int rtpa_fsus_servo_move_abs_velocity(rt_uint8_t servo_id,
                                       rt_int32_t target_mdeg,
                                       rt_uint32_t velocity_dps,

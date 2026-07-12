@@ -567,5 +567,17 @@ class ExecutionGuardTests(unittest.TestCase):
         self.assertEqual(client.stop_count, 1)
 
 
+class MotionSmokeScriptStaticTest(unittest.TestCase):
+    def test_scan4_ignores_stale_terminal_capture_state_during_start_grace(self):
+        script = (Path(__file__).parents[1] / "tools" / "motion_smoke_test.ps1").read_text(encoding="utf-8")
+
+        self.assertIn("$sawFreshStart", script)
+        self.assertIn("$terminalBelongsToScan", script)
+        self.assertIn("$linkageComplete", script)
+        self.assertIn("$linkage.capture_ready_seq -eq 4", script)
+        self.assertIn("$linkage.capture_done_seq -eq 4", script)
+        self.assertIn("$linkage.fault_flags -eq 0", script)
+
+
 if __name__ == "__main__":
     unittest.main()

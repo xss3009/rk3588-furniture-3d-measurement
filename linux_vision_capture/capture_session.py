@@ -25,6 +25,14 @@ TURNTABLE_RELATIVE_LIMIT_DEG = (-90.0, 90.0)
 DEFAULT_LINKAGE_CAPTURE_TIMEOUT_S = 120.0
 DEFAULT_LINKAGE_COMPLETION_TIMEOUT_S = 10.0
 LINKAGE_COMPLETION_POLL_S = 0.05
+CAPTURE_OPEN_RETRY_LIMIT = 3
+CAPTURE_OPEN_RETRY_DELAY_S = 2.0
+CAPTURE_OPEN_RETRY_MARKERS = (
+    "failed to send a usb control request",
+    "could not open",
+    "no devices found",
+    "deviceopen",
+)
 
 RTPA_LINKAGE_TASK_NONE = 0
 RTPA_LINKAGE_TASK_SCAN4 = 1
@@ -80,7 +88,6 @@ def _format_linkage_failure(token: Any, default: str) -> str:
     linkage = token.get("linkage")
     if not isinstance(linkage, dict):
         return message
-
     ready_seq = int(linkage.get("capture_ready_seq", token.get("capture_ready_seq", 0)) or 0)
     done_seq = int(linkage.get("capture_done_seq", token.get("capture_done_seq", 0)) or 0)
     task_state = linkage.get("task_state", token.get("task_state", ""))
@@ -93,6 +100,11 @@ def _format_linkage_failure(token: Any, default: str) -> str:
         f"{message}: ready_seq={ready_seq} done_seq={done_seq}"
         f" task_state={task_state} capture_index={capture_index} angle_deg={angle_deg}"
     )
+
+
+def _is_transient_capture_open_error(detail: str) -> bool:
+    normalized = detail.lower()
+    return any(marker in normalized for marker in CAPTURE_OPEN_RETRY_MARKERS)
 
 
 def timestamp_id() -> str:
@@ -424,25 +436,55 @@ class FourAngleCaptureService:
             str(ply_path),
             "--json",
         ]
-        completed = subprocess.run(
-            command,
-            cwd=str(self.xtion_dir),
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30.0,
-        )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()
-            raise RuntimeError(detail or f"Xtion capture subprocess failed: {completed.returncode}")
+        outputs = (rgb_path, depth_path, depth_raw_path, ply_path)
+        completed = None
+        for attempt in range(1, CAPTURE_OPEN_RETRY_LIMIT + 1):
+            for output in outputs:
+                try:
+                    output.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise RuntimeError(f"cannot remove stale capture output {output}: {exc}") from exc
+
+            timed_out = False
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=str(self.xtion_dir),
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30.0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                completed = None
+                timed_out = True
+                detail = f"Xtion capture subprocess timed out after {exc.timeout:g}s"
+            else:
+                stderr = str(completed.stderr or "").strip()
+                stdout = str(completed.stdout or "").strip()
+                detail = "\n".join(part for part in (stderr, stdout) if part)
+                if completed.returncode == 0:
+                    break
+
+            retryable = timed_out or _is_transient_capture_open_error(detail)
+            if attempt >= CAPTURE_OPEN_RETRY_LIMIT or not retryable:
+                result = "timeout" if timed_out else str(completed.returncode)
+                raise RuntimeError(detail or f"Xtion capture subprocess failed: {result}")
+            self.sleep_func(CAPTURE_OPEN_RETRY_DELAY_S * attempt)
+
+        if completed is None:
+            raise RuntimeError("Xtion capture subprocess was not started")
         try:
             stats = json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Xtion capture subprocess returned invalid JSON: {exc}") from exc
         if not isinstance(stats, dict):
             raise RuntimeError("Xtion capture subprocess returned non-object JSON")
-        for output in (rgb_path, depth_path, depth_raw_path, ply_path):
+        points = stats.get("points")
+        if isinstance(points, bool) or not isinstance(points, (int, float)) or points <= 0:
+            raise RuntimeError(f"Xtion capture subprocess returned zero points: {points!r}")
+        for output in outputs:
             if not output.is_file() or output.stat().st_size <= 0:
                 raise RuntimeError(f"Xtion capture subprocess did not create output: {output}")
         return stats

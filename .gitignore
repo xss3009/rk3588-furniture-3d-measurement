@@ -19,8 +19,6 @@ dashboard_static_under_test/
 board_dashboard_current/
 
 *.log
-!firmware_rtthread_amp/tools/testdata/*.log
-!sdk_overlay/rtos/bsp/rockchip/rk3588-64/tools/testdata/*.log
 __pycache__/
 tests/acceptance_logs/
 *.py[cod]

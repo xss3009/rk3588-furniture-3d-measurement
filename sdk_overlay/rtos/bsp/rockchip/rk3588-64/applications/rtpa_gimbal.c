@@ -32,7 +32,10 @@
 #define RTPA_GIMBAL_SAFE_TILT_MIN_MDEG  0
 #define RTPA_GIMBAL_SAFE_TILT_EPS_MDEG  5000
 #define RTPA_GIMBAL_SAFE_TILT_FEEDBACK_MDEG 1000
+#define RTPA_GIMBAL_SAFE_TILT_HOLD_MDEG 300
 #define RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG 30000
+#define RTPA_GIMBAL_HIGH_TILT_MDEG 65000
+#define RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG 1000
 #define RTPA_GIMBAL_MOVE_MIN_MS         1500U
 #define RTPA_GIMBAL_MOVE_PAD_MS         2500U
 #define RTPA_GIMBAL_MOVE_MAX_MS         30000U
@@ -328,6 +331,45 @@ static rt_uint32_t rtpa_gimbal_guard_target_locked(rt_uint32_t axis_id,
                            (int)actual_linear_um);
                 return RTPA_GIMBAL_RESULT_BAD_PARAM;
             }
+        }
+    }
+
+    if (axis_id == RTPA_GIMBAL_AXIS_PAN)
+    {
+        if (!rtpa_gimbal_axis_trusted_locked(RTPA_GIMBAL_AXIS_TILT))
+        {
+            rt_kprintf("gimbal safety reject: pan blocked because tilt axis is not trusted\n");
+            return RTPA_GIMBAL_RESULT_BAD_PARAM;
+        }
+        peer_mdeg = rtpa_gimbal_projected_peer_mdeg_locked(RTPA_GIMBAL_AXIS_TILT);
+        if ((peer_mdeg >= RTPA_GIMBAL_HIGH_TILT_MDEG) &&
+            ((rtpa_gimbal_abs32(g_axes[RTPA_GIMBAL_AXIS_PAN].actual_mdeg) >
+              RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG) ||
+             (rtpa_gimbal_abs32(target_mdeg) >
+              RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG)))
+        {
+            rt_kprintf("gimbal safety reject: high-tilt pan target=%d actual=%d tilt=%d\n",
+                       (int)target_mdeg,
+                       (int)g_axes[RTPA_GIMBAL_AXIS_PAN].actual_mdeg,
+                       (int)peer_mdeg);
+            return RTPA_GIMBAL_RESULT_BAD_PARAM;
+        }
+    }
+    else if ((axis_id == RTPA_GIMBAL_AXIS_TILT) &&
+             (target_mdeg >= RTPA_GIMBAL_HIGH_TILT_MDEG))
+    {
+        if (!rtpa_gimbal_axis_trusted_locked(RTPA_GIMBAL_AXIS_PAN))
+        {
+            rt_kprintf("gimbal safety reject: high tilt blocked because pan axis is not trusted\n");
+            return RTPA_GIMBAL_RESULT_BAD_PARAM;
+        }
+        peer_mdeg = rtpa_gimbal_projected_peer_mdeg_locked(RTPA_GIMBAL_AXIS_PAN);
+        if (rtpa_gimbal_abs32(peer_mdeg) > RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG)
+        {
+            rt_kprintf("gimbal safety reject: high tilt target=%d pan=%d\n",
+                       (int)target_mdeg,
+                       (int)peer_mdeg);
+            return RTPA_GIMBAL_RESULT_BAD_PARAM;
         }
     }
 
@@ -773,6 +815,15 @@ static rt_uint32_t rtpa_gimbal_issue_target_locked(rt_uint32_t axis_id,
         }
     }
 
+    if ((axis_id == RTPA_GIMBAL_AXIS_TILT) &&
+        rtpa_gimbal_low_height_envelope_locked(RT_NULL) &&
+        (axis->target_mdeg >= RTPA_GIMBAL_SAFE_TILT_MIN_MDEG) &&
+        (axis->target_mdeg <= RTPA_GIMBAL_TOL_MDEG) &&
+        (hardware_target_mdeg < RTPA_GIMBAL_SAFE_TILT_HOLD_MDEG))
+    {
+        hardware_target_mdeg = RTPA_GIMBAL_SAFE_TILT_HOLD_MDEG;
+    }
+
     ret = (int)rtpa_gimbal_guard_target_locked(axis_id, hardware_target_mdeg);
     if (ret != (int)RTPA_GIMBAL_RESULT_OK)
     {
@@ -941,6 +992,25 @@ static rt_uint32_t rtpa_gimbal_stop_locked(rt_uint32_t axis_id)
     }
 
     axis = &g_axes[axis_id];
+    if (rtpa_fsus_servo_estop_active())
+    {
+        ret = rtpa_fsus_servo_estop_hold(axis->servo_id, axis->actual_mdeg);
+        axis->target_mdeg = axis->actual_mdeg;
+        axis->target_valid = RT_TRUE;
+        axis->hold_authorized = RT_FALSE;
+        axis->moving = RT_FALSE;
+        axis->settle_ok_count = 0U;
+        axis->settle_retry_count = 0U;
+        rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_TARGET_PENDING, RT_FALSE);
+        rtpa_gimbal_set_fault_locked(axis,
+                                     RTPA_GIMBAL_RESULT_ESTOP,
+                                     RTPA_GIMBAL_RESULT_ESTOP,
+                                     RT_TRUE,
+                                     RT_FALSE);
+        rtpa_gimbal_set_flag_locked(axis, RTPA_GIMBAL_AXIS_FLAG_ESTOP, RT_TRUE);
+        return (ret == RT_EOK) ? RTPA_GIMBAL_RESULT_OK : RTPA_GIMBAL_RESULT_HW_ERROR;
+    }
+
     ret = rtpa_gimbal_query_axis_locked(axis_id, RT_TRUE);
     if (ret != RT_EOK)
     {

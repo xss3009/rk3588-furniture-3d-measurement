@@ -181,9 +181,9 @@ EOF
 
     SMOKE_LOG="$SMOKE_DIR/rtpa_mks_can_smoke_dry_run.log"
     if [ "$MOVE_TEST" -eq 1 ]; then
-        cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_motion_good.log" "$SMOKE_LOG"
+        cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_motion_good.txt" "$SMOKE_LOG"
     else
-        cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_good.log" "$SMOKE_LOG"
+        cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_good.txt" "$SMOKE_LOG"
     fi
     if [ -n "$CALIBRATION_JSON_RUN" ]; then
         {
@@ -191,7 +191,7 @@ EOF
             echo "calibration_json_loaded=1"
         } >> "$SMOKE_LOG"
     fi
-    cp "$SCRIPT_DIR/testdata/rtpa_can_capture_good.log" "$CAN_LOG"
+    cp "$SCRIPT_DIR/testdata/rtpa_can_capture_good.txt" "$CAN_LOG"
 
     SMOKE_REPORT_ARGS=()
     if [ "$MOVE_TEST" -eq 1 ]; then

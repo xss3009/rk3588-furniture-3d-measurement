@@ -170,9 +170,10 @@ static int fsus_serial_out_locked(const rt_uint8_t *data,
     return RT_EOK;
 }
 
-static int fsus_send_frame_locked(rt_uint8_t cmd,
-                                  const rt_uint8_t *payload,
-                                  rt_uint8_t payload_len)
+static int fsus_send_frame_locked_ex(rt_uint8_t cmd,
+                                     const rt_uint8_t *payload,
+                                     rt_uint8_t payload_len,
+                                     rt_bool_t allow_during_estop)
 {
     rt_uint8_t frame[RTPA_FSUS_FRAME_MAX];
     rt_uint8_t checksum;
@@ -182,7 +183,7 @@ static int fsus_send_frame_locked(rt_uint8_t cmd,
         return -RT_EINVAL;
     }
 
-    if (fsus_estop_locked())
+    if (fsus_estop_locked() && !allow_during_estop)
     {
         return -RT_EBUSY;
     }
@@ -214,6 +215,13 @@ static int fsus_send_frame_locked(rt_uint8_t cmd,
     }
     fsus_set_rx_locked();
     return RT_EOK;
+}
+
+static int fsus_send_frame_locked(rt_uint8_t cmd,
+                                  const rt_uint8_t *payload,
+                                  rt_uint8_t payload_len)
+{
+    return fsus_send_frame_locked_ex(cmd, payload, payload_len, RT_FALSE);
 }
 
 static int fsus_recv_frame_locked(struct rtpa_fsus_frame *frame, rt_uint32_t timeout_ms)
@@ -494,10 +502,11 @@ static int fsus_query_angle_mturn(rt_uint8_t servo_id, rt_int32_t *angle_mdeg)
     return (ret == RT_EOK) ? -RT_ERROR : ret;
 }
 
-static int fsus_move_angle(rt_uint8_t servo_id,
-                           rt_int32_t target_mdeg,
-                           rt_uint32_t interval_ms,
-                           rt_uint16_t power_mw)
+static int fsus_move_angle_ex(rt_uint8_t servo_id,
+                              rt_int32_t target_mdeg,
+                              rt_uint32_t interval_ms,
+                              rt_uint16_t power_mw,
+                              rt_bool_t allow_during_estop)
 {
     rt_uint8_t payload[7];
     rt_int16_t ddeg = fsus_mdeg_to_ddeg16(target_mdeg);
@@ -511,11 +520,22 @@ static int fsus_move_angle(rt_uint8_t servo_id,
     payload[5] = (rt_uint8_t)(power_mw & 0xffU);
     payload[6] = (rt_uint8_t)(power_mw >> 8);
 
-    return fsus_exchange_locked(FSUS_CMD_SET_ANGLE,
-                                payload,
-                                sizeof(payload),
-                                RT_NULL,
-                                0U);
+    return fsus_send_frame_locked_ex(FSUS_CMD_SET_ANGLE,
+                                     payload,
+                                     sizeof(payload),
+                                     allow_during_estop);
+}
+
+static int fsus_move_angle(rt_uint8_t servo_id,
+                           rt_int32_t target_mdeg,
+                           rt_uint32_t interval_ms,
+                           rt_uint16_t power_mw)
+{
+    return fsus_move_angle_ex(servo_id,
+                              target_mdeg,
+                              interval_ms,
+                              power_mw,
+                              RT_FALSE);
 }
 
 static int fsus_move_angle_velocity(rt_uint8_t servo_id,
@@ -879,6 +899,17 @@ int rtpa_fsus_servo_move_abs(rt_uint8_t servo_id,
     (void)rtpa_fsus_servo_init();
     fsus_lock();
     ret = fsus_move_angle(servo_id, target_mdeg, interval_ms, power_mw);
+    fsus_unlock();
+    return ret;
+}
+
+int rtpa_fsus_servo_estop_hold(rt_uint8_t servo_id, rt_int32_t actual_mdeg)
+{
+    int ret;
+
+    (void)rtpa_fsus_servo_init();
+    fsus_lock();
+    ret = fsus_move_angle_ex(servo_id, actual_mdeg, 0U, 0U, RT_TRUE);
     fsus_unlock();
     return ret;
 }

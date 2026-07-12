@@ -741,6 +741,8 @@ function Invoke-Scan4Command {
     $ready = Wait-ReadyForCommand
     $beforeStatus = $ready.status
     $beforeActual = Get-Scan4ActualObject $beforeStatus
+    $beforeCapture = New-CaptureSummary $beforeStatus
+    $beforeCaptureSessionDir = [string]$beforeCapture.session_dir
 
     if (-not $ready.ok) {
         $script:HadFailure = $true
@@ -767,16 +769,41 @@ function Invoke-Scan4Command {
     }
 
     $lastStatus = $null
+    $sawFreshStart = $false
+    $activeSessionDir = ""
     while ($watch.ElapsedMilliseconds -le $script:Scan4TimeoutMs) {
         $lastStatus = Invoke-Status
         $capture = New-CaptureSummary $lastStatus
+        $linkage = New-LinkageSummary $lastStatus
         $state = ([string]$capture.state).Trim().ToLowerInvariant()
         $busy = (Test-CaptureBusy $lastStatus) -or (Test-LinkageBusy $lastStatus)
-        if ($state -in @("complete", "completed", "done", "ready", "captured")) {
+        $captureSessionDir = [string]$capture.session_dir
+        $sessionChanged = (
+            ($captureSessionDir -ne "") -and
+            ($captureSessionDir -ne $beforeCaptureSessionDir)
+        )
+        if ($sessionChanged -or (($state -in @("running", "busy", "working", "accepted")) -and $busy)) {
+            $sawFreshStart = $true
+            if ($sessionChanged) { $activeSessionDir = $captureSessionDir }
+        }
+        $terminalBelongsToScan = (
+            $sawFreshStart -and
+            $sessionChanged -and
+            (($activeSessionDir -eq "") -or ($captureSessionDir -eq $activeSessionDir))
+        )
+        $linkageComplete = (
+            (-not $busy) -and
+            ([int]$linkage.task_state -eq 8) -and
+            ([int]$linkage.capture_index -eq 4) -and
+            ([int]$linkage.capture_ready_seq -eq 4) -and
+            ([int]$linkage.capture_done_seq -eq 4) -and
+            ([int]$linkage.fault_flags -eq 0)
+        )
+        if ($terminalBelongsToScan -and $linkageComplete -and ($state -in @("complete", "completed", "done", "ready", "captured"))) {
             Write-JsonLine (New-AxisRecord "scan4" "scan-4" $beforeActual (Get-Scan4TargetObject $lastStatus) (Get-Scan4ActualObject $lastStatus) "" $watch.ElapsedMilliseconds $true $lastStatus "" $response)
             return
         }
-        if ((-not $busy) -and ($state -in @("error", "failed", "failure", "unavailable"))) {
+        if ($terminalBelongsToScan -and (-not $busy) -and ($state -in @("error", "failed", "failure", "unavailable"))) {
             $failure = Get-Scan4FailureText $lastStatus $response
             $script:HadFailure = $true
             Write-JsonLine (New-AxisRecord "scan4" "scan-4" $beforeActual (Get-Scan4TargetObject $lastStatus) (Get-Scan4ActualObject $lastStatus) $failure $watch.ElapsedMilliseconds $false $lastStatus "" $response)

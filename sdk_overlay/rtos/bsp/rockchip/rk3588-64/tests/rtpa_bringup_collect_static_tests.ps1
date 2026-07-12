@@ -80,7 +80,7 @@ Assert-Contains $script 'not the RT-owned rk_can1 device' 'Evidence collector us
 Assert-Contains $script 'candump' 'Evidence collector must capture CAN frames.'
 Assert-Contains $script 'rtpa_mks_can_smoke_test\.sh' 'Evidence collector must run the smoke test.'
 Assert-Contains $script 'rtpa_mks_can_analyze_log\.py' 'Evidence collector must analyze smoke logs.'
-Assert-Contains $script 'rtpa_mks_can_smoke_motion_good\.log' 'Evidence collector dry-run must use a motion fixture when --move-test is enabled.'
+Assert-Contains $script 'rtpa_mks_can_smoke_motion_good\.txt' 'Evidence collector dry-run must use a motion fixture when --move-test is enabled.'
 Assert-Contains $script 'SMOKE_REPORT_ARGS' 'Evidence collector must pass motion requirements into the smoke analyzer.'
 Assert-Contains $script 'rtpa_can_capture_report\.py' 'Evidence collector must analyze CAN captures.'
 Assert-Contains $script '--require-motion' 'Evidence collector must require motion frames when --move-test is enabled.'

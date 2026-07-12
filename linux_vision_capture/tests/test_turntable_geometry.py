@@ -13,6 +13,7 @@ from turntable_scan import (
     crop_cylindrical_roi,
     crop_circular_platform,
     inverse_turntable_rotation,
+    main,
     process_capture,
     process_capture_geometry,
     rotate_points_about_axis,
@@ -20,6 +21,41 @@ from turntable_scan import (
 
 
 class TurntableGeometryTests(unittest.TestCase):
+    def test_main_reports_empty_roi_before_open3d_reduction(self):
+        outside = np.array([[1000.0, 1000.0, 1000.0]], dtype=float)
+
+        with mock.patch("turntable_scan.read_points", return_value=(outside, None)):
+            with self.assertRaisesRegex(ValueError, "ROI kept zero points"):
+                main(
+                    [
+                        "--capture",
+                        "0=capture.ply",
+                        "--axis-point-mm",
+                        "0,0,0",
+                        "--axis-direction",
+                        "0,1,0",
+                        "--radius-mm",
+                        "125",
+                        "--min-height-mm",
+                        "2",
+                        "--max-height-mm",
+                        "400",
+                    ]
+                )
+
+    def test_main_rejects_failed_ply_write(self):
+        point = np.array([[0.0, 10.0, 0.0]], dtype=float)
+        fake_open3d = mock.Mock()
+        fake_open3d.io.write_point_cloud.return_value = False
+
+        with mock.patch("turntable_scan.read_points", return_value=(point, None)), mock.patch(
+            "turntable_scan.process_capture_geometry", return_value=point
+        ), mock.patch("turntable_scan.filter_cloud", return_value=point), mock.patch(
+            "turntable_scan.make_point_cloud", return_value=object()
+        ), mock.patch("turntable_scan._load_open3d", return_value=fake_open3d):
+            with self.assertRaisesRegex(OSError, "failed to write merged point cloud"):
+                main(["--capture", "0=capture.ply", "--output", "merged.ply"])
+
     def test_cli_accepts_arbitrary_axis_vectors(self):
         args = build_arg_parser().parse_args(
             [

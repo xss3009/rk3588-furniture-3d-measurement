@@ -34,6 +34,14 @@ Require-Text $motion 'RTPA_LINKAGE_SAFETY_AXIS_FAULT[\s\S]*rtpa_motion_fault\(RT
     'Linkage safety axis faults must enter FAULT instead of staying forever in SAFETY_CORRECT.'
 Require-Text $motion 'RTPA_LINKAGE_STATE_CAPTURE_READY:[\s\S]*pose->moving_flags[\s\S]*pose->fault_flags[\s\S]*rtpa_motion_pose_within_target[\s\S]*g_rtpa_motion_task_state\s*=\s*RTPA_LINKAGE_STATE_WAIT_STABLE[\s\S]*g_rtpa_motion_capture_ready_seq\+\+' `
     'CAPTURE_READY must re-check motion/fault/tolerance and fall back to WAIT_STABLE before publishing capture_ready_seq.'
+Require-Text $motion 'static\s+void\s+rtpa_motion_fault\([\s\S]{0,300}rtpa_motion_stop_all\(\)[\s\S]{0,300}RTPA_LINKAGE_STATE_FAULT' `
+    'Every linkage FAULT transition must stop all stepper and gimbal axes before publishing FAULT.'
+Require-Text $motion 'void\s+rtpa_motion_poll\(void\)[\s\S]*rtpa_fsus_servo_estop_active\(\)[\s\S]{0,500}rtpa_motion_stop_all\(\)' `
+    'The linkage supervisor must apply the GPIO emergency stop to CAN steppers as well as the serial gimbal.'
+Require-Text $motion 'rtpa_motion_external_motion_allowed\(void\)[\s\S]{0,400}!g_rtpa_motion_estop_latched' `
+    'External movement must remain blocked while the GPIO emergency stop is latched.'
+Require-Text $motion 'RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE:[\s\S]{0,500}pose->fault_flags[\s\S]{0,300}rtpa_motion_fault\(RTPA_LINKAGE_RESULT_HW_ERROR\)' `
+    'scan4 must stop immediately on an axis fault while waiting for capture_done.'
 Require-Text $motionHeader 'rtpa_motion_external_motion_allowed' `
     'The RT linkage supervisor must expose one ownership gate for all external motion entry points.'
 Require-Text $motionHeader 'rtpa_motion_internal_action_begin[\s\S]*rtpa_motion_internal_action_end' `

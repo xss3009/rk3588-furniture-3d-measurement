@@ -242,6 +242,11 @@ def process_capture_geometry(
         min_height_mm=min_height_mm,
         max_height_mm=max_height_mm,
     )
+    if len(cropped) == 0:
+        raise ValueError(
+            "turntable ROI kept zero points; verify axis direction, axis point, "
+            "camera pose, and height limits"
+        )
     rotated = rotate_points_about_axis(
         cropped,
         angle_deg=-float(angle_deg),
@@ -354,9 +359,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         neighbors=args.neighbors,
         std_ratio=args.std_ratio,
     )
+    if len(merged) == 0:
+        raise ValueError("turntable merge kept zero points after filtering")
     pcd = make_point_cloud(merged)
     o3d = _load_open3d()
-    o3d.io.write_point_cloud(str(args.output), pcd)
+    if not o3d.io.write_point_cloud(str(args.output), pcd):
+        raise OSError(f"failed to write merged point cloud: {args.output}")
 
     mins = merged.min(axis=0)
     maxs = merged.max(axis=0)

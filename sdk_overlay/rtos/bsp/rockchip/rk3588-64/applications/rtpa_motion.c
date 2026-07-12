@@ -8,6 +8,7 @@
 #include <rtthread.h>
 
 #include "rtpa_gimbal.h"
+#include "rtpa_fsus_servo.h"
 #include "rtpa_mks_servo_can.h"
 #include "rtpa_motion.h"
 #include "rtpa_shm.h"
@@ -53,6 +54,7 @@ static const rt_int32_t g_rtpa_motion_scan4_angles_mdeg[4] =
 };
 
 static rt_uint32_t g_rtpa_motion_last_seq;
+static rt_bool_t g_rtpa_motion_estop_latched = RT_FALSE;
 static rt_uint32_t g_rtpa_motion_task_type = RTPA_LINKAGE_TASK_NONE;
 static rt_uint32_t g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_IDLE;
 static rt_uint32_t g_rtpa_motion_capture_index;
@@ -125,9 +127,10 @@ rt_bool_t rtpa_motion_external_motion_allowed(void)
     rt_bool_t allowed;
 
     level = rt_hw_interrupt_disable();
-    allowed = !rtpa_motion_state_busy(g_rtpa_motion_task_state) ||
-              ((g_rtpa_motion_internal_depth != 0U) &&
-               (g_rtpa_motion_internal_thread == rt_thread_self()));
+    allowed = !g_rtpa_motion_estop_latched &&
+              (!rtpa_motion_state_busy(g_rtpa_motion_task_state) ||
+               ((g_rtpa_motion_internal_depth != 0U) &&
+                (g_rtpa_motion_internal_thread == rt_thread_self())));
     rt_hw_interrupt_enable(level);
     return allowed;
 }
@@ -378,9 +381,11 @@ static rt_uint32_t rtpa_motion_low_height_safety_correct(const struct rtpa_motio
 
 static void rtpa_motion_fault(rt_uint32_t error)
 {
+    rtpa_motion_stop_all();
     g_rtpa_motion_last_result = error;
     g_rtpa_motion_last_error = error;
     g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_FAULT;
+    g_rtpa_motion_task_type = RTPA_LINKAGE_TASK_NONE;
     g_rtpa_motion_deadline_tick = 0;
 }
 
@@ -573,7 +578,11 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
         g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE;
         break;
     case RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE:
-        if (g_rtpa_motion_capture_done_seq == g_rtpa_motion_capture_ready_seq)
+        if (pose->fault_flags != 0U)
+        {
+            rtpa_motion_fault(RTPA_LINKAGE_RESULT_HW_ERROR);
+        }
+        else if (g_rtpa_motion_capture_done_seq == g_rtpa_motion_capture_ready_seq)
         {
             g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_NEXT_STEP;
         }
@@ -681,6 +690,7 @@ int rtpa_motion_init(void)
     struct rtpa_linkage_block *block = rtpa_linkage_block();
 
     g_rtpa_motion_last_seq = 0U;
+    g_rtpa_motion_estop_latched = RT_FALSE;
     g_rtpa_motion_task_type = RTPA_LINKAGE_TASK_NONE;
     g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_IDLE;
     g_rtpa_motion_capture_index = 0U;
@@ -719,6 +729,25 @@ void rtpa_motion_poll(void)
     {
         return;
     }
+
+    if (rtpa_fsus_servo_estop_active())
+    {
+        if (!g_rtpa_motion_estop_latched)
+        {
+            g_rtpa_motion_estop_latched = RT_TRUE;
+            rtpa_motion_stop_all();
+        }
+        g_rtpa_motion_abort_requested = RT_TRUE;
+        g_rtpa_motion_task_type = RTPA_LINKAGE_TASK_NONE;
+        g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_ABORTED;
+        g_rtpa_motion_last_result = RTPA_LINKAGE_RESULT_ABORTED;
+        g_rtpa_motion_last_error = RTPA_LINKAGE_RESULT_ABORTED;
+        g_rtpa_motion_block_reason = RTPA_LINKAGE_SAFETY_AXIS_FAULT;
+        rtpa_motion_read_pose(&pose);
+        rtpa_motion_publish(block, &pose);
+        return;
+    }
+    g_rtpa_motion_estop_latched = RT_FALSE;
 
     block->heartbeat++;
     seq = block->cmd.seq;

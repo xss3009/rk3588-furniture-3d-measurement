@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -199,6 +200,181 @@ class CaptureSessionTests(unittest.TestCase):
             self.assertIn("xtion_pointcloud_capture.py", command[1])
             self.assertIn("--json", command)
             self.assertEqual(run.call_args.kwargs["timeout"], 30.0)
+
+    def test_production_capture_retries_transient_openni_usb_open_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            service = FourAngleCaptureService(
+                xtion_dir=root,
+                motion_backend=FakeMotionBackend(),
+                sleep_func=sleeps.append,
+            )
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+            attempts = 0
+
+            def run_capture(command, **kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    outputs["rgb_path"].write_bytes(b"partial")
+                    return SimpleNamespace(
+                        returncode=1,
+                        stdout="",
+                        stderr="OpenNIError: Failed to send a USB control request!",
+                    )
+                self.assertFalse(outputs["rgb_path"].exists())
+                for path in outputs.values():
+                    path.write_bytes(b"capture")
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"points": 456}), stderr="")
+
+            with mock.patch("capture_session.subprocess.run", side_effect=run_capture) as run:
+                stats = service._capture_current_pose(angle_deg=0.0, **outputs)
+
+            self.assertEqual(stats["points"], 456)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(sleeps, [2.0])
+
+    def test_production_capture_does_not_retry_non_transient_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            service = FourAngleCaptureService(
+                xtion_dir=root,
+                motion_backend=FakeMotionBackend(),
+                sleep_func=sleeps.append,
+            )
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+            completed = SimpleNamespace(returncode=2, stdout="", stderr="invalid calibration")
+
+            with mock.patch("capture_session.subprocess.run", return_value=completed) as run:
+                with self.assertRaisesRegex(RuntimeError, "invalid calibration"):
+                    service._capture_current_pose(angle_deg=0.0, **outputs)
+
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_production_capture_retries_timeout_and_removes_partial_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            service = FourAngleCaptureService(
+                xtion_dir=root,
+                motion_backend=FakeMotionBackend(),
+                sleep_func=sleeps.append,
+            )
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+            attempts = 0
+
+            def run_capture(command, **kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    outputs["rgb_path"].write_bytes(b"partial")
+                    raise subprocess.TimeoutExpired(command, 30.0)
+                self.assertFalse(outputs["rgb_path"].exists())
+                for path in outputs.values():
+                    path.write_bytes(b"capture")
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"points": 321}), stderr="")
+
+            with mock.patch("capture_session.subprocess.run", side_effect=run_capture) as run:
+                stats = service._capture_current_pose(angle_deg=0.0, **outputs)
+
+            self.assertEqual(stats["points"], 321)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(sleeps, [2.0])
+
+    def test_production_capture_checks_stdout_and_stderr_for_transient_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = FourAngleCaptureService(xtion_dir=root, motion_backend=FakeMotionBackend(), sleep_func=lambda _: None)
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+            success = SimpleNamespace(returncode=0, stdout=json.dumps({"points": 123}), stderr="")
+
+            def finish_capture(*_args, **_kwargs):
+                for path in outputs.values():
+                    path.write_bytes(b"capture")
+                return success
+
+            first = SimpleNamespace(
+                returncode=1,
+                stdout="OpenNIError: Failed to send a USB control request!",
+                stderr="capture helper warning",
+            )
+            attempts = 0
+
+            def run_capture(*args, **kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    return first
+                return finish_capture(*args, **kwargs)
+
+            with mock.patch("capture_session.subprocess.run", side_effect=run_capture) as run:
+                stats = service._capture_current_pose(angle_deg=0.0, **outputs)
+
+            self.assertEqual(stats["points"], 123)
+            self.assertEqual(run.call_count, 2)
+
+    def test_production_capture_fails_closed_when_stale_output_cannot_be_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = FourAngleCaptureService(xtion_dir=root, motion_backend=FakeMotionBackend())
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+            outputs["rgb_path"].write_bytes(b"stale")
+
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")), mock.patch(
+                "capture_session.subprocess.run"
+            ) as run:
+                with self.assertRaisesRegex(RuntimeError, "cannot remove stale capture output"):
+                    service._capture_current_pose(angle_deg=0.0, **outputs)
+
+            run.assert_not_called()
+
+    def test_production_capture_rejects_zero_point_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = FourAngleCaptureService(xtion_dir=root, motion_backend=FakeMotionBackend())
+            outputs = {
+                "rgb_path": root / "rgb.png",
+                "depth_path": root / "depth.png",
+                "depth_raw_path": root / "depth.tiff",
+                "ply_path": root / "capture.ply",
+            }
+
+            def run_capture(*_args, **_kwargs):
+                for path in outputs.values():
+                    path.write_bytes(b"capture")
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"points": 0}), stderr="")
+
+            with mock.patch("capture_session.subprocess.run", side_effect=run_capture):
+                with self.assertRaisesRegex(RuntimeError, "zero points"):
+                    service._capture_current_pose(angle_deg=0.0, **outputs)
 
     def test_production_merge_fails_closed_when_turntable_roi_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

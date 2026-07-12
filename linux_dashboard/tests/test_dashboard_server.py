@@ -2330,6 +2330,70 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(backend._inflight_store()["pan"]["target"], 28.0)
         self.assertIn("低位防撞", result["warnings"][0])
 
+    def test_rtpa_backend_blocks_pan_motion_at_high_tilt(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=100.0, pan_deg=0.0, tilt_deg=70.0)
+        backend._gimbal_serial = None
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        calls: list[tuple[int, int]] = []
+
+        class FakeMotor:
+            def gimbal_move_abs_mdeg(self, axis, target, flags, velocity, power, timeout):
+                calls.append((axis, target))
+
+        backend._motor = FakeMotor()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": 100.0, "fault": False, "zero_valid": True},
+                "pan": {"actual": 0.0, "enabled": True, "fault": False},
+                "tilt": {"actual": 70.0, "enabled": True, "fault": False},
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"pan": 5.0})
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("高 Tilt", result["results"]["pan"]["error"])
+
+    def test_rtpa_backend_blocks_high_tilt_until_pan_is_centered(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=100.0, pan_deg=5.0, tilt_deg=60.0)
+        backend._gimbal_serial = None
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        calls: list[tuple[int, int]] = []
+
+        class FakeMotor:
+            def gimbal_move_abs_mdeg(self, axis, target, flags, velocity, power, timeout):
+                calls.append((axis, target))
+
+        backend._motor = FakeMotor()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "fault": False},
+                "height": {"actual": 100.0, "fault": False, "zero_valid": True},
+                "pan": {"actual": 5.0, "enabled": True, "fault": False},
+                "tilt": {"actual": 60.0, "enabled": True, "fault": False},
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"tilt": 70.0})
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("Pan 回到中心", result["results"]["tilt"]["error"])
+
     def test_rtpa_pan_pending_command_is_not_dispatched_twice(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
@@ -4634,13 +4698,18 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
         wrapper_start = source.index("int rtpa_fsus_servo_move_abs(")
         wrapper_end = source.index("int rtpa_fsus_servo_move_abs_velocity(", wrapper_start)
         wrapper = source[wrapper_start:wrapper_end]
-        single_turn_start = source.index("static int fsus_move_angle(")
-        single_turn_end = source.index("static int fsus_move_angle_velocity(", single_turn_start)
+        single_turn_start = source.index("static int fsus_move_angle_ex(")
+        single_turn_end = source.index("static int fsus_move_angle(", single_turn_start)
         single_turn = source[single_turn_start:single_turn_end]
+        normal_start = single_turn_end
+        normal_end = source.index("static int fsus_move_angle_velocity(", normal_start)
+        normal = source[normal_start:normal_end]
 
         self.assertIn("ret = fsus_move_angle(servo_id, target_mdeg, interval_ms, power_mw);", wrapper)
         self.assertIn("FSUS_CMD_SET_ANGLE", single_turn)
         self.assertIn("rt_uint8_t payload[7]", single_turn)
+        self.assertIn("allow_during_estop", single_turn)
+        self.assertIn("RT_FALSE", normal)
 
     def test_rtthread_gimbal_has_raw_id_scan_command(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_gimbal.c").read_text(encoding="utf-8")
