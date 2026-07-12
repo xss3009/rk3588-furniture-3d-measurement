@@ -1,55 +1,8 @@
-# Motion acceptance tests
+# 仓库级运动与采集验收测试
 
-`motion_boundary_acceptance.py` is fail-closed. Without `--armed` it performs
-read-only status and MSH diagnostics and sends no `/api/action` request.
+本目录提供状态预检、运动边界和四角度采集验收脚本。测试默认采用 fail-closed 策略：未显式启用实物运动时只读取状态和诊断信息，不发送运动命令。
 
-## Height recovery
+- `test_motion_boundary_acceptance.py`：验收逻辑单元测试。
+- `motion_boundary_acceptance.py`：高度轴、转盘、云台和安全边界测试工具。
 
-Read-only preflight:
-
-```bash
-python tests/motion_boundary_acceptance.py --suite height-recovery
-```
-
-The recovery suite checks:
-
-- RT runtime, stepper ABI, gimbal ABI, linkage ABI, and emergency-stop state.
-- A real height zero (`zero_valid=true`) after the first mechanical home.
-- `mks_diag1` before and after every height action.
-- A readable, clear `mks_stall1` / 3EH protection status before every action.
-- MKS node 2 stopped, enabled, and within the 4096-count following-error gate.
-- Two consecutive idle samples within `+/-0.1 mm` before accepting arrival.
-- Final independent MKS samples with 39H following error at or below 512.
-- One application-level dispatch per step.
-
-The staged plan is:
-
-```text
-real mechanical home
-+1 mm -> 0 mm, 3 rounds
-+2 mm -> 0 mm, 3 rounds
-+5 mm -> 0 mm, 3 rounds
-+10 mm -> 0 mm, 3 rounds
-+25 mm -> 0 mm, 3 rounds
-+50 mm -> 0 mm, 3 rounds
-+75 mm -> 0 mm, 3 rounds
-+100 mm -> 0 mm, 3 rounds
-```
-
-Armed execution is permitted only after mechanical inspection and driver
-recovery gates pass:
-
-```bash
-python tests/motion_boundary_acceptance.py \
-  --suite height-recovery \
-  --armed \
-  --confirm I_CONFIRM_OBSERVER_CLEAR_AND_ESTOP_READY
-```
-
-The harness does not clear MKS protection. Driver recovery and the first real
-home are separate supervised operations. Stop on the first failed gate; do not
-skip levels or retry movement automatically. If a failure occurs after a
-dispatch, armed mode sends exactly one confirmed `mks_stop1`, then monitors the
-axis until it is idle. It never re-dispatches the failed movement.
-
-`scan4` remains disabled until height, turntable, and gimbal acceptance passes.
+执行实物测试前必须确认机械空间、急停和观察人员就绪；遇到故障、保护状态或反馈异常时立即停止，不自动重复运动。
