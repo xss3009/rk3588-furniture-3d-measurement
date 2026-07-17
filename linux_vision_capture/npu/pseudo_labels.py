@@ -85,7 +85,7 @@ def generate_pseudo_labels(
     world_points_mm: np.ndarray,
     calibration: TurntableCalibration,
     *,
-    min_height_mm: float = 2.0,
+    min_height_mm: float = 5.0,
     max_height_mm: float = 400.0,
     boundary_depth_jump_mm: float = 20.0,
     boundary_dilation_px: int = 1,
@@ -117,7 +117,7 @@ def generate_pseudo_labels(
 
     geometric_foreground = (
         (radial_distance <= calibration.radius_mm)
-        & (height >= float(min_height_mm))
+        & (height > float(min_height_mm))
         & (height <= float(max_height_mm))
     )
     invalid = ~valid

@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
 $failures = [System.Collections.Generic.List[string]]::new()
 
@@ -82,7 +83,10 @@ $waitMotion = Get-FunctionSlice `
     'void rtpa_stepper_poll' `
     'motion wait function'
 
-$failHomeBlock = Get-BracedBlockAfter $failMotion 'if (was_homing)'
+$failHomeOffset = $failMotion.LastIndexOf('if (was_homing)')
+$failHomeBlock = if ($failHomeOffset -ge 0) {
+    Get-BracedBlockAfter $failMotion.Substring($failHomeOffset) 'if (was_homing)'
+} else { $null }
 Check-Text $failHomeBlock `
     'motor->initialized\s*=\s*RT_FALSE\s*;' `
     'rtpa_stepper_fail_motion_locked must clear initialized when the failed motion was HOME.'
@@ -101,7 +105,10 @@ Check-Text $abortMotion `
 Check-Text $stopMotion `
     'rt_bool_t\s+was_homing\s*;[\s\S]*was_homing\s*=\s*motor->homing\s*;' `
     'rtpa_stepper_stop_locked must preserve whether STOP interrupted HOME.'
-$stopHomeBlock = Get-BracedBlockAfter $stopMotion 'if (was_homing)'
+$stopHomeOffset = $stopMotion.LastIndexOf('if (was_homing)')
+$stopHomeBlock = if ($stopHomeOffset -ge 0) {
+    Get-BracedBlockAfter $stopMotion.Substring($stopHomeOffset) 'if (was_homing)'
+} else { $null }
 Check-Text $stopHomeBlock `
     'motor->initialized\s*=\s*RT_FALSE\s*;' `
     'STOP during HOME must clear initialized.'
@@ -109,12 +116,10 @@ Check-Text $stopHomeBlock `
     'motor->zero_valid\s*=\s*RT_FALSE\s*;' `
     'STOP during HOME must clear zero_valid.'
 
-$homeFailureMatch = [regex]::Match(
-    $homeCommand,
-    'if\s*\(\s*ret\s*==\s*RT_EOK\s*\)\s*\{(?<success>[\s\S]*?motor->homing\s*=\s*RT_TRUE\s*;[\s\S]*?)\}\s*else\s*\{(?<failure>[\s\S]*?)\}'
-)
-$homeFailureBlock = if ($homeFailureMatch.Success) {
-    $homeFailureMatch.Groups['failure'].Value
+$homeFailureMarker = 'linear_home_failed:'
+$homeFailureOffset = $homeCommand.LastIndexOf($homeFailureMarker)
+$homeFailureBlock = if ($homeFailureOffset -ge 0) {
+    $homeCommand.Substring($homeFailureOffset)
 } else {
     $null
 }

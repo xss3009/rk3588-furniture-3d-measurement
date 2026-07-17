@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
 
 function Get-FunctionSlice(
@@ -34,6 +35,11 @@ $homeComplete = Get-FunctionSlice `
     'static rt_bool_t rtpa_stepper_complete_linear_home_locked' `
     'static rt_bool_t rtpa_stepper_recover_driver_locked' `
     'linear home completion'
+$homeProtocol = Get-FunctionSlice `
+    $stepper `
+    'static rt_bool_t rtpa_stepper_linear_home_protocol_update_locked' `
+    'static rt_bool_t rtpa_stepper_linear_home_run_status_update_locked' `
+    'linear home protocol update'
 
 if ($stepper -notmatch 'rt_int64_t\s+home_start_position_counts\s*;') {
     throw 'The motor state must retain the position sampled before HOME dispatch.'
@@ -53,23 +59,32 @@ if (($capturePosition -lt 0) -or ($captureZero -lt 0) -or ($clearZero -lt 0) -or
 if ($homeComplete -match 'home_start_position_counts\s*=\s*motor->actual_position_counts') {
     throw 'HOME completion must not sample the start position after motion has finished.'
 }
-if ($homeComplete -notmatch 'motor->home_start_position_counts') {
-    throw 'HOME completion must use the position captured before dispatch.'
+if ($homeProtocol -notmatch 'event_status\s*==\s*0U[\s\S]{0,220}home_reported_failure\s*=\s*RT_TRUE[\s\S]{0,160}zero_valid\s*=\s*RT_FALSE') {
+    throw 'A failed 91H event must still fail HOME and invalidate zero state.'
 }
-if ($homeComplete -match 'start position lacks travel evidence') {
-    throw 'A low-end HOME after reboot must reach hardware validation instead of failing before F1/31H checks.'
+if ($homeProtocol -notmatch 'event_status\s*==\s*2U[\s\S]{0,220}!motor->home_start_confirmed[\s\S]{0,260}home_reported_failure\s*=\s*RT_TRUE[\s\S]{0,280}home_protocol_complete\s*=\s*RT_TRUE') {
+    throw 'Repeat HOME status=2 must require current-command status=1 evidence.'
 }
-if ($homeComplete -notmatch '!motor->home_start_zero_valid[\s\S]{0,900}rtpa_stepper_linear_driver_stopped_locked') {
-    throw 'An untrusted low-end HOME must require an explicit F1 stopped result.'
+if ($homeProtocol -match 'rtpa_mks_servo_can_(?:read_run_status|read_home_status|probe_home_evidence_once)\s*\(') {
+    throw 'Repeat HOME protocol processing must not issue periodic F1/3BH probes.'
 }
-if ($homeComplete -notmatch 'repeat at trusted zero') {
-    throw 'The trusted-zero repeat HOME path must be explicit in diagnostics.'
+if ($homeComplete -notmatch 'home_protocol_complete') {
+    throw 'Repeat HOME must still require authoritative protocol completion.'
 }
-if ($homeComplete -notmatch 'limit_status\s*==\s*2U[\s\S]{0,700}zero_valid\s*=\s*RT_FALSE') {
-    throw 'An explicit driver HOME failure must still invalidate zero state.'
+if ($homeComplete -match '!motor->home_seen_run_status_5') {
+    throw 'Repeat HOME must not require observing transient F1 status=5.'
 }
-if ($homeComplete -notmatch 'rtpa_stepper_confirm_linear_home_position_lossy_locked') {
-    throw 'Trusted-zero repeat HOME must still require bounded stable endpoint feedback.'
+if ($homeComplete -notmatch 'rtpa_stepper_confirm_linear_home_position_locked') {
+    throw 'Repeat HOME must still require bounded stable 31H endpoint feedback.'
+}
+if ($homeComplete -notmatch 'RTPA_MKS_HOME_POSITION_TOLERANCE_COUNTS[\s\S]*rtpa_stepper_commit_hardware_position_locked') {
+    throw 'Repeat HOME must commit a final near-zero hardware position.'
+}
+if ($homeComplete -notmatch 'rtpa_mks_servo_can_read_run_status[\s\S]*run_status\s*!=\s*RTPA_MKS_RUN_STATUS_STOPPED') {
+    throw 'Repeat HOME must still require a final F1 stopped readback.'
+}
+if ([regex]::Matches($homeCommand, 'rtpa_mks_servo_can_home_once\s*\(').Count -ne 1) {
+    throw 'Repeat HOME must retain exactly one physical 91H call site.'
 }
 
 Write-Host 'Repeat-at-trusted-zero HOME static tests passed.'

@@ -1,6 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
-$sdkRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..\..')
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$sdkRoot = Resolve-RtpaSdkRoot -StartPath $PSScriptRoot -RequiredPath @(
+    'device\rockchip\.chips\rk3588\amp_linux.its',
+    'device\rockchip\common\scripts\mk-amp.sh'
+)
 $itsPath = Join-Path $sdkRoot 'device\rockchip\.chips\rk3588\amp_linux.its'
 $hookPath = Join-Path $sdkRoot 'device\rockchip\common\scripts\mk-amp.sh'
 

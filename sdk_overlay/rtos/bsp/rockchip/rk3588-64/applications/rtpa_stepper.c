@@ -12,11 +12,13 @@
 #include "hal_base.h"
 #include "iomux_base.h"
 #include "rtpa_mks_servo_can.h"
+#include "rtpa_home_protocol_state.h"
 #include "rtpa_motion.h"
 #include "rtpa_shm.h"
 #include "rtpa_stepper.h"
 
 #define RTPA_MKS_MOVE_POLL_MS       200U
+#define RTPA_MKS_STARTUP_STOP_POLL_MS 100U
 #define RTPA_MKS_MOVE_TIMEOUT_MS    30000U
 #define RTPA_MKS_MOVE_RESEND_LIMIT  3U
 #define RTPA_MKS_MOVE_PROGRESS_MIN_DELTA_COUNTS 1LL
@@ -40,24 +42,28 @@
 #define RTPA_MKS_LINEAR_HOME_ASSUME_DONE_MS 30000U
 #define RTPA_MKS_LINEAR_HOME_WAIT_MIN_MS 1000U
 #define RTPA_MKS_LINEAR_HOME_WAIT_MARGIN_MS 1000U
-#define RTPA_MKS_LINEAR_HOME_PRELIFT_UM 10000
-#define RTPA_MKS_LINEAR_HOME_PRELIFT_ZERO_SETTLE_MS 500U
-#define RTPA_MKS_LINEAR_HOME_PRELIFT_RETRY_MS 2000U
-#define RTPA_MKS_LINEAR_HOME_PRELIFT_TIMEOUT_MS 5000U
-#define RTPA_MKS_LINEAR_HOME_PRELIFT_POLL_MS 100U
+#define RTPA_MKS_CLEAR_STALL_PREFLIGHT_SETTLE_MS 10U
 #define RTPA_MKS_HOME_PARAM_APPLY_DELAY_MS 3000U
 #define RTPA_MKS_HOME_LIMIT_APPLY_DELAY_MS 3000U
+#define RTPA_MKS_HOME_CONFIG_ACK_TIMEOUT_MS 5000U
 #define RTPA_MKS_HOME_FALLBACK_POLL_MS 50U
 #define RTPA_MKS_HOME_FALLBACK_MIN_DELTA_COUNTS 4LL
 #define RTPA_MKS_HOME_STATUS_POLL_MS 1000U
+#define RTPA_MKS_HOME_EVENT_POLL_MS 50U
+#define RTPA_MKS_HOME_STALE_STATUS_GRACE_MS 4000U
 #define RTPA_MKS_HOME_POSITION_MIN_MS 1000U
+#define RTPA_MKS_HOME_POSITION_SETTLE_MS 2000U
 #define RTPA_MKS_HOME_STATUS_CONFIRM_ATTEMPTS 5U
 #define RTPA_MKS_HOME_STATUS_CONFIRM_RETRY_MS 400U
+#define RTPA_MKS_HOME_START_WAIT_MS 3000U
+#define RTPA_MKS_HOME_START_EVENT_POLL_MS 50U
+#define RTPA_MKS_HOME_START_FALLBACK_READ_TIMEOUT_MS 300U
 #define RTPA_MKS_HOME_POSITION_TOLERANCE_COUNTS 64LL
 #define RTPA_MKS_HOME_POSITION_STABLE_POLLS 3U
 #define RTPA_MKS_HOME_POSITION_CONFIRM_MAX_ATTEMPTS 20U
 #define RTPA_MKS_HOME_POSITION_CONFIRM_POLL_MS 100U
 #define RTPA_MKS_LINEAR_HOME_ENDPOINT_MAX_UM 5000LL
+#define RTPA_MKS_LINEAR_HOME_UNTRUSTED_MIN_TRAVEL_UM 5000LL
 #define RTPA_MKS_TURNTABLE_COMMAND_DIR_SIGN  1
 #define RTPA_MKS_TURNTABLE_FEEDBACK_DIR_SIGN 1
 /* Positive F4/F5 and 31H coordinates raise the installed rail. */
@@ -66,6 +72,7 @@
 #define RTPA_MKS_LINEAR_LIMIT_MIN_UM 0LL
 #define RTPA_MKS_LINEAR_LIMIT_MAX_UM 399000LL
 #define RTPA_MKS_LINEAR_LIMIT_TOLERANCE_COUNTS 64LL
+#define RTPA_MKS_LINEAR_HARD_LIMIT_GUARD_COUNTS RTPA_MKS_LINEAR_LIMIT_TOLERANCE_COUNTS
 #define RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS RTPA_MKS_LINEAR_LIMIT_TOLERANCE_COUNTS
 #define RTPA_MKS_AUTO_HOME_DELAY_MS 3000U
 #define RTPA_MKS_AUTO_HOME_RETRY_COUNT 8U
@@ -111,6 +118,8 @@
 #define RTPA_MKS_STALL_RECOVER_SETTLE_MS 80U
 #define RTPA_MKS_STALL_RECOVER_FAIL_LIMIT 5U
 #define RTPA_MKS_DRIVER_REBOOT_WAIT_MS 800U
+#define RTPA_MKS_HOME_DISABLE_SETTLE_MS 80U
+#define RTPA_MKS_HOME_ENABLE_SETTLE_MS 700U
 #define RTPA_MKS_HOME_REARM_SETTLE_MS 50U
 #define RTPA_MKS_LINEAR_MOVE_ASSUME_MIN_MS 800U
 #define RTPA_MKS_LINEAR_MOVE_ASSUME_MARGIN_MS 1500U
@@ -121,6 +130,9 @@
       (rt_int64_t)RTPA_MKS_POSITION_ERROR_COUNTS_PER_REV) / \
      (rt_int64_t)RTPA_MKS_LINEAR_UM_PER_REV)
 #define RTPA_MKS_RUN_STATUS_STOPPED 1U
+#define RTPA_MKS_RUN_STATUS_ACCELERATING 2U
+#define RTPA_MKS_RUN_STATUS_DECELERATING 3U
+#define RTPA_MKS_RUN_STATUS_FULL_SPEED 4U
 #define RTPA_MKS_RUN_STATUS_HOMING  5U
 #define RTPA_MKS_LINEAR_DIAG_MAX_UM 5000
 #define RTPA_MKS_LINEAR_DIAG_SETTLE_MS 1200U
@@ -128,6 +140,7 @@
 #define RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_2 0xCFU
 #define RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_3 0xA0U
 #define RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_4 0xF3U
+#define RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_5 0x90U
 #define RTPA_MKS_MOVE_ABS_CMD       0xF5U
 #define RTPA_MKS_SAFE_HEIGHT_UM      20000
 #define RTPA_MKS_SAFE_TILT_MIN_MDEG  0
@@ -173,10 +186,17 @@ struct rtpa_stepper_motor
     rt_bool_t zero_valid;
     rt_bool_t homing;
     rt_bool_t recovering;
+    rt_bool_t startup_stop_pending;
+    rt_tick_t startup_stop_next_tick;
     rt_uint32_t recovery_generation;
     rt_int32_t direction;
     rt_int64_t target_position_counts;
     rt_int64_t actual_position_counts;
+    rt_bool_t position_valid;
+    rt_uint32_t position_source;
+    rt_tick_t position_sample_tick;
+    rt_uint32_t position_generation;
+    rt_uint32_t move_position_generation;
     rt_tick_t start_tick;
     rt_tick_t timeout_tick;
     rt_tick_t next_feedback_tick;
@@ -199,6 +219,28 @@ struct rtpa_stepper_motor
     rt_bool_t home_stop_on_reverse;
     rt_int64_t home_start_position_counts;
     rt_bool_t home_start_zero_valid;
+    rt_bool_t home_seen_run_status_5;
+    rt_bool_t home_reported_failure;
+    rt_uint8_t home_ack_status;
+    rt_bool_t home_start_confirmed;
+    rt_bool_t home_protocol_complete;
+    rt_bool_t home_seen_limit_in_progress;
+    rt_bool_t home_protocol_trusted_this_boot;
+    rt_bool_t home_limit_write_attempted_this_boot;
+    rt_bool_t home_limit_configured_this_boot;
+    rt_bool_t home_active_report_enabled;
+    rt_bool_t reply_mode_known;
+    rt_bool_t reply_enabled;
+    rt_bool_t active_report_enabled;
+    rt_uint32_t reply_mode_can_generation;
+    rt_bool_t home_precommand_limit_status_valid;
+    rt_uint8_t home_precommand_limit_status;
+    rt_tick_t home_stale_limit_grace_deadline;
+    rt_bool_t home_stale_limit_grace_expired_logged;
+    rt_tick_t home_next_protocol_tick;
+    rt_uint8_t home_last_run_status;
+    rt_uint32_t home_run_status_poll_count;
+    rt_bool_t home_stop_settle_pending;
     rt_bool_t home_has_position;
     rt_bool_t home_has_motion_dir;
     rt_int32_t home_motion_dir;
@@ -241,6 +283,7 @@ static struct rtpa_stepper_motor g_motors[RTPA_STEPPER_MOTOR_COUNT] =
 static struct rt_mutex g_stepper_lock;
 static rt_bool_t g_stepper_lock_ready = RT_FALSE;
 static rt_bool_t g_stepper_hw_ready = RT_FALSE;
+static rt_bool_t g_startup_sync_pending = RT_FALSE;
 static rt_uint32_t g_last_seq = 0U;
 static rt_uint32_t g_mks_speed_rpm = RTPA_MKS_DEFAULT_SPEED_RPM;
 static rt_uint32_t g_mks_linear_home_current_ma = RTPA_MKS_LINEAR_HOME_CURRENT_MA;
@@ -269,6 +312,15 @@ static rt_int64_t rtpa_stepper_abs_i64(rt_int64_t value);
 static rt_bool_t rtpa_stepper_axis_is_turntable(rt_uint32_t motor_id);
 static rt_int64_t rtpa_stepper_position_tolerance(rt_uint32_t motor_id);
 static rt_bool_t rtpa_stepper_is_in_position(rt_uint32_t motor_id);
+static void rtpa_stepper_invalidate_position_evidence_locked(
+    struct rtpa_stepper_motor *motor);
+static rt_bool_t rtpa_stepper_position_evidence_fresh_locked(
+    const struct rtpa_stepper_motor *motor);
+static rt_bool_t rtpa_stepper_commit_hardware_position_locked(
+    rt_uint32_t motor_id,
+    const struct rtpa_mks_motor_feedback *feedback,
+    rt_tick_t sample_tick,
+    const char *reason);
 static rt_bool_t rtpa_stepper_target_mismatch_locked(rt_uint32_t motor_id,
                                                      rt_int64_t *delta_out);
 static void rtpa_stepper_mark_target_mismatch_locked(rt_uint32_t motor_id,
@@ -286,22 +338,33 @@ static rt_bool_t rtpa_stepper_sanitize_linear_f5_target_locked(
     rt_int64_t *logical_target,
     rt_int64_t *dispatch_counts);
 static rt_uint32_t rtpa_stepper_hw_init_locked(rt_uint32_t bitrate);
+static rt_bool_t rtpa_stepper_restore_normal_reply_mode_locked(
+    rt_uint32_t motor_id,
+    const char *reason);
 static void rtpa_stepper_fail_motion_locked(rt_uint32_t motor_id, rt_uint32_t error);
 static void rtpa_stepper_cancel_recovery_locked(rt_uint32_t motor_id);
 static rt_bool_t rtpa_stepper_recovery_busy_locked(rt_uint32_t motor_id);
 static void rtpa_stepper_clear_home_fallback_locked(struct rtpa_stepper_motor *motor);
+static void rtpa_stepper_reset_home_transient_locked(struct rtpa_stepper_motor *motor);
 static void rtpa_stepper_clear_move_resend_locked(struct rtpa_stepper_motor *motor);
+static int rtpa_stepper_recover_linear_f5_start_ack_locked(
+    rt_uint32_t motor_id,
+    rt_int64_t position_before_counts,
+    rt_int64_t dispatch_counts,
+    rt_uint32_t speed_rpm,
+    rt_uint8_t *status_out);
 static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
                                                         rt_tick_t now);
 static void rtpa_stepper_finish_move_locked(rt_uint32_t motor_id);
 static void rtpa_stepper_finish_home_locked(rt_uint32_t motor_id);
 static rt_bool_t rtpa_stepper_position_probe_fallback_locked(rt_uint32_t motor_id,
                                                             const char *reason);
-static rt_bool_t rtpa_stepper_reboot_driver_locked(rt_uint32_t motor_id, const char *reason);
 static rt_bool_t rtpa_stepper_probe_axis_online_locked(rt_uint32_t motor_id,
                                                        const char *reason);
 static rt_bool_t rtpa_stepper_confirm_linear_home_position_locked(rt_uint32_t motor_id);
 static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id);
+static rt_bool_t rtpa_stepper_linear_home_protocol_update_locked(rt_uint32_t motor_id,
+                                                                 rt_tick_t now);
 static rt_uint32_t rtpa_stepper_clear_driver_error_locked(rt_uint32_t motor_id);
 static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const char *reason);
 static rt_uint32_t rtpa_stepper_home_locked(const struct rtpa_stepper_cmd *cmd);
@@ -316,9 +379,6 @@ static rt_bool_t rtpa_stepper_linear_driver_stopped_locked(rt_uint32_t motor_id,
 static rt_uint32_t rtpa_stepper_linear_blind_wait_ms(rt_int64_t delta_counts,
                                                      rt_uint32_t speed_rpm,
                                                      rt_uint32_t timeout_ms);
-static rt_uint32_t rtpa_stepper_linear_home_wait_ms(rt_int64_t home_start_position_counts,
-                                                    rt_bool_t home_start_zero_valid);
-static rt_bool_t rtpa_stepper_linear_home_prelift_locked(rt_uint32_t motor_id);
 static rt_uint32_t rtpa_stepper_turntable_blind_wait_ms(rt_int64_t delta_counts,
                                                         rt_uint32_t speed_rpm,
                                                         rt_uint32_t timeout_ms);
@@ -327,6 +387,8 @@ static void rtpa_stepper_print_i64_hex(const char *name, rt_int64_t value);
 static void rtpa_stepper_print_i32_line_value(const char *name, rt_int32_t value);
 rt_int32_t rtpa_mks_linear_counts_to_um(rt_int64_t counts);
 static rt_uint32_t rtpa_stepper_wait_motion_done(rt_uint32_t motor_id, rt_uint32_t timeout_ms);
+static void rtpa_stepper_startup_stop_monitor_locked(rt_uint32_t motor_id, rt_tick_t now);
+static void rtpa_stepper_startup_sync_locked(void);
 static void mks_auto_home_thread_entry(void *parameter);
 static rt_uint32_t mks_dual_estimate_wait_for_counts(rt_int64_t turn_counts,
                                                      rt_int64_t linear_counts);
@@ -348,6 +410,33 @@ static rt_tick_t rtpa_stepper_ms_to_tick(rt_uint32_t ms)
 static rt_bool_t rtpa_tick_reached(rt_tick_t now, rt_tick_t target)
 {
     return ((rt_int32_t)(now - target) >= 0);
+}
+
+static void rtpa_stepper_invalidate_position_evidence_locked(
+    struct rtpa_stepper_motor *motor)
+{
+    if (motor == RT_NULL)
+    {
+        return;
+    }
+
+    motor->position_valid = RT_FALSE;
+    motor->position_source = RTPA_STEPPER_POSITION_SOURCE_NONE;
+    motor->position_sample_tick = 0;
+}
+
+static rt_bool_t rtpa_stepper_position_evidence_fresh_locked(
+    const struct rtpa_stepper_motor *motor)
+{
+    if ((motor == RT_NULL) || !motor->position_valid ||
+        (motor->position_source != RTPA_STEPPER_POSITION_SOURCE_HARDWARE_0X31) ||
+        (motor->position_generation == motor->move_position_generation))
+    {
+        return RT_FALSE;
+    }
+
+    return rtpa_tick_reached(motor->position_sample_tick, motor->start_tick) ?
+           RT_TRUE : RT_FALSE;
 }
 
 static void rtpa_stepper_lock(void)
@@ -470,6 +559,7 @@ static rt_bool_t rtpa_stepper_is_in_position(rt_uint32_t motor_id)
     rt_int64_t delta;
 
     if (!motor->zero_valid || motor->homing || motor->moving ||
+        !rtpa_stepper_position_evidence_fresh_locked(motor) ||
         (motor->last_result != RTPA_STEPPER_RESULT_OK))
     {
         return RT_FALSE;
@@ -502,7 +592,9 @@ static rt_bool_t rtpa_stepper_target_mismatch_locked(rt_uint32_t motor_id,
     }
 
     motor = &g_motors[motor_id];
-    if (!motor->zero_valid || motor->moving || motor->homing)
+    if (!motor->zero_valid || motor->moving || motor->homing ||
+        !motor->position_valid ||
+        (motor->position_source != RTPA_STEPPER_POSITION_SOURCE_HARDWARE_0X31))
     {
         return RT_FALSE;
     }
@@ -580,10 +672,200 @@ static rt_uint32_t rtpa_stepper_merge_result(rt_uint32_t current, rt_uint32_t ne
     return next;
 }
 
+static void rtpa_stepper_invalidate_reply_mode_locked(
+    struct rtpa_stepper_motor *motor)
+{
+    if (motor == RT_NULL)
+    {
+        return;
+    }
+
+    motor->reply_mode_known = RT_FALSE;
+    motor->reply_enabled = RT_FALSE;
+    motor->active_report_enabled = RT_FALSE;
+    motor->reply_mode_can_generation = 0U;
+}
+
+static rt_bool_t rtpa_stepper_reply_mode_confirmed_locked(
+    const struct rtpa_stepper_motor *motor,
+    rt_bool_t reply_enabled,
+    rt_bool_t active_report_enabled)
+{
+    return ((motor != RT_NULL) &&
+            motor->reply_mode_known &&
+            (motor->reply_enabled == reply_enabled) &&
+            (motor->active_report_enabled == active_report_enabled) &&
+            (motor->reply_mode_can_generation != 0U) &&
+            (motor->reply_mode_can_generation ==
+             rtpa_mks_servo_can_get_generation())) ? RT_TRUE : RT_FALSE;
+}
+
+static int rtpa_stepper_set_reply_mode_locked(
+    rt_uint32_t motor_id,
+    rt_bool_t reply_enabled,
+    rt_bool_t active_report_enabled,
+    rt_bool_t allow_cached,
+    rt_bool_t allow_provisional,
+    const char *reason)
+{
+    struct rtpa_stepper_motor *motor;
+    rt_uint32_t can_generation;
+    rt_uint32_t ack_generation = 0U;
+    int ret;
+
+    if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
+    {
+        return -RT_EINVAL;
+    }
+
+    motor = &g_motors[motor_id];
+    can_generation = rtpa_mks_servo_can_get_generation();
+    if (allow_cached &&
+        motor->reply_mode_known &&
+        (motor->reply_enabled == reply_enabled) &&
+        (motor->active_report_enabled == active_report_enabled) &&
+        (motor->reply_mode_can_generation == can_generation))
+    {
+        rt_kprintf("mks%u skip cached 8CH reply=%u active=%u reason=%s\n",
+                   (unsigned)motor_id,
+                   reply_enabled ? 1U : 0U,
+                   active_report_enabled ? 1U : 0U,
+                   (reason != RT_NULL) ? reason : "unknown");
+        return RT_EOK;
+    }
+
+    ret = rtpa_mks_servo_can_set_reply_mode_confirmed(&motor->cfg,
+                                                      reply_enabled,
+                                                      active_report_enabled,
+                                                      &ack_generation);
+    if ((ret == RT_EOK) && (ack_generation != 0U))
+    {
+        motor->reply_mode_known = RT_TRUE;
+        motor->reply_enabled = reply_enabled;
+        motor->active_report_enabled = active_report_enabled;
+        motor->reply_mode_can_generation = ack_generation;
+        rt_kprintf("mks%u cache 8CH ACK reply=%u active=%u reason=%s\n",
+                   (unsigned)motor_id,
+                   reply_enabled ? 1U : 0U,
+                   active_report_enabled ? 1U : 0U,
+                   (reason != RT_NULL) ? reason : "unknown");
+    }
+    else
+    {
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        if ((ret == RT_EOK) && (ack_generation == 0U))
+        {
+            if (!allow_provisional)
+            {
+                rt_kprintf("mks%u reject provisional 8CH reply=%u active=%u reason=%s\n",
+                           (unsigned)motor_id,
+                           reply_enabled ? 1U : 0U,
+                           active_report_enabled ? 1U : 0U,
+                           (reason != RT_NULL) ? reason : "unknown");
+                return -RT_ETIMEOUT;
+            }
+            rt_kprintf("mks%u provisional 8CH reply=%u active=%u reason=%s; cache remains unknown\n",
+                       (unsigned)motor_id,
+                       reply_enabled ? 1U : 0U,
+                       active_report_enabled ? 1U : 0U,
+                       (reason != RT_NULL) ? reason : "unknown");
+        }
+    }
+
+    return ret;
+}
+
+static rt_bool_t rtpa_stepper_restore_normal_reply_mode_locked(
+    rt_uint32_t motor_id,
+    const char *reason)
+{
+    struct rtpa_stepper_motor *motor;
+    rt_uint32_t ack_generation = 0U;
+    int ret;
+
+    if (motor_id != RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        return RT_TRUE;
+    }
+
+    motor = &g_motors[motor_id];
+    if (!motor->home_active_report_enabled)
+    {
+        return RT_TRUE;
+    }
+
+    ret = rtpa_mks_servo_can_discard_home_events(&motor->cfg);
+    if (ret != RT_EOK)
+    {
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        rt_kprintf("mks%u HOME mode00 pre-drain failed reason=%s ret=%d can_err=%u\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown",
+                   ret,
+                   (unsigned)motor->can_error_count);
+        return RT_FALSE;
+    }
+
+    ret = rtpa_mks_servo_can_restore_home_reply_mode_once(
+        &motor->cfg,
+        &ack_generation);
+    if ((ret == RT_EOK) && (ack_generation != 0U))
+    {
+        motor->reply_mode_known = RT_TRUE;
+        motor->reply_enabled = RT_TRUE;
+        motor->active_report_enabled = RT_FALSE;
+        motor->reply_mode_can_generation = ack_generation;
+    }
+    else if (ret == -RT_ETIMEOUT)
+    {
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        motor->home_active_report_enabled = RT_FALSE;
+        rt_kprintf("mks%u WARNING: HOME mode00 ACK missing; cache unknown reason=%s\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown");
+        return RT_TRUE;
+    }
+    else
+    {
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        motor->home_active_report_enabled = RT_FALSE;
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        rt_kprintf("mks%u HOME mode00 restore failed reason=%s ret=%d can_err=%u\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown",
+                   ret,
+                   (unsigned)motor->can_error_count);
+        return RT_FALSE;
+    }
+
+    ret = rtpa_mks_servo_can_discard_home_events(&motor->cfg);
+    if (ret != RT_EOK)
+    {
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        rt_kprintf("mks%u HOME mode00 post-drain failed reason=%s ret=%d can_err=%u\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown",
+                   ret,
+                   (unsigned)motor->can_error_count);
+        return RT_FALSE;
+    }
+
+    motor->home_active_report_enabled = RT_FALSE;
+    rt_kprintf("mks%u HOME reply mode restored: 8CH reply=1 active_report=0 cache_known=%u reason=%s\n",
+               (unsigned)motor_id,
+               motor->reply_mode_known ? 1U : 0U,
+               (reason != RT_NULL) ? reason : "unknown");
+    return RT_TRUE;
+}
+
 static void rtpa_stepper_fail_motion_locked(rt_uint32_t motor_id, rt_uint32_t error)
 {
     struct rtpa_stepper_motor *motor = &g_motors[motor_id];
     rt_bool_t was_homing = motor->homing;
+    rt_bool_t reply_mode_restored = RT_TRUE;
     int ret;
 
     ret = rtpa_mks_servo_can_stop(&motor->cfg);
@@ -591,7 +873,25 @@ static void rtpa_stepper_fail_motion_locked(rt_uint32_t motor_id, rt_uint32_t er
     {
         motor->can_error_count++;
         motor->initialized = RT_FALSE;
-        (void)rtpa_mks_servo_can_reset(motor->cfg.can_bitrate);
+        (void)rtpa_mks_servo_can_reset(
+            motor->cfg.can_bitrate);
+    }
+    if (was_homing && (motor_id == RTPA_STEPPER_MOTOR_LINEAR))
+    {
+        reply_mode_restored = rtpa_stepper_restore_normal_reply_mode_locked(
+            motor_id,
+            "home-failure");
+    }
+    if (was_homing && ((ret != RT_EOK) || !reply_mode_restored))
+    {
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = error;
+        rt_kprintf("mks%u HOME exit cleanup failed; latch fault-idle: stop_ret=%d mode00=%u\n",
+                   (unsigned)motor_id,
+                   ret,
+                   reply_mode_restored ? 1U : 0U);
     }
     motor->moving = RT_FALSE;
     motor->homing = RT_FALSE;
@@ -602,7 +902,14 @@ static void rtpa_stepper_fail_motion_locked(rt_uint32_t motor_id, rt_uint32_t er
     motor->linear_blind_move = RT_FALSE;
     motor->linear_blind_wait_ms = 0U;
     motor->linear_no_progress_check_tick = 0U;
-    rtpa_stepper_clear_home_fallback_locked(motor);
+    if (was_homing)
+    {
+        rtpa_stepper_reset_home_transient_locked(motor);
+    }
+    else
+    {
+        rtpa_stepper_clear_home_fallback_locked(motor);
+    }
     rtpa_stepper_clear_move_resend_locked(motor);
     if (was_homing)
     {
@@ -625,6 +932,12 @@ static void rtpa_stepper_abort_motion_locked(rt_uint32_t motor_id,
                (reason != RT_NULL) ? reason : "unknown",
                (unsigned)error,
                (unsigned)motor->can_error_count);
+    if (was_homing)
+    {
+        motor->zero_valid = RT_FALSE;
+        rtpa_stepper_fail_motion_locked(motor_id, error);
+        return;
+    }
     motor->moving = RT_FALSE;
     motor->homing = RT_FALSE;
     motor->pulse_blind_move = RT_FALSE;
@@ -634,7 +947,7 @@ static void rtpa_stepper_abort_motion_locked(rt_uint32_t motor_id,
     motor->linear_blind_move = RT_FALSE;
     motor->linear_blind_wait_ms = 0U;
     motor->linear_no_progress_check_tick = 0U;
-    rtpa_stepper_clear_home_fallback_locked(motor);
+    rtpa_stepper_reset_home_transient_locked(motor);
     rtpa_stepper_clear_move_resend_locked(motor);
     if (was_homing)
     {
@@ -643,17 +956,45 @@ static void rtpa_stepper_abort_motion_locked(rt_uint32_t motor_id,
     motor->initialized = RT_FALSE;
     motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
     motor->last_error = error;
-    (void)rtpa_mks_servo_can_reset(motor->cfg.can_bitrate);
+    (void)rtpa_mks_servo_can_reset(
+        motor->cfg.can_bitrate);
 }
 
 static void rtpa_stepper_clear_home_fallback_locked(struct rtpa_stepper_motor *motor)
 {
     motor->home_stop_on_reverse = RT_FALSE;
+    motor->home_stop_settle_pending = RT_FALSE;
     motor->home_has_position = RT_FALSE;
     motor->home_has_motion_dir = RT_FALSE;
     motor->home_motion_dir = 0;
     motor->home_last_position_counts = 0;
     motor->home_near_zero_count = 0U;
+}
+
+static void rtpa_stepper_reset_home_transient_locked(
+    struct rtpa_stepper_motor *motor)
+{
+    if (motor == RT_NULL)
+    {
+        return;
+    }
+
+    motor->home_start_position_counts = 0;
+    motor->home_start_zero_valid = RT_FALSE;
+    motor->home_seen_run_status_5 = RT_FALSE;
+    motor->home_reported_failure = RT_FALSE;
+    motor->home_ack_status = 0U;
+    motor->home_start_confirmed = RT_FALSE;
+    motor->home_protocol_complete = RT_FALSE;
+    motor->home_seen_limit_in_progress = RT_FALSE;
+    motor->home_precommand_limit_status_valid = RT_FALSE;
+    motor->home_precommand_limit_status = 0U;
+    motor->home_stale_limit_grace_deadline = 0U;
+    motor->home_stale_limit_grace_expired_logged = RT_FALSE;
+    motor->home_next_protocol_tick = 0U;
+    motor->home_last_run_status = 0U;
+    motor->home_run_status_poll_count = 0U;
+    rtpa_stepper_clear_home_fallback_locked(motor);
 }
 
 static void rtpa_stepper_clear_move_resend_locked(struct rtpa_stepper_motor *motor)
@@ -666,7 +1007,8 @@ static void rtpa_stepper_clear_move_resend_locked(struct rtpa_stepper_motor *mot
     motor->move_resend_count = 0U;
 }
 
-static rt_uint32_t rtpa_stepper_linear_motion_preflight_locked(
+static rt_uint32_t __attribute__((unused))
+rtpa_stepper_linear_motion_preflight_legacy_locked(
     rt_uint32_t motor_id,
     const char *reason)
 {
@@ -719,7 +1061,8 @@ static rt_uint32_t rtpa_stepper_linear_motion_preflight_locked(
                        (unsigned)RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT,
                        run_ret,
                        error_ret);
-            (void)rtpa_mks_servo_can_reset(motor->cfg.can_bitrate);
+            (void)rtpa_mks_servo_can_reset(
+                motor->cfg.can_bitrate);
             rt_thread_mdelay(RTPA_MKS_LINEAR_PREFLIGHT_RETRY_MS);
         }
     }
@@ -760,6 +1103,129 @@ static rt_uint32_t rtpa_stepper_linear_motion_preflight_locked(
     return RTPA_STEPPER_RESULT_OK;
 }
 
+static rt_uint32_t rtpa_stepper_linear_motion_preflight_locked(
+    rt_uint32_t motor_id,
+    const char *reason)
+{
+    struct rtpa_stepper_motor *motor;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_uint8_t run_status = 0U;
+    rt_int32_t error_counts = 0;
+    rt_int64_t logical_position = 0;
+    rt_uint32_t attempt;
+    int run_ret = -RT_ERROR;
+    int error_ret = -RT_ERROR;
+    int position_ret = -RT_ERROR;
+
+    if (motor_id != RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        return RTPA_STEPPER_RESULT_OK;
+    }
+
+    motor = &g_motors[motor_id];
+    for (attempt = 0U;
+         attempt < RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT;
+         attempt++)
+    {
+        run_status = 0U;
+        run_ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+
+        error_counts = 0;
+        error_ret = rtpa_mks_servo_can_read_position_error(&motor->cfg,
+                                                           &error_counts);
+        if (error_ret == RT_EOK)
+        {
+            rt_kprintf("mks1 motion preflight 39H diagnostic only reason=%s",
+                       (reason != RT_NULL) ? reason : "unknown");
+            rtpa_stepper_print_i32_line_value(" error_raw", error_counts);
+            rt_kprintf("\n");
+        }
+        else
+        {
+            rt_kprintf("mks1 motion preflight 39H diagnostic only unavailable reason=%s ret=%d\n",
+                       (reason != RT_NULL) ? reason : "unknown",
+                       error_ret);
+        }
+
+        if ((run_ret == RT_EOK) &&
+            (run_status != RTPA_MKS_RUN_STATUS_STOPPED))
+        {
+            break;
+        }
+
+        position_ret = -RT_ERROR;
+        if ((run_ret == RT_EOK) &&
+            (run_status == RTPA_MKS_RUN_STATUS_STOPPED))
+        {
+            feedback.actual_position_counts = motor->actual_position_counts;
+            feedback.mks_status = motor->mks_status;
+            feedback.can_error_count = motor->can_error_count;
+            position_ret = rtpa_mks_servo_can_read_position(&motor->cfg,
+                                                             &feedback);
+            if (position_ret == RT_EOK)
+            {
+                logical_position = rtpa_stepper_motor_to_logical_counts(
+                    motor_id,
+                    feedback.actual_position_counts);
+                if (rtpa_stepper_linear_feedback_in_range(logical_position) &&
+                    rtpa_stepper_commit_hardware_position_locked(
+                        motor_id,
+                        &feedback,
+                        rt_tick_get(),
+                        "linear-motion-preflight"))
+                {
+                    motor->moving = RT_FALSE;
+                    motor->homing = RT_FALSE;
+                    rt_kprintf("mks1 motion preflight accepted reason=%s F1=1",
+                               (reason != RT_NULL) ? reason : "unknown");
+                    rtpa_stepper_print_i64_hex(" raw_motor",
+                                               feedback.actual_position_counts);
+                    rtpa_stepper_print_i64_hex(" logical", logical_position);
+                    rt_kprintf("\n");
+                    return RTPA_STEPPER_RESULT_OK;
+                }
+                position_ret = -RT_EINVAL;
+            }
+        }
+
+        if ((attempt + 1U) < RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT)
+        {
+            rt_kprintf("mks1 motion preflight transient F1/31H failure reason=%s attempt=%u/%u run_ret=%d run=%u position_ret=%d; reopen CAN and retry\n",
+                       (reason != RT_NULL) ? reason : "unknown",
+                       (unsigned)(attempt + 1U),
+                       (unsigned)RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT,
+                       run_ret,
+                       (unsigned)run_status,
+                       position_ret);
+            (void)rtpa_mks_servo_can_reset(
+                motor->cfg.can_bitrate);
+            rt_thread_mdelay(RTPA_MKS_LINEAR_PREFLIGHT_RETRY_MS);
+        }
+    }
+
+    rt_kprintf("mks1 motion preflight rejected reason=%s run_ret=%d run=%u position_ret=%d; 39H is diagnostic-only\n",
+               (reason != RT_NULL) ? reason : "unknown",
+               run_ret,
+               (unsigned)run_status,
+               position_ret);
+    if ((run_ret != RT_EOK) || (position_ret != RT_EOK))
+    {
+        motor->can_error_count++;
+    }
+    if (run_ret == RT_EOK)
+    {
+        motor->moving = (run_status != RTPA_MKS_RUN_STATUS_STOPPED);
+        motor->homing = (run_status == RTPA_MKS_RUN_STATUS_HOMING);
+        motor->enabled = motor->moving;
+    }
+    motor->initialized = RT_FALSE;
+    motor->zero_valid = RT_FALSE;
+    motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+    motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+    rtpa_stepper_status_write(motor_id);
+    return RTPA_STEPPER_RESULT_HW_ERROR;
+}
+
 static int rtpa_stepper_enable_checked_locked(rt_uint32_t motor_id,
                                               const char *reason)
 {
@@ -779,16 +1245,122 @@ static int rtpa_stepper_enable_checked_locked(rt_uint32_t motor_id,
     return rtpa_mks_servo_can_enable(&motor->cfg, RT_TRUE);
 }
 
+static rt_bool_t rtpa_stepper_run_status_is_active(rt_uint8_t run_status)
+{
+    return ((run_status == RTPA_MKS_RUN_STATUS_ACCELERATING) ||
+            (run_status == RTPA_MKS_RUN_STATUS_DECELERATING) ||
+            (run_status == RTPA_MKS_RUN_STATUS_FULL_SPEED)) ? RT_TRUE : RT_FALSE;
+}
+
+static rt_bool_t rtpa_stepper_f5_response_is_ambiguous(int ret)
+{
+    return ((ret == -RT_ETIMEOUT) || (ret == -RT_EINVAL)) ? RT_TRUE : RT_FALSE;
+}
+
+static int rtpa_stepper_reconcile_ambiguous_linear_f5_locked(
+    rt_uint32_t motor_id,
+    rt_int64_t dispatch_counts,
+    rt_uint8_t *status_out,
+    const char *reason)
+{
+    struct rtpa_stepper_motor *motor;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_uint8_t run_status = 0U;
+    rt_int64_t logical_position;
+    rt_int64_t logical_target;
+    int run_ret;
+    int position_ret = -RT_ERROR;
+
+    if ((motor_id != RTPA_STEPPER_MOTOR_LINEAR) || (status_out == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    motor = &g_motors[motor_id];
+    run_ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if ((run_ret == RT_EOK) && rtpa_stepper_run_status_is_active(run_status))
+    {
+        *status_out = 1U;
+        rt_kprintf("mks%u F5 ambiguous reply reconciled: F1 run=%u confirms active move reason=%s\n",
+                   (unsigned)motor_id,
+                   (unsigned)run_status,
+                   (reason != RT_NULL) ? reason : "unknown");
+        return RT_EOK;
+    }
+
+    if ((run_ret == RT_EOK) && (run_status == RTPA_MKS_RUN_STATUS_STOPPED))
+    {
+        feedback.actual_position_counts = motor->actual_position_counts;
+        feedback.mks_status = motor->mks_status;
+        feedback.can_error_count = motor->can_error_count;
+        position_ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+        if (position_ret == RT_EOK)
+        {
+            logical_position = rtpa_stepper_motor_to_logical_counts(
+                motor_id,
+                feedback.actual_position_counts);
+            logical_target = rtpa_stepper_motor_to_logical_counts(motor_id, dispatch_counts);
+            if (rtpa_stepper_linear_feedback_in_range(logical_position) &&
+                rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                              &feedback,
+                                                              rt_tick_get(),
+                                                              reason) &&
+                (rtpa_stepper_abs_i64(logical_position - logical_target) <=
+                 rtpa_stepper_position_tolerance(motor_id)))
+            {
+                *status_out = 2U;
+                rt_kprintf("mks%u F5 ambiguous reply reconciled: position reached target reason=%s\n",
+                           (unsigned)motor_id,
+                           (reason != RT_NULL) ? reason : "unknown");
+                return RT_EOK;
+            }
+        }
+    }
+
+    /* Keep the axis busy until the normal position watchdog proves motion or failure. */
+    *status_out = 0U;
+    rt_kprintf("mks%u F5 ambiguous reply unresolved: track pending without resend reason=%s run_ret=%d run=%u pos_ret=%d\n",
+               (unsigned)motor_id,
+               (reason != RT_NULL) ? reason : "unknown",
+               run_ret,
+               (unsigned)run_status,
+               position_ret);
+    return RT_EOK;
+}
+
+static int rtpa_stepper_recover_linear_f5_start_ack_locked(
+    rt_uint32_t motor_id,
+    rt_int64_t position_before_counts,
+    rt_int64_t dispatch_counts,
+    rt_uint32_t speed_rpm,
+    rt_uint8_t *status_out)
+{
+    if ((motor_id != RTPA_STEPPER_MOTOR_LINEAR) ||
+        (status_out == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    (void)position_before_counts;
+    (void)speed_rpm;
+    rt_kprintf("mks%u F5 start ACK ambiguous: no redispatch; reconcile with F1/31H",
+               (unsigned)motor_id);
+    rtpa_stepper_print_i64_hex("target", dispatch_counts);
+    rt_kprintf("\n");
+    return rtpa_stepper_reconcile_ambiguous_linear_f5_locked(
+        motor_id,
+        dispatch_counts,
+        status_out,
+        "f5-single-dispatch");
+}
+
 static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
                                                         rt_tick_t now)
 {
     struct rtpa_stepper_motor *motor;
     rt_uint32_t wait_ms;
-    rt_uint32_t safety_result;
     rt_uint8_t mks_status = 0U;
     rt_int64_t retry_counts;
-    rt_int64_t min_retry_counts;
-    rt_int64_t max_retry_counts;
     int ret;
 
     if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
@@ -797,6 +1369,12 @@ static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
     }
 
     motor = &g_motors[motor_id];
+    if (motor_id != RTPA_STEPPER_MOTOR_TURNTABLE)
+    {
+        rt_kprintf("mks%u linear F5 retry blocked: one physical dispatch per command\n",
+                   (unsigned)motor_id);
+        return RT_FALSE;
+    }
     if (!motor->moving || motor->homing ||
         !motor->move_dispatch_absolute ||
         motor->move_dispatch_pulse_rel ||
@@ -805,118 +1383,35 @@ static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
         return RT_FALSE;
     }
 
-    if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
-    {
-        if (rtpa_stepper_linear_motion_preflight_locked(
-                motor_id,
-                "absolute-retry") != RTPA_STEPPER_RESULT_OK)
-        {
-            rtpa_stepper_fail_motion_locked(motor_id,
-                                            RTPA_STEPPER_RESULT_HW_ERROR);
-            rtpa_stepper_status_write(motor_id);
-            return RT_TRUE;
-        }
-        safety_result = rtpa_stepper_low_height_gimbal_guard_locked(
-            motor_id,
-            motor->target_position_counts,
-            "absolute-retry");
-        if (safety_result != RTPA_STEPPER_RESULT_OK)
-        {
-            rt_kprintf("mks%u absolute retry blocked by current safety envelope result=%u\n",
-                       (unsigned)motor_id,
-                       (unsigned)safety_result);
-            rtpa_stepper_fail_motion_locked(motor_id, safety_result);
-            rtpa_stepper_status_write(motor_id);
-            return RT_TRUE;
-        }
-    }
-
     motor->move_resend_count++;
     retry_counts = motor->move_dispatch_counts;
-    if (motor_id == RTPA_STEPPER_MOTOR_TURNTABLE)
+    if (motor->move_resend_count == 1U)
     {
-        if (motor->move_resend_count == 1U)
-        {
-            retry_counts += 1LL;
-        }
-        else if (motor->move_resend_count == 2U)
-        {
-            retry_counts -= 1LL;
-        }
-        else
-        {
-            retry_counts += 2LL;
-        }
+        retry_counts += 1LL;
+    }
+    else if (motor->move_resend_count == 2U)
+    {
+        retry_counts -= 1LL;
+    }
+    else
+    {
+        retry_counts += 2LL;
+    }
 
-        if (retry_counts > 0x7FFFFFLL)
-        {
-            retry_counts = motor->move_dispatch_counts - 1LL;
-        }
-        else if (retry_counts < -0x800000LL)
-        {
-            retry_counts = motor->move_dispatch_counts + 1LL;
-        }
-    }
-    else if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
+    if (retry_counts > 0x7FFFFFLL)
     {
-        if (motor->move_resend_count == 1U)
-        {
-            retry_counts += 1LL;
-        }
-        else if (motor->move_resend_count == 2U)
-        {
-            retry_counts -= 1LL;
-        }
-        else
-        {
-            retry_counts += 2LL;
-        }
+        retry_counts = motor->move_dispatch_counts - 1LL;
+    }
+    else if (retry_counts < -0x800000LL)
+    {
+        retry_counts = motor->move_dispatch_counts + 1LL;
+    }
 
-        min_retry_counts = rtpa_stepper_logical_to_motor_counts(
-            motor_id,
-            rtpa_mks_linear_um_to_counts((rt_int32_t)RTPA_MKS_LINEAR_LIMIT_MIN_UM));
-        max_retry_counts = rtpa_stepper_logical_to_motor_counts(
-            motor_id,
-            rtpa_mks_linear_um_to_counts((rt_int32_t)RTPA_MKS_LINEAR_LIMIT_MAX_UM));
-        if (min_retry_counts > max_retry_counts)
-        {
-            rt_int64_t swap = min_retry_counts;
-
-            min_retry_counts = max_retry_counts;
-            max_retry_counts = swap;
-        }
-        if (retry_counts > max_retry_counts)
-        {
-            retry_counts = motor->move_dispatch_counts - 1LL;
-        }
-        else if (retry_counts < min_retry_counts)
-        {
-            retry_counts = motor->move_dispatch_counts + 1LL;
-        }
-    }
-    ret = RT_EOK;
-    if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
-    {
-        ret = rtpa_stepper_enable_checked_locked(motor_id, "absolute-retry-enable");
-        if (ret == RT_EOK)
-        {
-            motor->enabled = RT_TRUE;
-            ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg,
-                                                   RTPA_MKS_WORK_MODE_SR_VFOC);
-        }
-        if (ret == RT_EOK)
-        {
-            (void)rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
-        }
-    }
-    if (ret == RT_EOK)
-    {
-        ret = rtpa_mks_servo_can_move_start(&motor->cfg,
-                                            RT_TRUE,
-                                            retry_counts,
-                                            motor->move_dispatch_speed_rpm,
-                                            &mks_status);
-    }
+    ret = rtpa_mks_servo_can_move_start(&motor->cfg,
+                                        RT_TRUE,
+                                        retry_counts,
+                                        motor->move_dispatch_speed_rpm,
+                                        &mks_status);
 
     if (ret != RT_EOK)
     {
@@ -939,34 +1434,18 @@ static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
     motor->last_error = RTPA_STEPPER_RESULT_OK;
     motor->feedback_fail_count = 0U;
     motor->move_last_feedback_counts = motor->actual_position_counts;
+    motor->move_position_generation = motor->position_generation;
+    rtpa_stepper_invalidate_position_evidence_locked(motor);
 
-    if (motor_id == RTPA_STEPPER_MOTOR_TURNTABLE)
-    {
-        wait_ms = rtpa_stepper_turntable_blind_wait_ms(
-            motor->target_position_counts - motor->actual_position_counts,
-            motor->move_dispatch_speed_rpm,
-            RTPA_MKS_MOVE_TIMEOUT_MS);
-        motor->turntable_blind_wait_ms = wait_ms;
-        motor->turntable_blind_done_tick =
-            now + rt_tick_from_millisecond((rt_int32_t)wait_ms);
-        motor->turntable_blind_move = RT_TRUE;
-        motor->next_feedback_tick = motor->turntable_blind_done_tick;
-    }
-    else
-    {
-        wait_ms = rtpa_stepper_linear_blind_wait_ms(
-            motor->target_position_counts - motor->actual_position_counts,
-            motor->move_dispatch_speed_rpm,
-            RTPA_MKS_MOVE_TIMEOUT_MS);
-        motor->linear_blind_wait_ms = wait_ms;
-        motor->linear_blind_done_tick =
-            now + rt_tick_from_millisecond((rt_int32_t)wait_ms);
-        motor->linear_blind_move = RT_TRUE;
-        motor->next_feedback_tick = motor->linear_blind_done_tick;
-        motor->linear_no_progress_check_tick =
-            now + rt_tick_from_millisecond(
-                (rt_int32_t)RTPA_MKS_LINEAR_NO_PROGRESS_FAIL_MS);
-    }
+    wait_ms = rtpa_stepper_turntable_blind_wait_ms(
+        motor->target_position_counts - motor->actual_position_counts,
+        motor->move_dispatch_speed_rpm,
+        RTPA_MKS_MOVE_TIMEOUT_MS);
+    motor->turntable_blind_wait_ms = wait_ms;
+    motor->turntable_blind_done_tick =
+        now + rt_tick_from_millisecond((rt_int32_t)wait_ms);
+    motor->turntable_blind_move = RT_TRUE;
+    motor->next_feedback_tick = motor->turntable_blind_done_tick;
 
     rt_kprintf("mks%u feedback unchanged; resend absolute move retry=%u",
                (unsigned)motor_id,
@@ -982,6 +1461,12 @@ static rt_bool_t rtpa_stepper_retry_absolute_move_locked(rt_uint32_t motor_id,
 static void rtpa_stepper_finish_move_locked(rt_uint32_t motor_id)
 {
     struct rtpa_stepper_motor *motor = &g_motors[motor_id];
+
+    if (!rtpa_stepper_position_evidence_fresh_locked(motor))
+    {
+        rtpa_stepper_fail_motion_locked(motor_id, RTPA_STEPPER_RESULT_HW_ERROR);
+        return;
+    }
 
     motor->moving = RT_FALSE;
     motor->homing = RT_FALSE;
@@ -1013,11 +1498,12 @@ static void rtpa_stepper_finish_home_locked(rt_uint32_t motor_id)
     motor->linear_blind_move = RT_FALSE;
     motor->linear_blind_wait_ms = 0U;
     motor->linear_no_progress_check_tick = 0U;
-    rtpa_stepper_clear_home_fallback_locked(motor);
+    rtpa_stepper_reset_home_transient_locked(motor);
     rtpa_stepper_clear_move_resend_locked(motor);
     motor->initialized = RT_TRUE;
     motor->enabled = RT_TRUE;
     motor->zero_valid = RT_TRUE;
+    motor->home_protocol_trusted_this_boot = RT_TRUE;
     motor->target_position_counts = 0;
     motor->actual_position_counts = 0;
     motor->last_result = RTPA_STEPPER_RESULT_OK;
@@ -1073,40 +1559,19 @@ static rt_bool_t rtpa_stepper_position_probe_fallback_locked(rt_uint32_t motor_i
         return RT_FALSE;
     }
 
-    if (!rtpa_stepper_axis_is_turntable(motor_id))
+    if (!rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                      &feedback,
+                                                      rt_tick_get(),
+                                                      reason))
     {
-        rt_int64_t logical_counts =
-            rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-        if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
-                                                       logical_counts,
-                                                       reason))
-        {
-            motor->mks_status = feedback.mks_status;
-            motor->can_error_count = feedback.can_error_count;
-            motor->stall_status = 0U;
-            if (rtpa_stepper_target_mismatch_locked(motor_id, &mismatch_delta))
-            {
-                rtpa_stepper_mark_target_mismatch_locked(motor_id,
-                                                         "position-fallback-guard",
-                                                         mismatch_delta);
-            }
-            else
-            {
-                motor->last_result = RTPA_STEPPER_RESULT_OK;
-                motor->last_error = RTPA_STEPPER_RESULT_OK;
-            }
-            motor->feedback_fail_count = 0U;
-            rtpa_stepper_status_write(motor_id);
-            rt_kprintf("mks%u position fallback keep software position reason=%s\n",
-                       (unsigned)motor_id,
-                       (reason != RT_NULL) ? reason : "unknown");
-            return RT_TRUE;
-        }
-        motor->actual_position_counts = logical_counts;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u position fallback rejected hardware position reason=%s\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown");
+        return RT_FALSE;
     }
-    motor->mks_status = feedback.mks_status;
-    motor->can_error_count = feedback.can_error_count;
-    motor->stall_status = 0U;
     if (rtpa_stepper_target_mismatch_locked(motor_id, &mismatch_delta))
     {
         rtpa_stepper_mark_target_mismatch_locked(motor_id,
@@ -1131,184 +1596,6 @@ static rt_bool_t rtpa_stepper_position_probe_fallback_locked(rt_uint32_t motor_i
     return RT_TRUE;
 }
 
-static rt_bool_t rtpa_stepper_reboot_driver_locked(rt_uint32_t motor_id, const char *reason)
-{
-    struct rtpa_mks_motor_feedback feedback;
-    struct rtpa_stepper_motor *motor;
-    rt_bool_t reboot_preserve_result = RT_FALSE;
-    rt_uint32_t reboot_last_result = RTPA_STEPPER_RESULT_OK;
-    rt_uint32_t reboot_last_error = RTPA_STEPPER_RESULT_OK;
-    rt_int64_t reboot_delta = 0;
-    int ret;
-
-    if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
-    {
-        return RT_FALSE;
-    }
-
-    motor = &g_motors[motor_id];
-    reboot_last_result = motor->last_result;
-    reboot_last_error = motor->last_error;
-    if ((reboot_last_result == RTPA_STEPPER_RESULT_OK) &&
-        (reboot_last_error != RTPA_STEPPER_RESULT_OK))
-    {
-        reboot_last_result = RTPA_STEPPER_RESULT_HW_ERROR;
-    }
-    if ((reboot_last_error == RTPA_STEPPER_RESULT_OK) &&
-        (reboot_last_result != RTPA_STEPPER_RESULT_OK))
-    {
-        reboot_last_error = reboot_last_result;
-    }
-    rt_kprintf("mks%u recover: soft reboot driver reason=%s\n",
-               (unsigned)motor_id,
-               (reason != RT_NULL) ? reason : "unknown");
-
-    ret = rtpa_mks_servo_can_clear_stall(&motor->cfg);
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover pre-clear-stall failed reason=%s ret=%d can_err=%u, continue to soft reboot\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
-    }
-    else
-    {
-        rt_kprintf("mks%u recover pre-clear-stall ok before soft reboot reason=%s\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown");
-        rt_thread_mdelay(RTPA_MKS_STALL_RECOVER_SETTLE_MS);
-    }
-
-    ret = rtpa_mks_servo_can_reboot(&motor->cfg);
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover reboot command failed reason=%s ret=%d can_err=%u\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
-        return RT_FALSE;
-    }
-
-    rt_thread_mdelay(RTPA_MKS_DRIVER_REBOOT_WAIT_MS);
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover reboot reply-mode failed reason=%s ret=%d can_err=%u\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
-        return RT_FALSE;
-    }
-
-    ret = rtpa_stepper_enable_checked_locked(motor_id, "reboot-rearm");
-    if (ret == RT_EOK)
-    {
-        ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg, RTPA_MKS_WORK_MODE_SR_VFOC);
-    }
-    if (ret == RT_EOK)
-    {
-        (void)rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
-    }
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover reboot rearm failed reason=%s ret=%d can_err=%u\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
-        return RT_FALSE;
-    }
-
-    feedback.actual_position_counts = motor->actual_position_counts;
-    feedback.mks_status = motor->mks_status;
-    feedback.can_error_count = motor->can_error_count;
-    ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover reboot position verify failed reason=%s ret=%d can_err=%u\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
-        return RT_FALSE;
-    }
-
-    {
-        rt_int64_t logical_counts =
-            rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-        if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
-                                                       logical_counts,
-                                                       reason))
-        {
-            rt_kprintf("mks%u recover reboot keep software position reason=%s\n",
-                       (unsigned)motor_id,
-                       (reason != RT_NULL) ? reason : "unknown");
-        }
-        else
-        {
-            motor->actual_position_counts = logical_counts;
-        }
-    }
-    motor->mks_status = feedback.mks_status;
-    motor->can_error_count = feedback.can_error_count;
-    motor->initialized = RT_TRUE;
-    motor->enabled = RT_TRUE;
-    motor->stall_status = 0U;
-    if (motor->zero_valid)
-    {
-        reboot_delta = rtpa_stepper_abs_i64(motor->target_position_counts -
-                                            motor->actual_position_counts);
-        if (reboot_delta > rtpa_stepper_position_tolerance(motor_id))
-        {
-            reboot_preserve_result = RT_TRUE;
-            if (reboot_last_result == RTPA_STEPPER_RESULT_OK)
-            {
-                reboot_last_result = RTPA_STEPPER_RESULT_HW_ERROR;
-            }
-            if (reboot_last_error == RTPA_STEPPER_RESULT_OK)
-            {
-                reboot_last_error = reboot_last_result;
-            }
-        }
-    }
-    if (reboot_preserve_result)
-    {
-        motor->last_result = reboot_last_result;
-        motor->last_error = reboot_last_error;
-        rt_kprintf("mks%u recover reboot ok but preserve motion error reason=%s result=%u error=%u",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   (unsigned)motor->last_result,
-                   (unsigned)motor->last_error);
-        rtpa_stepper_print_i64_hex("delta", reboot_delta);
-        rtpa_stepper_print_i64_hex("actual", motor->actual_position_counts);
-        rtpa_stepper_print_i64_hex("target", motor->target_position_counts);
-        rt_kprintf("\n");
-    }
-    else
-    {
-        motor->last_result = RTPA_STEPPER_RESULT_OK;
-        motor->last_error = RTPA_STEPPER_RESULT_OK;
-    }
-    motor->feedback_fail_count = 0U;
-    motor->recover_fail_count = 0U;
-    motor->recover_count++;
-    rtpa_stepper_status_write(motor_id);
-    rt_kprintf("mks%u recover reboot ok reason=%s count=%u\n",
-               (unsigned)motor_id,
-               (reason != RT_NULL) ? reason : "unknown",
-               (unsigned)motor->recover_count);
-    return RT_TRUE;
-}
-
 static rt_bool_t rtpa_stepper_confirm_linear_zero_locked(rt_uint32_t motor_id,
                                                          const char *reason)
 {
@@ -1325,6 +1612,10 @@ static rt_bool_t rtpa_stepper_confirm_linear_zero_locked(rt_uint32_t motor_id,
 
     motor = &g_motors[motor_id];
     motor->zero_valid = RT_FALSE;
+    motor->target_position_counts = 0;
+    motor->move_position_generation = motor->position_generation;
+    motor->start_tick = rt_tick_get();
+    rtpa_stepper_invalidate_position_evidence_locked(motor);
 
     ret = rtpa_mks_servo_can_set_zero_status(&motor->cfg, &status);
     motor->mks_status = status;
@@ -1362,19 +1653,25 @@ static rt_bool_t rtpa_stepper_confirm_linear_zero_locked(rt_uint32_t motor_id,
         return RT_FALSE;
     }
 
-    logical_counts =
-        rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-    motor->mks_status = feedback.mks_status;
-    motor->can_error_count = feedback.can_error_count;
-    motor->actual_position_counts = logical_counts;
-    if (rtpa_stepper_abs_i64(logical_counts) > RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS)
+    if (!rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                      &feedback,
+                                                      rt_tick_get(),
+                                                      reason))
+    {
+        motor->initialized = RT_FALSE;
+        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+        return RT_FALSE;
+    }
+    logical_counts = motor->actual_position_counts;
+    if (rtpa_stepper_abs_i64(logical_counts) >
+        RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS)
     {
         motor->initialized = RT_FALSE;
         motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
         rt_kprintf("mks%u %s: zero readback outside tolerance",
                    (unsigned)motor_id,
                    reason);
-        rtpa_stepper_print_i64_hex("actual", logical_counts);
+        rtpa_stepper_print_i64_hex("actual", motor->actual_position_counts);
         rt_kprintf(" tolerance=%u\n",
                    (unsigned)RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS);
         return RT_FALSE;
@@ -1513,7 +1810,10 @@ static rt_bool_t rtpa_stepper_confirm_linear_home_position_lossy_locked(rt_uint3
         ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
         if (ret != RT_EOK)
         {
-            motor->can_error_count++;
+            if (ret != -RT_ETIMEOUT)
+            {
+                motor->can_error_count++;
+            }
             rt_thread_mdelay(RTPA_MKS_HOME_POSITION_CONFIRM_POLL_MS);
             continue;
         }
@@ -1564,13 +1864,71 @@ static rt_bool_t rtpa_stepper_confirm_linear_home_position_lossy_locked(rt_uint3
     return RT_FALSE;
 }
 
-static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
+static rt_bool_t rtpa_stepper_rearm_home_endpoint_locked(rt_uint32_t motor_id)
+{
+    struct rtpa_stepper_motor *motor;
+    int clear_ret;
+    int enable_ret;
+    int mode_ret = -RT_ERROR;
+    int sync_ret = -RT_ERROR;
+
+    if (motor_id != RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        return RT_FALSE;
+    }
+
+    motor = &g_motors[motor_id];
+    clear_ret = rtpa_mks_servo_can_clear_stall(&motor->cfg);
+    rt_thread_mdelay(RTPA_MKS_STALL_RECOVER_SETTLE_MS);
+    enable_ret = rtpa_stepper_enable_checked_locked(motor_id,
+                                                    "home-endpoint-rearm");
+    if (enable_ret == RT_EOK)
+    {
+        mode_ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg,
+                                                    RTPA_MKS_WORK_MODE_SR_VFOC);
+    }
+    if (mode_ret == RT_EOK)
+    {
+        sync_ret = rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
+    }
+
+    rt_kprintf("mks%u home endpoint rearm: clear=%d enable=%d mode=%d sync=%d\n",
+               (unsigned)motor_id,
+               clear_ret,
+               enable_ret,
+               mode_ret,
+               sync_ret);
+
+    /* V1.0.9 can report clear status 0 after mechanical HOME while the
+     * following enable and mode transactions already prove recovery. */
+    if ((enable_ret != RT_EOK) ||
+        (mode_ret != RT_EOK) ||
+        (sync_ret != RT_EOK))
+    {
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        motor->enabled = RT_FALSE;
+        return RT_FALSE;
+    }
+
+    motor->initialized = RT_TRUE;
+    motor->enabled = RT_TRUE;
+    motor->stall_status = 0U;
+    motor->mks_status = 0U;
+    motor->feedback_fail_count = 0U;
+    motor->recover_fail_count = 0U;
+    return RT_TRUE;
+}
+
+static rt_bool_t __attribute__((unused))
+rtpa_stepper_complete_linear_home_legacy_locked(rt_uint32_t motor_id)
 {
     struct rtpa_stepper_motor *motor;
     rt_uint8_t single_status = 0U;
     rt_uint8_t limit_status = 0U;
     rt_bool_t home_confirmed = RT_FALSE;
     rt_bool_t home_status_valid = RT_FALSE;
+    rt_int64_t home_travel_counts = 0;
     rt_uint32_t status_attempt;
     int ret;
 
@@ -1594,8 +1952,11 @@ static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
             motor->mks_status = limit_status;
             break;
         }
-        motor->can_error_count++;
-        motor->last_error = (rt_uint32_t)(-ret);
+        if (ret != -RT_ETIMEOUT)
+        {
+            motor->can_error_count++;
+            motor->last_error = (rt_uint32_t)(-ret);
+        }
         if ((status_attempt + 1U) < RTPA_MKS_HOME_STATUS_CONFIRM_ATTEMPTS)
         {
             rt_thread_mdelay(RTPA_MKS_HOME_STATUS_CONFIRM_RETRY_MS);
@@ -1604,24 +1965,32 @@ static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
 
     if (!home_status_valid)
     {
-        rt_kprintf("mks%u home complete: 3BH unavailable after %u attempts, require start-to-end position evidence\n",
+        rt_kprintf("mks%u home complete: 3BH unavailable after %u attempts, require stopped and start-to-end position evidence\n",
                    (unsigned)motor_id,
                    (unsigned)RTPA_MKS_HOME_STATUS_CONFIRM_ATTEMPTS);
+        if (!rtpa_stepper_rearm_home_endpoint_locked(motor_id))
+        {
+            motor->initialized = RT_FALSE;
+            motor->zero_valid = RT_FALSE;
+            rt_kprintf("mks%u home complete: endpoint protection rearm failed, zero not trusted\n",
+                       (unsigned)motor_id);
+            return RT_FALSE;
+        }
+        if (!rtpa_stepper_linear_driver_stopped_locked(
+                motor_id,
+                "home-status-unavailable"))
+        {
+            motor->initialized = RT_FALSE;
+            motor->zero_valid = RT_FALSE;
+            rt_kprintf("mks%u home complete: driver is not explicitly stopped, zero not trusted\n",
+                       (unsigned)motor_id);
+            return RT_FALSE;
+        }
         if (!motor->home_start_zero_valid &&
             (motor->home_start_position_counts <=
              rtpa_mks_linear_um_to_counts(
                  (rt_int32_t)RTPA_MKS_LINEAR_HOME_ENDPOINT_MAX_UM)))
         {
-            if (!rtpa_stepper_linear_driver_stopped_locked(
-                    motor_id,
-                    "home-untrusted-low-end"))
-            {
-                motor->initialized = RT_FALSE;
-                motor->zero_valid = RT_FALSE;
-                rt_kprintf("mks%u home complete: untrusted low-end start is not stopped, zero not trusted\n",
-                           (unsigned)motor_id);
-                return RT_FALSE;
-            }
             rt_kprintf("mks%u home complete: untrusted low-end start stopped; require stable endpoint evidence\n",
                        (unsigned)motor_id);
         }
@@ -1669,6 +2038,33 @@ static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
     home_confirmed = home_status_valid ?
         rtpa_stepper_confirm_linear_home_position_locked(motor_id) :
         rtpa_stepper_confirm_linear_home_position_lossy_locked(motor_id);
+    if (home_confirmed &&
+        !home_status_valid &&
+        !motor->home_start_zero_valid &&
+        (motor->home_start_position_counts >
+         rtpa_mks_linear_um_to_counts(
+             (rt_int32_t)RTPA_MKS_LINEAR_HOME_ENDPOINT_MAX_UM)))
+    {
+        home_travel_counts = motor->home_start_position_counts -
+                             motor->actual_position_counts;
+        if (home_travel_counts <
+            rtpa_mks_linear_um_to_counts(
+                (rt_int32_t)RTPA_MKS_LINEAR_HOME_UNTRUSTED_MIN_TRAVEL_UM))
+        {
+            motor->initialized = RT_FALSE;
+            motor->zero_valid = RT_FALSE;
+            rt_kprintf("mks%u home complete: untrusted high start lacks minimum travel",
+                       (unsigned)motor_id);
+            rtpa_stepper_print_i64_hex("travel", home_travel_counts);
+            rt_kprintf(" min_um=%u\n",
+                       (unsigned)RTPA_MKS_LINEAR_HOME_UNTRUSTED_MIN_TRAVEL_UM);
+            return RT_FALSE;
+        }
+        rt_kprintf("mks%u home complete: untrusted high start travel confirmed",
+                   (unsigned)motor_id);
+        rtpa_stepper_print_i64_hex("travel", home_travel_counts);
+        rt_kprintf("\n");
+    }
     if (home_confirmed)
     {
         if (home_status_valid)
@@ -1719,10 +2115,15 @@ static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
         return RT_FALSE;
     }
 
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
-    if (ret == RT_EOK)
+    if (rtpa_stepper_restore_normal_reply_mode_locked(motor_id,
+                                                       "home-rearm"))
     {
-        ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg, RTPA_MKS_WORK_MODE_SR_VFOC);
+        ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg,
+                                               RTPA_MKS_WORK_MODE_SR_VFOC);
+    }
+    else
+    {
+        ret = -RT_ERROR;
     }
     if (ret == RT_EOK)
     {
@@ -1747,6 +2148,106 @@ static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
     return RT_TRUE;
 }
 
+static rt_bool_t rtpa_stepper_complete_linear_home_locked(rt_uint32_t motor_id)
+{
+    struct rtpa_stepper_motor *motor;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_int64_t logical_counts;
+    rt_uint8_t run_status = 0U;
+    int ret;
+
+    if (motor_id != RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        return RT_FALSE;
+    }
+
+    motor = &g_motors[motor_id];
+    if (!motor->homing || !motor->home_protocol_complete)
+    {
+        return RT_FALSE;
+    }
+
+    if (!rtpa_stepper_confirm_linear_home_position_locked(motor_id))
+    {
+        rt_kprintf("mks%u home F1 completion: 31H endpoint samples rejected\n",
+                   (unsigned)motor_id);
+        return RT_FALSE;
+    }
+
+    feedback.actual_position_counts = motor->actual_position_counts;
+    feedback.mks_status = motor->mks_status;
+    feedback.can_error_count = motor->can_error_count;
+    ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+    if (ret != RT_EOK)
+    {
+        motor->can_error_count++;
+        rt_kprintf("mks%u home F1 completion: final 31H read failed ret=%d can_err=%u\n",
+                   (unsigned)motor_id,
+                   ret,
+                   (unsigned)motor->can_error_count);
+        return RT_FALSE;
+    }
+
+    logical_counts = rtpa_stepper_motor_to_logical_counts(
+        motor_id,
+        feedback.actual_position_counts);
+    if (!rtpa_stepper_linear_feedback_in_range(logical_counts) ||
+        (rtpa_stepper_abs_i64(logical_counts) >
+         RTPA_MKS_HOME_POSITION_TOLERANCE_COUNTS) ||
+        !rtpa_stepper_commit_hardware_position_locked(
+            motor_id,
+            &feedback,
+            rt_tick_get(),
+            "home-f1-transition"))
+    {
+        rt_kprintf("mks%u home F1 completion: final 31H is not mechanical zero",
+                   (unsigned)motor_id);
+        rtpa_stepper_print_i64_hex("raw_motor", feedback.actual_position_counts);
+        rtpa_stepper_print_i64_hex("logical", logical_counts);
+        rt_kprintf(" tolerance=%u\n",
+                   (unsigned)RTPA_MKS_HOME_POSITION_TOLERANCE_COUNTS);
+        return RT_FALSE;
+    }
+
+    ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if ((ret != RT_EOK) ||
+        (run_status != RTPA_MKS_RUN_STATUS_STOPPED))
+    {
+        if (ret != RT_EOK)
+        {
+            motor->can_error_count++;
+        }
+        rt_kprintf("mks%u home F1 completion: final stopped check failed ret=%d run=%u can_err=%u\n",
+                   (unsigned)motor_id,
+                   ret,
+                   (unsigned)run_status,
+                   (unsigned)motor->can_error_count);
+        return RT_FALSE;
+    }
+
+    motor->home_last_run_status = run_status;
+    if (!rtpa_stepper_restore_normal_reply_mode_locked(
+            motor_id,
+            "home-success"))
+    {
+        rt_kprintf("mks%u home completion blocked: mode00 ACK not confirmed\n",
+                   (unsigned)motor_id);
+        return RT_FALSE;
+    }
+    if (!rtpa_stepper_confirm_linear_zero_locked(motor_id, "home-complete"))
+    {
+        rt_kprintf("mks%u home completion blocked: 92H zero confirmation failed\n",
+                   (unsigned)motor_id);
+        return RT_FALSE;
+    }
+    rt_kprintf("mks%u home complete evidence=91-status2-or-fresh-3B+31H+F1-1",
+               (unsigned)motor_id);
+    rtpa_stepper_print_i64_hex("raw_motor", feedback.actual_position_counts);
+    rtpa_stepper_print_i64_hex("logical_before_zero", logical_counts);
+    rt_kprintf(" polls=%u\n", (unsigned)motor->home_run_status_poll_count);
+    return RT_TRUE;
+}
+
 static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const char *reason)
 {
     struct rtpa_mks_motor_feedback feedback;
@@ -1755,7 +2256,9 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
     rt_bool_t recover_preserve_result = RT_FALSE;
     rt_uint32_t recover_last_result = RTPA_STEPPER_RESULT_OK;
     rt_uint32_t recover_last_error = RTPA_STEPPER_RESULT_OK;
+    rt_uint32_t recovery_position_generation;
     rt_int64_t recover_delta = 0;
+    int stall_read_ret;
     int ret;
 
     if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
@@ -1764,6 +2267,7 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
     }
 
     motor = &g_motors[motor_id];
+    recovery_position_generation = motor->position_generation;
     recover_last_result = motor->last_result;
     recover_last_error = motor->last_error;
     if ((recover_last_result == RTPA_STEPPER_RESULT_OK) &&
@@ -1776,50 +2280,46 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
     {
         recover_last_error = recover_last_result;
     }
-    if (motor->zero_valid)
+    ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             reason);
+    if ((ret == RT_EOK) &&
+        !rtpa_stepper_reply_mode_confirmed_locked(motor,
+                                                  RT_TRUE,
+                                                  RT_FALSE))
     {
-        recover_delta = rtpa_stepper_abs_i64(motor->target_position_counts -
-                                             motor->actual_position_counts);
-        if (recover_delta > rtpa_stepper_position_tolerance(motor_id))
-        {
-            recover_preserve_result = RT_TRUE;
-            if (recover_last_result == RTPA_STEPPER_RESULT_OK)
-            {
-                recover_last_result = RTPA_STEPPER_RESULT_HW_ERROR;
-            }
-            if (recover_last_error == RTPA_STEPPER_RESULT_OK)
-            {
-                recover_last_error = recover_last_result;
-            }
-        }
+        ret = -RT_ETIMEOUT;
     }
-
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
     if (ret != RT_EOK)
     {
         motor->can_error_count++;
-        rt_kprintf("mks%u recover reply-mode failed reason=%s ret=%d can_err=%u, continue\n",
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (rt_uint32_t)(-ret);
+        motor->recover_fail_count++;
+        motor->initialized = RT_FALSE;
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u recover reply-mode failed reason=%s ret=%d can_err=%u; abort CAN recovery\n",
                    (unsigned)motor_id,
                    (reason != RT_NULL) ? reason : "unknown",
                    ret,
                    (unsigned)motor->can_error_count);
+        return RT_FALSE;
     }
 
     ret = rtpa_mks_servo_can_read_stall_status(&motor->cfg, &stall_status);
+    stall_read_ret = ret;
     if (ret != RT_EOK)
     {
-        motor->can_error_count++;
-        rt_kprintf("mks%u recover read-stall failed reason=%s ret=%d can_err=%u, try position fallback\n",
+        rt_kprintf("mks%u recover read-stall failed reason=%s ret=%d, try position fallback\n",
                    (unsigned)motor_id,
                    (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
+                   ret);
         if (!rtpa_stepper_position_probe_fallback_locked(motor_id, "recover-read-stall"))
         {
-            if (rtpa_stepper_reboot_driver_locked(motor_id, reason))
-            {
-                return RT_TRUE;
-            }
+            motor->can_error_count++;
             motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
             motor->last_error = (rt_uint32_t)(-ret);
             motor->recover_fail_count++;
@@ -1832,6 +2332,21 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
                        (unsigned)RTPA_MKS_STALL_RECOVER_FAIL_LIMIT);
             return RT_FALSE;
         }
+        if (stall_read_ret != -RT_ETIMEOUT)
+        {
+            motor->can_error_count++;
+            rt_kprintf("mks%u recover read-stall protocol error recovered reason=%s ret=%d can_err=%u\n",
+                       (unsigned)motor_id,
+                       (reason != RT_NULL) ? reason : "unknown",
+                       stall_read_ret,
+                       (unsigned)motor->can_error_count);
+        }
+        else
+        {
+            rt_kprintf("mks%u recover read-stall timeout recovered reason=%s; CAN error count unchanged\n",
+                       (unsigned)motor_id,
+                       (reason != RT_NULL) ? reason : "unknown");
+        }
         stall_status = 0U;
     }
 
@@ -1842,10 +2357,6 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
         ret = rtpa_mks_servo_can_clear_stall(&motor->cfg);
         if (ret != RT_EOK)
         {
-            if (rtpa_stepper_reboot_driver_locked(motor_id, reason))
-            {
-                return RT_TRUE;
-            }
             motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
             motor->last_error = (rt_uint32_t)(-ret);
             motor->can_error_count++;
@@ -1905,29 +2416,44 @@ static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const 
     ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
     if (ret == RT_EOK)
     {
-        if (!rtpa_stepper_axis_is_turntable(motor_id))
+        if (!rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                          &feedback,
+                                                          rt_tick_get(),
+                                                          reason))
         {
-            rt_int64_t logical_counts =
-                rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-            if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
-                                                           logical_counts,
-                                                           reason))
-            {
-                rt_kprintf("mks%u recover keep software position reason=%s\n",
-                           (unsigned)motor_id,
-                           (reason != RT_NULL) ? reason : "unknown");
-            }
-            else
-            {
-                motor->actual_position_counts = logical_counts;
-            }
+            recover_preserve_result = RT_TRUE;
         }
-        motor->mks_status = feedback.mks_status;
-        motor->can_error_count = feedback.can_error_count;
     }
     else
     {
         motor->can_error_count++;
+    }
+
+    if (!motor->position_valid ||
+        (motor->position_source != RTPA_STEPPER_POSITION_SOURCE_HARDWARE_0X31) ||
+        (motor->position_generation == recovery_position_generation))
+    {
+        recover_preserve_result = RT_TRUE;
+    }
+    else if (motor->zero_valid)
+    {
+        recover_delta = rtpa_stepper_abs_i64(motor->target_position_counts -
+                                             motor->actual_position_counts);
+        if (recover_delta > rtpa_stepper_position_tolerance(motor_id))
+        {
+            recover_preserve_result = RT_TRUE;
+        }
+    }
+    if (recover_preserve_result)
+    {
+        if (recover_last_result == RTPA_STEPPER_RESULT_OK)
+        {
+            recover_last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        }
+        if (recover_last_error == RTPA_STEPPER_RESULT_OK)
+        {
+            recover_last_error = recover_last_result;
+        }
     }
 
     motor->stall_status = 0U;
@@ -2124,12 +2650,21 @@ static rt_bool_t rtpa_stepper_probe_axis_online_locked(rt_uint32_t motor_id,
     ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
     if (ret != RT_EOK)
     {
-        motor->can_error_count++;
-        rt_kprintf("mks%u online probe failed reason=%s ret=%d can_err=%u\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
+        if (ret != -RT_ETIMEOUT)
+        {
+            motor->can_error_count++;
+            rt_kprintf("mks%u online probe failed reason=%s ret=%d can_err=%u\n",
+                       (unsigned)motor_id,
+                       (reason != RT_NULL) ? reason : "unknown",
+                       ret,
+                       (unsigned)motor->can_error_count);
+        }
+        else
+        {
+            rt_kprintf("mks%u online probe watchdog timeout is recoverable; CAN error count unchanged reason=%s\n",
+                       (unsigned)motor_id,
+                       (reason != RT_NULL) ? reason : "unknown");
+        }
         return RT_FALSE;
     }
 
@@ -2254,12 +2789,60 @@ static rt_int64_t rtpa_stepper_unwrap_turntable_feedback_locked(
     const rt_int64_t full_turn = RTPA_MKS_TURNTABLE_FULL_TURN_COUNTS;
     const rt_int64_t half_turn = full_turn / 2LL;
 
-    reference = motor->moving ? motor->target_position_counts :
-                                motor->actual_position_counts;
+    reference = (motor->moving || !motor->position_valid) ?
+                motor->target_position_counts : motor->actual_position_counts;
     delta = reference - logical_counts;
     turns = (delta >= 0) ? ((delta + half_turn) / full_turn) :
                            ((delta - half_turn) / full_turn);
     return logical_counts + turns * full_turn;
+}
+
+static rt_bool_t rtpa_stepper_commit_hardware_position_locked(
+    rt_uint32_t motor_id,
+    const struct rtpa_mks_motor_feedback *feedback,
+    rt_tick_t sample_tick,
+    const char *reason)
+{
+    struct rtpa_stepper_motor *motor;
+    rt_int64_t logical_counts;
+
+    if ((motor_id >= RTPA_STEPPER_MOTOR_COUNT) || (feedback == RT_NULL))
+    {
+        return RT_FALSE;
+    }
+
+    motor = &g_motors[motor_id];
+    logical_counts = rtpa_stepper_motor_to_logical_counts(
+        motor_id,
+        feedback->actual_position_counts);
+    if (rtpa_stepper_axis_is_turntable(motor_id))
+    {
+        logical_counts = rtpa_stepper_unwrap_turntable_feedback_locked(
+            motor,
+            logical_counts);
+    }
+    if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
+                                                   logical_counts,
+                                                   reason))
+    {
+        rtpa_stepper_invalidate_position_evidence_locked(motor);
+        motor->mks_status = feedback->mks_status;
+        motor->can_error_count = feedback->can_error_count;
+        return RT_FALSE;
+    }
+
+    motor->actual_position_counts = logical_counts;
+    motor->mks_status = feedback->mks_status;
+    motor->can_error_count = feedback->can_error_count;
+    motor->position_generation++;
+    if (motor->position_generation == 0U)
+    {
+        motor->position_generation = 1U;
+    }
+    motor->position_valid = RT_TRUE;
+    motor->position_source = RTPA_STEPPER_POSITION_SOURCE_HARDWARE_0X31;
+    motor->position_sample_tick = sample_tick;
+    return RT_TRUE;
 }
 
 static rt_uint8_t rtpa_stepper_linear_f5_checksum(
@@ -2288,7 +2871,8 @@ static rt_bool_t rtpa_stepper_linear_f5_checksum_forbidden(rt_uint8_t checksum)
     return ((checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_1) ||
             (checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_2) ||
             (checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_3) ||
-            (checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_4)) ? RT_TRUE : RT_FALSE;
+            (checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_4) ||
+            (checksum == RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_5)) ? RT_TRUE : RT_FALSE;
 }
 
 static rt_bool_t rtpa_stepper_sanitize_linear_f5_target_locked(
@@ -2397,206 +2981,6 @@ static rt_uint32_t rtpa_stepper_linear_blind_wait_ms(rt_int64_t delta_counts,
     return (rt_uint32_t)wait_ms;
 }
 
-static rt_uint32_t rtpa_stepper_linear_home_wait_ms(rt_int64_t home_start_position_counts,
-                                                    rt_bool_t home_start_zero_valid)
-{
-    if (!home_start_zero_valid)
-    {
-        return g_mks_linear_home_assume_done_ms;
-    }
-
-    rt_uint64_t count_delta =
-        (rt_uint64_t)rtpa_stepper_abs_i64(home_start_position_counts);
-    rt_uint64_t denom =
-        (rt_uint64_t)RTPA_MKS_LINEAR_HOME_SPEED_RPM *
-        (rt_uint64_t)RTPA_MKS_ENCODER_COUNTS_PER_REV;
-    rt_uint64_t motion_ms =
-        (count_delta * 60000ULL + denom - 1ULL) / denom;
-    rt_uint64_t wait_ms = motion_ms + RTPA_MKS_LINEAR_HOME_WAIT_MARGIN_MS;
-
-    if (wait_ms < RTPA_MKS_LINEAR_HOME_WAIT_MIN_MS)
-    {
-        wait_ms = RTPA_MKS_LINEAR_HOME_WAIT_MIN_MS;
-    }
-    if (wait_ms > g_mks_linear_home_assume_done_ms)
-    {
-        wait_ms = g_mks_linear_home_assume_done_ms;
-    }
-
-    return (rt_uint32_t)wait_ms;
-}
-
-static rt_bool_t rtpa_stepper_linear_home_prelift_locked(rt_uint32_t motor_id)
-{
-    struct rtpa_stepper_motor *motor;
-    struct rtpa_mks_motor_feedback feedback;
-    rt_int64_t logical_target;
-    rt_int64_t dispatch_target;
-    rt_int64_t zero_counts;
-    rt_tick_t deadline;
-    rt_tick_t retry_tick;
-    rt_bool_t prelift_retried = RT_FALSE;
-    rt_uint8_t status = 0U;
-    int ret;
-
-    if (motor_id != RTPA_STEPPER_MOTOR_LINEAR)
-    {
-        return RT_FALSE;
-    }
-
-    motor = &g_motors[motor_id];
-    ret = rtpa_mks_servo_can_set_zero(&motor->cfg);
-    if (ret != RT_EOK)
-    {
-        rt_kprintf("mks%u home prelift: temporary zero failed ret=%d\n",
-                   (unsigned)motor_id,
-                   ret);
-        return RT_FALSE;
-    }
-
-    motor->actual_position_counts = 0;
-    motor->target_position_counts = 0;
-    rt_thread_mdelay(RTPA_MKS_LINEAR_HOME_PRELIFT_ZERO_SETTLE_MS);
-    feedback.actual_position_counts = 0;
-    feedback.mks_status = motor->mks_status;
-    feedback.can_error_count = motor->can_error_count;
-    ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
-    if (ret != RT_EOK)
-    {
-        rt_kprintf("mks%u home prelift: temporary zero readback failed ret=%d\n",
-                   (unsigned)motor_id,
-                   ret);
-        return RT_FALSE;
-    }
-    zero_counts =
-        rtpa_stepper_motor_to_logical_counts(motor_id,
-                                             feedback.actual_position_counts);
-    if (rtpa_stepper_abs_i64(zero_counts) >
-        RTPA_MKS_LINEAR_TARGET_TOLERANCE_COUNTS)
-    {
-        rt_kprintf("mks%u home prelift: temporary zero readback mismatch",
-                   (unsigned)motor_id);
-        rtpa_stepper_print_i64_hex(" actual", zero_counts);
-        rt_kprintf("\n");
-        return RT_FALSE;
-    }
-    motor->actual_position_counts = zero_counts;
-
-    ret = rtpa_stepper_enable_checked_locked(motor_id,
-                                             "home-prelift-enable");
-    if (ret == RT_EOK)
-    {
-        ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg,
-                                                RTPA_MKS_WORK_MODE_SR_VFOC);
-    }
-    if (ret == RT_EOK)
-    {
-        ret = rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
-    }
-    if (ret != RT_EOK)
-    {
-        rt_kprintf("mks%u home prelift: rearm failed ret=%d\n",
-                   (unsigned)motor_id,
-                   ret);
-        return RT_FALSE;
-    }
-    rt_thread_mdelay(RTPA_MKS_HOME_REARM_SETTLE_MS);
-
-    logical_target = rtpa_mks_linear_um_to_counts(RTPA_MKS_LINEAR_HOME_PRELIFT_UM);
-    dispatch_target = rtpa_stepper_logical_to_motor_counts(motor_id, logical_target);
-    (void)rtpa_stepper_sanitize_linear_f5_target_locked(motor_id,
-                                                        RT_TRUE,
-                                                        g_mks_speed_rpm,
-                                                        &logical_target,
-                                                        &dispatch_target);
-
-    ret = rtpa_mks_servo_can_move_start(&motor->cfg,
-                                        RT_TRUE,
-                                        dispatch_target,
-                                        g_mks_speed_rpm,
-                                        &status);
-    if (ret != RT_EOK)
-    {
-        rt_kprintf("mks%u home prelift: move dispatch failed ret=%d status=%u\n",
-                   (unsigned)motor_id,
-                   ret,
-                   (unsigned)status);
-        return RT_FALSE;
-    }
-
-    deadline = rt_tick_get() +
-        rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_LINEAR_HOME_PRELIFT_TIMEOUT_MS);
-    retry_tick = rt_tick_get() +
-        rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_LINEAR_HOME_PRELIFT_RETRY_MS);
-    while (!rtpa_tick_reached(rt_tick_get(), deadline))
-    {
-        rt_int64_t logical_counts;
-
-        rt_thread_mdelay(RTPA_MKS_LINEAR_HOME_PRELIFT_POLL_MS);
-        feedback.actual_position_counts = motor->actual_position_counts;
-        feedback.mks_status = motor->mks_status;
-        feedback.can_error_count = motor->can_error_count;
-        ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
-        if (ret != RT_EOK)
-        {
-            logical_counts = motor->actual_position_counts;
-        }
-        else
-        {
-            logical_counts =
-                rtpa_stepper_motor_to_logical_counts(motor_id,
-                                                     feedback.actual_position_counts);
-            if (!rtpa_stepper_linear_feedback_in_range(logical_counts))
-            {
-                break;
-            }
-
-            motor->actual_position_counts = logical_counts;
-            motor->mks_status = feedback.mks_status;
-            if ((rtpa_stepper_abs_i64(logical_counts - logical_target) <=
-                 RTPA_MKS_LINEAR_TARGET_TOLERANCE_COUNTS) &&
-                rtpa_stepper_linear_driver_stopped_locked(motor_id,
-                                                           "home-prelift"))
-            {
-                motor->target_position_counts = logical_target;
-                motor->zero_valid = RT_FALSE;
-                motor->feedback_fail_count = 0U;
-                rt_kprintf("mks%u home prelift complete",
-                           (unsigned)motor_id);
-                rtpa_stepper_print_i64_hex(" actual", logical_counts);
-                rt_kprintf("\n");
-                return RT_TRUE;
-            }
-        }
-
-        if (!prelift_retried &&
-            rtpa_tick_reached(rt_tick_get(), retry_tick) &&
-            (rtpa_stepper_abs_i64(logical_counts) <=
-             RTPA_MKS_LINEAR_NO_PROGRESS_MIN_DELTA_COUNTS))
-        {
-            status = 0U;
-            ret = rtpa_mks_servo_can_move_start(&motor->cfg,
-                                                RT_TRUE,
-                                                dispatch_target + 1,
-                                                g_mks_speed_rpm,
-                                                &status);
-            prelift_retried = RT_TRUE;
-            rt_kprintf("mks%u home prelift retry ret=%d status=%u wire_target_plus_one\n",
-                       (unsigned)motor_id,
-                       ret,
-                       (unsigned)status);
-        }
-    }
-
-    (void)rtpa_mks_servo_can_stop(&motor->cfg);
-    motor->zero_valid = RT_FALSE;
-    rt_kprintf("mks%u home prelift failed",
-               (unsigned)motor_id);
-    rtpa_stepper_print_i64_hex(" actual", motor->actual_position_counts);
-    rt_kprintf("\n");
-    return RT_FALSE;
-}
-
 static rt_uint32_t rtpa_stepper_turntable_blind_wait_ms(rt_int64_t delta_counts,
                                                         rt_uint32_t speed_rpm,
                                                         rt_uint32_t timeout_ms)
@@ -2684,6 +3068,43 @@ static void rtpa_stepper_clamp_linear_target_near_limit_locked(rt_int64_t *targe
         rt_kprintf("\n");
         *target = max_counts;
     }
+}
+
+static void rtpa_stepper_quantize_linear_hard_limit_target_locked(rt_int64_t *target)
+{
+    const rt_int64_t min_counts =
+        rtpa_mks_linear_um_to_counts((rt_int32_t)RTPA_MKS_LINEAR_LIMIT_MIN_UM);
+    const rt_int64_t requested_max_counts =
+        rtpa_mks_linear_um_to_counts((rt_int32_t)RTPA_MKS_LINEAR_LIMIT_MAX_UM);
+    const rt_int64_t max_reportable_counts =
+        ((((RTPA_MKS_LINEAR_LIMIT_MAX_UM + 1LL) *
+           (rt_int64_t)RTPA_MKS_ENCODER_COUNTS_PER_REV) - 1LL) /
+         (rt_int64_t)RTPA_MKS_LINEAR_UM_PER_REV);
+    rt_int64_t original;
+
+    if (target == RT_NULL)
+    {
+        return;
+    }
+
+    original = *target;
+    if (*target == min_counts)
+    {
+        *target = min_counts + RTPA_MKS_LINEAR_HARD_LIMIT_GUARD_COUNTS;
+    }
+    else if (*target == requested_max_counts)
+    {
+        *target = max_reportable_counts - RTPA_MKS_LINEAR_HARD_LIMIT_GUARD_COUNTS;
+    }
+    else
+    {
+        return;
+    }
+
+    rt_kprintf("mks1 linear hard-limit inward quantize");
+    rtpa_stepper_print_i64_hex("requested", original);
+    rtpa_stepper_print_i64_hex("target", *target);
+    rt_kprintf("\n");
 }
 
 static rt_uint32_t rtpa_stepper_apply_linear_limit_locked(rt_uint32_t motor_id,
@@ -2983,6 +3404,7 @@ static rt_uint32_t rtpa_stepper_hw_init_locked(rt_uint32_t bitrate)
     {
         g_motors[i].cfg.can_bitrate = use_bitrate;
         g_motors[i].initialized = RT_FALSE;
+        rtpa_stepper_invalidate_position_evidence_locked(&g_motors[i]);
         rtpa_stepper_status_write(i);
     }
 
@@ -2999,6 +3421,9 @@ static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex(rt_uint32_t motor_id,
     struct rtpa_stepper_motor *motor;
     rt_uint32_t result;
     rt_bool_t fallback_ok = RT_FALSE;
+    rt_bool_t mode00_provisional = RT_FALSE;
+    rt_uint32_t ack_generation = 0U;
+    rt_uint8_t run_status = 0U;
     int ret;
 
     if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
@@ -3013,6 +3438,102 @@ static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex(rt_uint32_t motor_id,
     }
 
     motor = &g_motors[motor_id];
+    if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        if (rtpa_stepper_reply_mode_confirmed_locked(motor,
+                                                     RT_TRUE,
+                                                     RT_FALSE))
+        {
+            ret = RT_EOK;
+        }
+        else
+        {
+            ret = rtpa_mks_servo_can_restore_home_reply_mode_once(
+                &motor->cfg,
+                &ack_generation);
+            if ((ret == RT_EOK) && (ack_generation != 0U))
+            {
+                motor->reply_mode_known = RT_TRUE;
+                motor->reply_enabled = RT_TRUE;
+                motor->active_report_enabled = RT_FALSE;
+                motor->reply_mode_can_generation = ack_generation;
+                rt_kprintf("mks1 prepare mode00 single-shot ACK reason=%s\n",
+                           (reason != RT_NULL) ? reason : "unknown");
+            }
+            else if (ret == -RT_ETIMEOUT)
+            {
+                rtpa_stepper_invalidate_reply_mode_locked(motor);
+                ret = rtpa_mks_servo_can_read_run_status(&motor->cfg,
+                                                          &run_status);
+                if ((ret == RT_EOK) &&
+                    (run_status != RTPA_MKS_RUN_STATUS_STOPPED))
+                {
+                    motor->last_result = RTPA_STEPPER_RESULT_BUSY;
+                    motor->last_error = RTPA_STEPPER_RESULT_BUSY;
+                    rtpa_stepper_status_write(motor_id);
+                    rt_kprintf("mks1 prepare mode00 no-ACK F1 busy run=%u reason=%s; no move dispatched\n",
+                               (unsigned)run_status,
+                               (reason != RT_NULL) ? reason : "unknown");
+                    return RTPA_STEPPER_RESULT_BUSY;
+                }
+                if (ret == RT_EOK)
+                {
+                    mode00_provisional = RT_TRUE;
+                    rt_kprintf("mks1 WARNING: prepare mode00 ACK missing but F1 stopped; continue once with cache unknown reason=%s\n",
+                               (reason != RT_NULL) ? reason : "unknown");
+                }
+            }
+            else
+            {
+                rtpa_stepper_invalidate_reply_mode_locked(motor);
+            }
+        }
+    }
+    else
+    {
+        ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 reason);
+    }
+    if ((ret == RT_EOK) && !motor->reply_mode_known && !mode00_provisional)
+    {
+        rt_kprintf("mks%u prepare mode00 remains unconfirmed reason=%s; block follow-up I/O\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown");
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (rt_uint32_t)RT_ETIMEOUT;
+        rtpa_stepper_status_write(motor_id);
+        return RTPA_STEPPER_RESULT_HW_ERROR;
+    }
+    if (ret == RT_EOK && (motor_id == RTPA_STEPPER_MOTOR_LINEAR))
+    {
+        ret = rtpa_mks_servo_can_discard_home_events(&motor->cfg);
+    }
+    if (ret != RT_EOK)
+    {
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        motor->can_error_count++;
+        motor->initialized = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (rt_uint32_t)(-ret);
+        rt_kprintf("mks%u prepare mode00 ACK required reason=%s ret=%d can_err=%u\n",
+                   (unsigned)motor_id,
+                   (reason != RT_NULL) ? reason : "unknown",
+                   ret,
+                   (unsigned)motor->can_error_count);
+        rtpa_stepper_status_write(motor_id);
+        return RTPA_STEPPER_RESULT_HW_ERROR;
+    }
+    if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
+    {
+        motor->home_active_report_enabled = RT_FALSE;
+    }
     if (motor->initialized &&
         motor->enabled &&
         !motor->moving &&
@@ -3020,17 +3541,6 @@ static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex(rt_uint32_t motor_id,
         (motor->stall_status == 0U))
     {
         return RTPA_STEPPER_RESULT_OK;
-    }
-
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
-    if (ret != RT_EOK)
-    {
-        motor->can_error_count++;
-        rt_kprintf("mks%u prepare reply-mode failed reason=%s ret=%d can_err=%u, continue\n",
-                   (unsigned)motor_id,
-                   (reason != RT_NULL) ? reason : "unknown",
-                   ret,
-                   (unsigned)motor->can_error_count);
     }
 
     result = rtpa_stepper_probe_driver_error_locked(motor_id, reason);
@@ -3164,30 +3674,29 @@ static rt_bool_t rtpa_stepper_feedback_update_locked(rt_uint32_t motor_id,
     ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
     if (ret == RT_EOK)
     {
-        rt_int64_t logical_counts =
-            rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-        if (rtpa_stepper_axis_is_turntable(motor_id))
-        {
-            logical_counts = rtpa_stepper_unwrap_turntable_feedback_locked(motor,
-                                                                           logical_counts);
-        }
-        if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
-                                                       logical_counts,
-                                                       "feedback-update"))
+        if (!rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                          &feedback,
+                                                          now,
+                                                          "feedback-update"))
         {
             motor->feedback_fail_count++;
             motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
             return RT_FALSE;
         }
-        motor->actual_position_counts = logical_counts;
-        motor->mks_status = feedback.mks_status;
-        motor->can_error_count = feedback.can_error_count;
         motor->feedback_fail_count = 0U;
         return RT_TRUE;
     }
     else
     {
-        motor->can_error_count++;
+        if (ret != -RT_ETIMEOUT)
+        {
+            motor->can_error_count++;
+        }
+        else
+        {
+            rt_kprintf("mks%u motion feedback timeout is recoverable; CAN error count unchanged\n",
+                       (unsigned)motor_id);
+        }
         motor->feedback_fail_count++;
         motor->last_error = (rt_uint32_t)(-ret);
         return RT_FALSE;
@@ -3371,6 +3880,208 @@ static void rtpa_stepper_home_position_fallback_locked(rt_uint32_t motor_id, rt_
     }
 }
 
+static rt_bool_t rtpa_stepper_linear_home_protocol_update_locked(
+    rt_uint32_t motor_id,
+    rt_tick_t now)
+{
+    struct rtpa_stepper_motor *motor = &g_motors[motor_id];
+    rt_uint8_t event_status = 0U;
+    int ret;
+
+    if (!rtpa_tick_reached(now, motor->home_next_protocol_tick))
+    {
+        return RT_TRUE;
+    }
+    motor->home_next_protocol_tick =
+        now + rt_tick_from_millisecond(RTPA_MKS_HOME_EVENT_POLL_MS);
+
+    ret = rtpa_mks_servo_can_take_home_event(&motor->cfg, &event_status);
+    if (ret == -RT_ETIMEOUT)
+    {
+        return RT_TRUE;
+    }
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks%u home 91H event read failed ret=%d\n",
+                   (unsigned)motor_id,
+                   ret);
+        motor->home_reported_failure = RT_TRUE;
+        motor->zero_valid = RT_FALSE;
+        return RT_FALSE;
+    }
+
+    rt_kprintf("mks%u home 91H event status=%u\n",
+               (unsigned)motor_id,
+               (unsigned)event_status);
+    if (event_status == 0U)
+    {
+        motor->home_start_confirmed = RT_FALSE;
+        motor->home_reported_failure = RT_TRUE;
+        motor->zero_valid = RT_FALSE;
+        return RT_FALSE;
+    }
+    if (event_status == 1U)
+    {
+        motor->home_start_confirmed = RT_TRUE;
+        return RT_TRUE;
+    }
+    if (event_status == 2U)
+    {
+        if (!motor->home_start_confirmed)
+        {
+            rt_kprintf("mks%u home delayed 91H status=2 rejected without current-command status=1/start evidence\n",
+                       (unsigned)motor_id);
+            motor->home_reported_failure = RT_TRUE;
+            motor->zero_valid = RT_FALSE;
+            return RT_FALSE;
+        }
+        motor->home_protocol_complete = RT_TRUE;
+        motor->home_protocol_trusted_this_boot = RT_TRUE;
+        return RT_TRUE;
+    }
+
+    rt_kprintf("mks%u home unsupported 91H event=%u\n",
+               (unsigned)motor_id,
+               (unsigned)event_status);
+    motor->home_reported_failure = RT_TRUE;
+    motor->zero_valid = RT_FALSE;
+    return RT_FALSE;
+}
+
+static rt_bool_t rtpa_stepper_linear_home_run_status_update_locked(
+    rt_uint32_t motor_id,
+    rt_tick_t now)
+{
+    struct rtpa_stepper_motor *motor = &g_motors[motor_id];
+    rt_uint8_t run_status = 0U;
+    int ret;
+
+    if (!rtpa_tick_reached(now, motor->next_feedback_tick))
+    {
+        return RT_FALSE;
+    }
+
+    motor->next_feedback_tick =
+        now + rt_tick_from_millisecond(RTPA_MKS_HOME_EVENT_POLL_MS);
+    (void)rtpa_stepper_linear_home_protocol_update_locked(motor_id, now);
+    if (motor->home_reported_failure)
+    {
+        rt_kprintf("mks%u home protocol reported failure\n",
+                   (unsigned)motor_id);
+        rtpa_stepper_fail_motion_locked(motor_id, RTPA_STEPPER_RESULT_HW_ERROR);
+        rtpa_stepper_status_write(motor_id);
+        return RT_TRUE;
+    }
+    if (!motor->home_protocol_complete)
+    {
+        return RT_TRUE;
+    }
+
+    motor->next_feedback_tick =
+        now + rt_tick_from_millisecond(RTPA_MKS_HOME_STATUS_POLL_MS);
+    motor->home_run_status_poll_count++;
+    ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if (ret != RT_EOK)
+    {
+        if (ret != -RT_ETIMEOUT)
+        {
+            motor->can_error_count++;
+        }
+        motor->feedback_fail_count++;
+        motor->last_error = (rt_uint32_t)(-ret);
+        rt_kprintf("mks%u home F1 poll=%u failed ret=%d seen5=%u can_err=%u\n",
+                   (unsigned)motor_id,
+                   (unsigned)motor->home_run_status_poll_count,
+                   ret,
+                   motor->home_seen_run_status_5 ? 1U : 0U,
+                   (unsigned)motor->can_error_count);
+        return RT_TRUE;
+    }
+
+    motor->home_last_run_status = run_status;
+    motor->feedback_fail_count = 0U;
+    motor->last_error = 0U;
+    rt_kprintf("mks%u home F1 poll=%u run=%u seen5=%u\n",
+               (unsigned)motor_id,
+               (unsigned)motor->home_run_status_poll_count,
+               (unsigned)run_status,
+               motor->home_seen_run_status_5 ? 1U : 0U);
+
+    if (run_status == RTPA_MKS_RUN_STATUS_HOMING)
+    {
+        motor->home_seen_run_status_5 = RT_TRUE;
+        motor->home_stop_settle_pending = RT_FALSE;
+        motor->moving = RT_TRUE;
+        motor->homing = RT_TRUE;
+        motor->enabled = RT_TRUE;
+        return RT_TRUE;
+    }
+
+    if ((run_status == RTPA_MKS_RUN_STATUS_ACCELERATING) ||
+        (run_status == RTPA_MKS_RUN_STATUS_DECELERATING) ||
+        (run_status == RTPA_MKS_RUN_STATUS_FULL_SPEED))
+    {
+        motor->moving = RT_TRUE;
+        motor->homing = RT_TRUE;
+        return RT_TRUE;
+    }
+
+    if (run_status == RTPA_MKS_RUN_STATUS_STOPPED)
+    {
+        if (!motor->home_protocol_complete)
+        {
+            motor->home_stop_settle_pending = RT_FALSE;
+            rt_kprintf("mks%u home F1 stopped; await 91H status=2 or fresh 3BH 0-to-1 seen5=%u\n",
+                       (unsigned)motor_id,
+                       motor->home_seen_run_status_5 ? 1U : 0U);
+            return RT_TRUE;
+        }
+
+        if (!motor->home_stop_settle_pending)
+        {
+            motor->home_stop_settle_pending = RT_TRUE;
+            motor->next_feedback_tick =
+                now + rt_tick_from_millisecond(RTPA_MKS_HOME_POSITION_SETTLE_MS);
+            rt_kprintf("mks%u home protocol complete and F1 stopped; settle %u ms before 31H evidence seen5=%u\n",
+                       (unsigned)motor_id,
+                       (unsigned)RTPA_MKS_HOME_POSITION_SETTLE_MS,
+                       motor->home_seen_run_status_5 ? 1U : 0U);
+            return RT_TRUE;
+        }
+        motor->home_stop_settle_pending = RT_FALSE;
+
+        if (rtpa_stepper_complete_linear_home_locked(motor_id))
+        {
+            rtpa_stepper_finish_home_locked(motor_id);
+            rtpa_stepper_status_write(motor_id);
+        }
+        else
+        {
+            if (motor->home_reported_failure)
+            {
+                rt_kprintf("mks%u home failed because optional 3BH reported status=2\n",
+                           (unsigned)motor_id);
+                rtpa_stepper_fail_motion_locked(motor_id,
+                                                RTPA_STEPPER_RESULT_HW_ERROR);
+                rtpa_stepper_status_write(motor_id);
+            }
+            else
+            {
+                motor->feedback_fail_count++;
+                rt_kprintf("mks%u home protocol complete but final 31H/F1 evidence is incomplete; retry until timeout\n",
+                           (unsigned)motor_id);
+            }
+        }
+        return RT_TRUE;
+    }
+
+    motor->feedback_fail_count++;
+    rt_kprintf("mks%u home F1 unsupported run=%u; keep observing until timeout\n",
+               (unsigned)motor_id,
+               (unsigned)run_status);
+    return RT_TRUE;
+}
+
 static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t now)
 {
     struct rtpa_stepper_motor *motor = &g_motors[motor_id];
@@ -3394,7 +4105,8 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
     if (motor->homing && motor->home_stop_on_reverse)
     {
         feedback_updated = rtpa_stepper_feedback_update_locked(motor_id, now, RT_FALSE);
-        if (feedback_updated)
+        if (feedback_updated &&
+            rtpa_stepper_position_evidence_fresh_locked(motor))
         {
             rtpa_stepper_home_fallback_update_locked(motor_id);
         }
@@ -3418,34 +4130,18 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
     {
         if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
         {
-            rt_uint32_t home_wait_ms =
-                rtpa_stepper_linear_home_wait_ms(motor->home_start_position_counts,
-                                                 motor->home_start_zero_valid);
-
-            if (!rtpa_tick_reached(now,
-                                   motor->start_tick +
-                                   rtpa_stepper_ms_to_tick(home_wait_ms)))
+            (void)rtpa_stepper_linear_home_run_status_update_locked(motor_id,
+                                                                    now);
+            if (motor->moving && timed_out)
             {
-                return;
-            }
-
-            if (!g_mks_auto_home_quiet)
-            {
-                rt_kprintf("mks%u home: blind wait done, verify driver before success wait=%u ms\n",
+                rt_kprintf("mks%u home F1 observation timeout seen5=%u last_run=%u polls=%u\n",
                            (unsigned)motor_id,
-                           (unsigned)home_wait_ms);
-            }
-            if (rtpa_stepper_complete_linear_home_locked(motor_id))
-            {
-                rtpa_stepper_finish_home_locked(motor_id);
-            }
-            else
-            {
-                rt_kprintf("mks%u home: driver did not recover after blind wait\n",
-                           (unsigned)motor_id);
+                           motor->home_seen_run_status_5 ? 1U : 0U,
+                           (unsigned)motor->home_last_run_status,
+                           (unsigned)motor->home_run_status_poll_count);
                 rtpa_stepper_fail_motion_locked(motor_id, RTPA_STEPPER_RESULT_HW_ERROR);
+                rtpa_stepper_status_write(motor_id);
             }
-            rtpa_stepper_status_write(motor_id);
             return;
         }
 
@@ -3548,7 +4244,8 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
                 rtpa_tick_reached(now, motor->linear_no_progress_check_tick))
             {
                 feedback_updated = rtpa_stepper_feedback_update_locked(motor_id, now, RT_TRUE);
-                if (feedback_updated)
+                if (feedback_updated &&
+                    rtpa_stepper_position_evidence_fresh_locked(motor))
                 {
                     rt_int64_t progress_delta =
                         motor->actual_position_counts - motor->move_last_feedback_counts;
@@ -3569,27 +4266,11 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
                         rtpa_stepper_print_i64_hex("target", motor->target_position_counts);
                         rt_kprintf("\n");
 
-                        if (rtpa_stepper_retry_absolute_move_locked(motor_id, now))
-                        {
-                            return;
-                        }
-                        if (motor->move_resend_count >= RTPA_MKS_MOVE_RESEND_LIMIT)
-                        {
-                            rt_kprintf("mks%u linear absolute resend limit reached=%u\n",
-                                       (unsigned)motor_id,
-                                       (unsigned)motor->move_resend_count);
-                            rtpa_stepper_fail_motion_locked(motor_id,
-                                                           RTPA_STEPPER_RESULT_HW_ERROR);
-                            rtpa_stepper_status_write(motor_id);
-                            return;
-                        }
-
-                        motor->linear_no_progress_check_tick =
-                            now + rt_tick_from_millisecond(
-                                (rt_int32_t)RTPA_MKS_LINEAR_FEEDBACK_RETRY_MS);
-                        rt_kprintf("mks%u linear resend preparation unavailable, retry check in %u ms\n",
-                                   (unsigned)motor_id,
-                                   (unsigned)RTPA_MKS_LINEAR_FEEDBACK_RETRY_MS);
+                        rt_kprintf("mks%u linear F5 remains unconfirmed; STOP without redispatch\n",
+                                   (unsigned)motor_id);
+                        rtpa_stepper_fail_motion_locked(
+                            motor_id,
+                            RTPA_STEPPER_RESULT_HW_ERROR);
                         rtpa_stepper_status_write(motor_id);
                         return;
                     }
@@ -3609,7 +4290,8 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
         }
 
         feedback_updated = rtpa_stepper_feedback_update_locked(motor_id, now, RT_FALSE);
-        if (feedback_updated)
+        if (feedback_updated &&
+            rtpa_stepper_position_evidence_fresh_locked(motor))
         {
             delta = rtpa_stepper_abs_i64(motor->target_position_counts -
                                          motor->actual_position_counts);
@@ -3645,20 +4327,12 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
             if (rtpa_stepper_linear_driver_stopped_locked(motor_id,
                                                            "blind-mismatch"))
             {
-                if (rtpa_stepper_retry_absolute_move_locked(motor_id, now))
-                {
-                    return;
-                }
-                if (motor->move_resend_count >= RTPA_MKS_MOVE_RESEND_LIMIT)
-                {
-                    rt_kprintf("mks%u linear stopped outside tolerance and resend limit reached=%u\n",
-                               (unsigned)motor_id,
-                               (unsigned)motor->move_resend_count);
-                    rtpa_stepper_fail_motion_locked(motor_id,
-                                                    RTPA_STEPPER_RESULT_HW_ERROR);
-                    rtpa_stepper_status_write(motor_id);
-                    return;
-                }
+                rt_kprintf("mks%u linear stopped outside tolerance; STOP without F5 redispatch\n",
+                           (unsigned)motor_id);
+                rtpa_stepper_fail_motion_locked(motor_id,
+                                                RTPA_STEPPER_RESULT_HW_ERROR);
+                rtpa_stepper_status_write(motor_id);
+                return;
             }
         }
         else
@@ -3712,26 +4386,30 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
         return;
     }
 
-    delta = motor->target_position_counts - motor->actual_position_counts;
-    if (delta < 0)
+    if (feedback_updated &&
+        rtpa_stepper_position_evidence_fresh_locked(motor))
     {
-        delta = -delta;
-    }
-    tolerance = rtpa_stepper_position_tolerance(motor_id);
-
-    if (delta <= tolerance)
-    {
-        if (!rtpa_stepper_linear_driver_stopped_locked(motor_id,
-                                                       "position"))
+        delta = motor->target_position_counts - motor->actual_position_counts;
+        if (delta < 0)
         {
-            motor->next_feedback_tick =
-                now + rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_MOVE_POLL_MS);
+            delta = -delta;
+        }
+        tolerance = rtpa_stepper_position_tolerance(motor_id);
+
+        if (delta <= tolerance)
+        {
+            if (!rtpa_stepper_linear_driver_stopped_locked(motor_id,
+                                                           "position"))
+            {
+                motor->next_feedback_tick =
+                    now + rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_MOVE_POLL_MS);
+                rtpa_stepper_status_write(motor_id);
+                return;
+            }
+            rtpa_stepper_finish_move_locked(motor_id);
             rtpa_stepper_status_write(motor_id);
             return;
         }
-        rtpa_stepper_finish_move_locked(motor_id);
-        rtpa_stepper_status_write(motor_id);
-        return;
     }
 
     if (timed_out)
@@ -3741,7 +4419,8 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
         return;
     }
 
-    if (feedback_updated)
+    if (feedback_updated &&
+        rtpa_stepper_position_evidence_fresh_locked(motor))
     {
         rt_int64_t progress_delta =
             motor->actual_position_counts - motor->move_last_feedback_counts;
@@ -3753,6 +4432,15 @@ static void rtpa_stepper_update_progress_locked(rt_uint32_t motor_id, rt_tick_t 
         if (progress_delta >= RTPA_MKS_MOVE_PROGRESS_MIN_DELTA_COUNTS)
         {
             motor->move_last_feedback_counts = motor->actual_position_counts;
+        }
+        else if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
+        {
+            rt_kprintf("mks%u linear feedback unchanged; STOP without F5 redispatch\n",
+                       (unsigned)motor_id);
+            rtpa_stepper_fail_motion_locked(motor_id,
+                                            RTPA_STEPPER_RESULT_HW_ERROR);
+            rtpa_stepper_status_write(motor_id);
+            return;
         }
         else if (motor->move_resend_count < RTPA_MKS_MOVE_RESEND_LIMIT)
         {
@@ -3784,6 +4472,7 @@ static rt_uint32_t rtpa_stepper_stop_locked(rt_uint32_t motor_id, rt_uint32_t ca
 {
     struct rtpa_stepper_motor *motor;
     rt_bool_t was_homing;
+    rt_bool_t reply_mode_restored = RT_TRUE;
     int ret;
 
     if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
@@ -3802,6 +4491,26 @@ static rt_uint32_t rtpa_stepper_stop_locked(rt_uint32_t motor_id, rt_uint32_t ca
     was_homing = motor->homing;
 
     ret = rtpa_mks_servo_can_stop(&motor->cfg);
+    if (was_homing && (motor_id == RTPA_STEPPER_MOTOR_LINEAR))
+    {
+        reply_mode_restored = rtpa_stepper_restore_normal_reply_mode_locked(
+            motor_id,
+            "explicit-stop");
+    }
+    if (was_homing && ((ret != RT_EOK) || !reply_mode_restored))
+    {
+        motor->enabled = RT_FALSE;
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (ret == RT_EOK) ?
+                            RTPA_STEPPER_RESULT_HW_ERROR :
+                            (rt_uint32_t)(-ret);
+        rt_kprintf("mks%u STOP cleanup failed; latch HOME fault-idle: stop_ret=%d mode00=%u\n",
+                   (unsigned)motor_id,
+                   ret,
+                   reply_mode_restored ? 1U : 0U);
+    }
     motor->moving = RT_FALSE;
     motor->homing = RT_FALSE;
     motor->pulse_blind_move = RT_FALSE;
@@ -3811,7 +4520,14 @@ static rt_uint32_t rtpa_stepper_stop_locked(rt_uint32_t motor_id, rt_uint32_t ca
     motor->linear_blind_move = RT_FALSE;
     motor->linear_blind_wait_ms = 0U;
     motor->linear_no_progress_check_tick = 0U;
-    rtpa_stepper_clear_home_fallback_locked(motor);
+    if (was_homing)
+    {
+        rtpa_stepper_reset_home_transient_locked(motor);
+    }
+    else
+    {
+        rtpa_stepper_clear_home_fallback_locked(motor);
+    }
     rtpa_stepper_clear_move_resend_locked(motor);
     motor->enabled = RT_FALSE;
     if (was_homing)
@@ -3827,6 +4543,13 @@ static rt_uint32_t rtpa_stepper_stop_locked(rt_uint32_t motor_id, rt_uint32_t ca
     {
         motor->last_result = rtpa_stepper_result_from_ret(ret);
         motor->last_error = (ret == RT_EOK) ? 0U : (rt_uint32_t)(-ret);
+    }
+    if (motor->startup_stop_pending)
+    {
+        motor->moving = RT_TRUE;
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
     }
     rtpa_stepper_status_write(motor_id);
 
@@ -3902,10 +4625,13 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
     rt_bool_t dispatch_absolute;
     rt_bool_t dispatch_pulse_rel;
     rt_int64_t dispatch_counts;
+    rt_int64_t position_before_counts;
     rt_uint32_t dispatch_speed_rpm;
     rt_bool_t limit_handled = RT_FALSE;
     rt_uint32_t limit_result;
     rt_uint8_t mks_status = 0U;
+    rt_bool_t transaction_held = RT_FALSE;
+    int transaction_ret;
     int ret;
 
     if (!rtpa_motion_external_motion_allowed())
@@ -3932,23 +4658,34 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    if (rtpa_stepper_linear_motion_preflight_locked(motor_id, "move-preflight") !=
-        RTPA_STEPPER_RESULT_OK)
-    {
-        return RTPA_STEPPER_RESULT_HW_ERROR;
-    }
-
-    if (rtpa_stepper_prepare_motor_locked(motor_id, can_bitrate) != RTPA_STEPPER_RESULT_OK)
-    {
-        return RTPA_STEPPER_RESULT_HW_ERROR;
-    }
-
     if (absolute && !motor->zero_valid)
     {
         motor->last_result = RTPA_STEPPER_RESULT_BAD_PARAM;
         motor->last_error = RTPA_STEPPER_RESULT_BAD_PARAM;
         rtpa_stepper_status_write(motor_id);
         return RTPA_STEPPER_RESULT_BAD_PARAM;
+    }
+
+    if (rtpa_stepper_linear_motion_preflight_locked(motor_id, "move-preflight") !=
+        RTPA_STEPPER_RESULT_OK)
+    {
+        return RTPA_STEPPER_RESULT_HW_ERROR;
+    }
+
+    transaction_ret = rtpa_mks_servo_can_transaction_begin();
+    if (transaction_ret != RT_EOK)
+    {
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (rt_uint32_t)(-transaction_ret);
+        rtpa_stepper_status_write(motor_id);
+        return RTPA_STEPPER_RESULT_HW_ERROR;
+    }
+    transaction_held = RT_TRUE;
+
+    if (rtpa_stepper_prepare_motor_locked(motor_id, can_bitrate) != RTPA_STEPPER_RESULT_OK)
+    {
+        rtpa_mks_servo_can_transaction_end();
+        return RTPA_STEPPER_RESULT_HW_ERROR;
     }
 
     target = absolute ? counts : (motor->actual_position_counts + counts);
@@ -3962,7 +4699,12 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
                                                           &limit_handled);
     if (limit_handled || (limit_result != RTPA_STEPPER_RESULT_OK))
     {
+        rtpa_mks_servo_can_transaction_end();
         return limit_result;
+    }
+    if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) && motor->zero_valid)
+    {
+        rtpa_stepper_quantize_linear_hard_limit_target_locked(&target);
     }
     limit_result = rtpa_stepper_low_height_gimbal_guard_locked(motor_id, target, "move");
     if (limit_result != RTPA_STEPPER_RESULT_OK)
@@ -3970,6 +4712,7 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
         motor->last_result = limit_result;
         motor->last_error = limit_result;
         rtpa_stepper_status_write(motor_id);
+        rtpa_mks_servo_can_transaction_end();
         return limit_result;
     }
     motor_counts = rtpa_stepper_logical_to_motor_counts(motor_id, counts);
@@ -3980,15 +4723,33 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
     if (!absolute)
     {
         dispatch_absolute = RT_TRUE;
-        dispatch_counts = rtpa_stepper_logical_to_motor_counts(motor_id, target);
     }
     if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) && dispatch_absolute)
     {
-        (void)rtpa_stepper_sanitize_linear_f5_target_locked(motor_id,
-                                                            dispatch_absolute,
-                                                            dispatch_speed_rpm,
-                                                            &target,
-                                                            &dispatch_counts);
+        dispatch_counts = rtpa_stepper_logical_to_motor_counts(motor_id, target);
+    }
+    else if (!absolute)
+    {
+        dispatch_counts = rtpa_stepper_logical_to_motor_counts(motor_id, target);
+    }
+    if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) && dispatch_absolute &&
+        rtpa_stepper_sanitize_linear_f5_target_locked(motor_id,
+                                                       dispatch_absolute,
+                                                       dispatch_speed_rpm,
+                                                       &target,
+                                                       &dispatch_counts))
+    {
+        limit_result = rtpa_stepper_low_height_gimbal_guard_locked(motor_id,
+                                                                    target,
+                                                                    "move-sanitized");
+        if (limit_result != RTPA_STEPPER_RESULT_OK)
+        {
+            motor->last_result = limit_result;
+            motor->last_error = limit_result;
+            rtpa_stepper_status_write(motor_id);
+            rtpa_mks_servo_can_transaction_end();
+            return limit_result;
+        }
     }
     if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
     {
@@ -3997,6 +4758,10 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
         {
             motor->enabled = RT_TRUE;
             ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg, RTPA_MKS_WORK_MODE_SR_VFOC);
+        }
+        if (ret == RT_EOK)
+        {
+            ret = rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
         }
         if (ret != RT_EOK)
         {
@@ -4011,14 +4776,15 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
                        ret,
                        (unsigned)motor->can_error_count);
             rtpa_stepper_status_write(motor_id);
+            rtpa_mks_servo_can_transaction_end();
             return RTPA_STEPPER_RESULT_HW_ERROR;
         }
         else
         {
             motor->initialized = RT_TRUE;
         }
-        (void)rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
     }
+    position_before_counts = motor->actual_position_counts;
     if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) && !dispatch_pulse_rel)
     {
         ret = rtpa_mks_servo_can_move_start(&motor->cfg,
@@ -4026,6 +4792,15 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
                                             dispatch_counts,
                                             dispatch_speed_rpm,
                                             &mks_status);
+        if (rtpa_stepper_f5_response_is_ambiguous(ret) && dispatch_absolute)
+        {
+            ret = rtpa_stepper_recover_linear_f5_start_ack_locked(
+                motor_id,
+                position_before_counts,
+                dispatch_counts,
+                dispatch_speed_rpm,
+                &mks_status);
+        }
     }
     else
     {
@@ -4034,6 +4809,11 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
                                       dispatch_counts,
                                       dispatch_speed_rpm);
         mks_status = 0U;
+    }
+    if (transaction_held)
+    {
+        rtpa_mks_servo_can_transaction_end();
+        transaction_held = RT_FALSE;
     }
     rtpa_stepper_clear_home_fallback_locked(motor);
     rtpa_stepper_clear_move_resend_locked(motor);
@@ -4046,9 +4826,18 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
         motor->moving = RT_TRUE;
         motor->homing = RT_FALSE;
         motor->mks_status = mks_status;
-        motor->direction = (counts < 0) ? -1 : 1;
+        if (absolute)
+        {
+            motor->direction = (target < position_before_counts) ? -1 : 1;
+        }
+        else
+        {
+            motor->direction = (counts < 0) ? -1 : 1;
+        }
         motor->target_position_counts = target;
         motor->start_tick = rt_tick_get();
+        motor->move_position_generation = motor->position_generation;
+        rtpa_stepper_invalidate_position_evidence_locked(motor);
         motor->timeout_tick = motor->start_tick + rtpa_stepper_ms_to_tick(timeout_ms);
         motor->next_stall_watchdog_tick =
             motor->start_tick + rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_STALL_WATCHDOG_MS);
@@ -4099,53 +4888,122 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
 
 static rt_uint32_t rtpa_stepper_home_locked(const struct rtpa_stepper_cmd *cmd)
 {
+    struct rtpa_mks_motor_feedback feedback;
+    struct rtpa_mks_home_evidence home_evidence;
     struct rtpa_stepper_motor *motor;
     rt_uint32_t current_ma;
+    rt_uint32_t home_dir;
+    rt_uint32_t result;
     rt_int64_t offset;
-    rt_int64_t motor_offset;
-    rt_bool_t home_stop_on_reverse = RT_FALSE;
+    rt_int32_t persisted_home_offset = 0;
+    rt_uint32_t persisted_home_current_ma = 0U;
+    rt_uint8_t run_status = 0U;
+    rt_uint8_t home_ack_status = 0U;
+    rt_uint8_t home_event_status = 0U;
+    rt_uint8_t home_limit_status = 0U;
+    rt_uint8_t precommand_single_status = 0U;
+    rt_uint8_t precommand_limit_status = 0U;
+    rt_bool_t home_config_verify_failed = RT_FALSE;
+    rt_bool_t home_f3_disable_confirmed = RT_FALSE;
+    rt_bool_t home_f3_enable_confirmed = RT_FALSE;
+    rt_bool_t home_start_confirmed = RT_FALSE;
+    rt_bool_t home_start_wait_expired = RT_FALSE;
+    rt_bool_t delayed_home_complete_pending = RT_FALSE;
+    rt_bool_t precommand_home_status_valid = RT_FALSE;
+    rt_bool_t reply_mode_restored = RT_TRUE;
+    rt_bool_t home_dispatch_transaction_held = RT_FALSE;
+    rt_tick_t home_start_wait_start_tick = 0U;
+    rt_tick_t home_start_wait_deadline = 0U;
+    rt_tick_t home_start_wait_now = 0U;
+    rt_uint32_t motor_id;
+    int cleanup_disable_ret = RT_EOK;
+    int evidence_ret;
+    int stop_ret = RT_EOK;
     int ret;
+
+    motor_id = cmd->motor;
+    if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
+    {
+        return RTPA_STEPPER_RESULT_BAD_MOTOR;
+    }
+
+    motor = &g_motors[motor_id];
+    if (!motor->moving && !motor->homing)
+    {
+        rtpa_stepper_reset_home_transient_locked(motor);
+    }
 
     if (!rtpa_motion_external_motion_allowed())
     {
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    if (cmd->motor >= RTPA_STEPPER_MOTOR_COUNT)
-    {
-        return RTPA_STEPPER_RESULT_BAD_MOTOR;
-    }
-
-    if (rtpa_stepper_recovery_busy_locked(cmd->motor))
+    if (rtpa_stepper_recovery_busy_locked(motor_id))
     {
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    motor = &g_motors[cmd->motor];
     if (motor->moving || motor->homing)
     {
         motor->last_result = RTPA_STEPPER_RESULT_BUSY;
         motor->last_error = RTPA_STEPPER_RESULT_BUSY;
-        rtpa_stepper_status_write(cmd->motor);
+        rtpa_stepper_status_write(motor_id);
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    if ((cmd->motor == RTPA_STEPPER_MOTOR_LINEAR) &&
-        (rtpa_stepper_low_height_gimbal_guard_locked(cmd->motor, 0, "home") !=
+    if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) &&
+        (rtpa_stepper_low_height_gimbal_guard_locked(motor_id, 0, "home") !=
          RTPA_STEPPER_RESULT_OK))
     {
         motor->last_result = RTPA_STEPPER_RESULT_BAD_PARAM;
         motor->last_error = RTPA_STEPPER_RESULT_BAD_PARAM;
-        rtpa_stepper_status_write(cmd->motor);
+        rtpa_stepper_status_write(motor_id);
         return RTPA_STEPPER_RESULT_BAD_PARAM;
     }
 
-    if (cmd->motor == RTPA_STEPPER_MOTOR_TURNTABLE)
+    if (motor_id == RTPA_STEPPER_MOTOR_TURNTABLE)
     {
-        ret = RT_EOK;
-        if (ret == RT_EOK && motor->initialized)
+        ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 "turntable-zero");
+        if (ret != RT_EOK)
         {
-            (void)rtpa_mks_servo_can_set_zero(&motor->cfg);
+            motor->initialized = RT_FALSE;
+            motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+            motor->last_error = (rt_uint32_t)(-ret);
+            rtpa_stepper_status_write(motor_id);
+            return RTPA_STEPPER_RESULT_HW_ERROR;
+        }
+        (void)rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
+        motor->zero_valid = RT_FALSE;
+        motor->target_position_counts = 0;
+        motor->move_position_generation = motor->position_generation;
+        motor->start_tick = rt_tick_get();
+        rtpa_stepper_invalidate_position_evidence_locked(motor);
+        ret = motor->initialized ?
+              rtpa_mks_servo_can_set_zero(&motor->cfg) : -RT_ERROR;
+        if (ret == RT_EOK)
+        {
+            rt_thread_mdelay(100U);
+            feedback.actual_position_counts = motor->actual_position_counts;
+            feedback.mks_status = motor->mks_status;
+            feedback.can_error_count = motor->can_error_count;
+            ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+            if ((ret != RT_EOK) ||
+                !rtpa_stepper_commit_hardware_position_locked(
+                    motor_id,
+                    &feedback,
+                    rt_tick_get(),
+                    "turntable-home-zero") ||
+                !rtpa_stepper_position_evidence_fresh_locked(motor) ||
+                (rtpa_stepper_abs_i64(motor->actual_position_counts) >
+                 rtpa_stepper_position_tolerance(motor_id)))
+            {
+                ret = -RT_ERROR;
+            }
         }
 
         motor->moving = RT_FALSE;
@@ -4156,156 +5014,529 @@ static rt_uint32_t rtpa_stepper_home_locked(const struct rtpa_stepper_cmd *cmd)
         if (ret == RT_EOK)
         {
             motor->zero_valid = RT_TRUE;
-            motor->actual_position_counts = 0;
-            motor->target_position_counts = 0;
+            motor->feedback_fail_count = 0U;
         }
-        rtpa_stepper_status_write(cmd->motor);
+        else
+        {
+            motor->initialized = RT_FALSE;
+            motor->zero_valid = RT_FALSE;
+            motor->can_error_count++;
+        }
+        rtpa_stepper_status_write(motor_id);
         return motor->last_result;
     }
 
-    if (rtpa_stepper_linear_motion_preflight_locked(cmd->motor, "home-preflight") !=
-        RTPA_STEPPER_RESULT_OK)
+    /* Linear mechanical origin HOME never creates a temporary zero or pre-lift. */
+    home_dir = RTPA_MKS_LINEAR_HOME_DIR;
+    current_ma = RTPA_MKS_LINEAR_HOME_CURRENT_MA;
+    offset = RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS;
+    result = rtpa_stepper_hw_init_locked(cmd->can_bitrate);
+    if (result != RTPA_STEPPER_RESULT_OK)
     {
-        return RTPA_STEPPER_RESULT_HW_ERROR;
+        ret = -RT_ERROR;
+        goto linear_home_failed;
     }
-
-    if (rtpa_stepper_prepare_motor_locked_ex(cmd->motor,
-                                             cmd->can_bitrate,
-                                             "home-prepare",
-                                             RT_FALSE) != RTPA_STEPPER_RESULT_OK)
+    motor = &g_motors[motor_id];
+    /* MKS powers up in CR_vFOC; enter SR_vFOC before any bus-only command. */
+    ret = rtpa_mks_servo_can_set_work_mode(&motor->cfg,
+                                           RTPA_MKS_WORK_MODE_SR_VFOC);
+    if (ret != RT_EOK)
     {
-        rt_kprintf("mks%u home: prepare failed, abort\n", (unsigned)cmd->motor);
+        rt_kprintf("mks1 home origin gate: 82H mode setup failed ret=%d\n", ret);
+        goto linear_home_failed;
+    }
+    rt_kprintf("mks1 home origin gate: 82H SR_vFOC ACK verified before F1/F7/F3\n");
+    ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if (ret == -RT_ETIMEOUT)
+    {
+        rt_kprintf("mks1 home origin gate: initial F1 timeout, hard-reopen CAN and retry once\n");
+        ret = rtpa_mks_servo_can_reset(cmd->can_bitrate);
+        if (ret != RT_EOK)
+        {
+            rt_kprintf("mks1 home origin gate: CAN hard-reopen failed ret=%d\n", ret);
+            goto linear_home_failed;
+        }
+
+        motor = &g_motors[motor_id];
+        rtpa_stepper_invalidate_reply_mode_locked(motor);
+        ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 RT_TRUE,
+                                                 RT_TRUE,
+                                                 "home-f1-recover");
+        if (ret != RT_EOK)
+        {
+            rt_kprintf("mks1 home origin gate: recovery mode00 failed ret=%d\n", ret);
+            goto linear_home_failed;
+        }
+        motor->home_active_report_enabled = RT_FALSE;
+        ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    }
+    if (ret != RT_EOK)
+    {
+        motor->can_error_count++;
+        rt_kprintf("mks1 home origin gate: F1 read failed ret=%d\n", ret);
+        goto linear_home_failed;
+    }
+    if (run_status != RTPA_MKS_RUN_STATUS_STOPPED)
+    {
+        motor->moving = RT_FALSE;
+        motor->homing = RT_FALSE;
+        motor->enabled = RT_TRUE;
         motor->initialized = RT_FALSE;
         motor->zero_valid = RT_FALSE;
-        rtpa_stepper_status_write(cmd->motor);
-        return RTPA_STEPPER_RESULT_HW_ERROR;
-    }
-
-    motor = &g_motors[cmd->motor];
-    if (motor->moving)
-    {
+        motor->timeout_tick = 0U;
+        rtpa_stepper_reset_home_transient_locked(motor);
+        rtpa_stepper_clear_move_resend_locked(motor);
         motor->last_result = RTPA_STEPPER_RESULT_BUSY;
         motor->last_error = RTPA_STEPPER_RESULT_BUSY;
-        rtpa_stepper_status_write(cmd->motor);
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks1 home origin gate: F1 not stopped run=%u; HOME not dispatched\n",
+                   (unsigned)run_status);
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    if (!motor->zero_valid &&
-        (rtpa_stepper_abs_i64(motor->actual_position_counts) <=
-         rtpa_mks_linear_um_to_counts(
-             (rt_int32_t)RTPA_MKS_LINEAR_HOME_ENDPOINT_MAX_UM)) &&
-        !rtpa_stepper_linear_home_prelift_locked(cmd->motor))
+    ret = rtpa_mks_servo_can_transaction_begin();
+    if (ret != RT_EOK)
     {
-        motor->initialized = RT_FALSE;
-        motor->zero_valid = RT_FALSE;
-        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
-        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
-        rtpa_stepper_status_write(cmd->motor);
-        return RTPA_STEPPER_RESULT_HW_ERROR;
+        rt_kprintf("mks1 home origin gate: dispatch transaction failed ret=%d\n",
+                   ret);
+        goto linear_home_failed;
     }
+    home_dispatch_transaction_held = RT_TRUE;
+
+    ret = rtpa_mks_servo_can_stop_once(&motor->cfg);
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks1 home origin gate: strict pre-HOME F7 STOP failed ret=%d\n",
+                   ret);
+        goto linear_home_failed;
+    }
+    rt_kprintf("mks1 home origin gate: F1 stopped and pre-HOME F7 STOP status=1 ACK verified\n");
+
+    ret = rtpa_mks_servo_can_disable_once(&motor->cfg);
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks1 home origin gate: strict F3 disable failed ret=%d\n", ret);
+        goto linear_home_failed;
+    }
+    home_f3_disable_confirmed = RT_TRUE;
+    home_f3_enable_confirmed = RT_FALSE;
+    motor->enabled = RT_FALSE;
+    rt_kprintf("mks1 home origin gate: F1 stopped and strict F3 disable ACK verified\n");
+    rt_thread_mdelay(RTPA_MKS_HOME_DISABLE_SETTLE_MS);
+    rt_kprintf("mks1 home origin gate: F3 disable motor-free settle=%u ms; no 3EH/3DH gate\n",
+               (unsigned)RTPA_MKS_HOME_DISABLE_SETTLE_MS);
+
+    motor->home_active_report_enabled = RT_TRUE;
+    ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                             RT_TRUE,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             RT_FALSE,
+                                             "home-active-report");
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks1 home origin gate: 8CH active-report setup failed ret=%d\n", ret);
+        goto linear_home_failed;
+    }
+    rt_kprintf("mks1 home origin gate: 8CH reply=1 active_report=1 ACK verified before 90H/94H\n");
+
+    ret = rtpa_mks_servo_can_set_home_params(&motor->cfg,
+                                             0U,
+                                             home_dir,
+                                             RTPA_MKS_LINEAR_HOME_SPEED_RPM,
+                                             0U,
+                                             1U);
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks1 home origin gate: safe 90H setup failed ret=%d\n", ret);
+        goto linear_home_failed;
+    }
+    rt_kprintf("mks1 home origin gate: 90H ACK trigger=0 dir=%u speed=%u end_limit=0 mode=1\n",
+               (unsigned)home_dir,
+               (unsigned)RTPA_MKS_LINEAR_HOME_SPEED_RPM);
+    rt_thread_mdelay(RTPA_MKS_HOME_PARAM_APPLY_DELAY_MS);
+
+    if (!motor->home_limit_configured_this_boot)
+    {
+        ret = rtpa_mks_servo_can_read_home_limit_once(
+            &motor->cfg,
+            &persisted_home_offset,
+            &persisted_home_current_ma,
+            RTPA_MKS_HOME_CONFIG_ACK_TIMEOUT_MS);
+        if (ret != RT_EOK)
+        {
+            home_config_verify_failed = RT_TRUE;
+            rt_kprintf("mks1 home origin gate: 00H 94H readback failed ret=%d; no 94H write\n",
+                       ret);
+            goto linear_home_failed;
+        }
+        if (((rt_int64_t)persisted_home_offset ==
+             RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS) &&
+            (persisted_home_current_ma ==
+             RTPA_MKS_LINEAR_HOME_CURRENT_MA))
+        {
+            motor->home_limit_configured_this_boot = RT_TRUE;
+            rt_kprintf("mks1 home origin gate: persisted 94H matches; skip write retrace=%d current=%u mA\n",
+                       (int)persisted_home_offset,
+                       (unsigned)persisted_home_current_ma);
+        }
+        else
+        {
+            if (motor->home_limit_write_attempted_this_boot)
+            {
+                home_config_verify_failed = RT_TRUE;
+                ret = -RT_ERROR;
+                rt_kprintf("mks1 home origin gate: 94H mismatch after prior write attempt; reboot RT before retry\n");
+                goto linear_home_failed;
+            }
+            motor->home_limit_write_attempted_this_boot = RT_TRUE;
+            ret = rtpa_mks_servo_can_set_home_limit_once(
+                &motor->cfg,
+                offset,
+                current_ma,
+                RTPA_MKS_HOME_CONFIG_ACK_TIMEOUT_MS,
+                &home_limit_status);
+            if ((ret != RT_EOK) || (home_limit_status != 1U))
+            {
+                home_config_verify_failed = RT_TRUE;
+                rt_kprintf("mks1 home origin gate: single 94H config failed ret=%d status=%u offset=%d current=%u\n",
+                           ret,
+                           (unsigned)home_limit_status,
+                           (int)offset,
+                           (unsigned)current_ma);
+                goto linear_home_failed;
+            }
+            motor->home_limit_configured_this_boot = RT_TRUE;
+            rt_thread_mdelay(RTPA_MKS_HOME_LIMIT_APPLY_DELAY_MS);
+            rt_kprintf("mks1 home origin gate: single 94H ACK verified retrace=%d current=%u mA\n",
+                       (int)offset,
+                       (unsigned)current_ma);
+        }
+    }
+    else
+    {
+        rt_kprintf("mks1 home origin gate: skip 94H; configuration ACK already verified this RT boot\n");
+    }
+
+    ret = rtpa_mks_servo_can_read_home_status(&motor->cfg,
+                                               &precommand_single_status,
+                                               &precommand_limit_status);
+    precommand_home_status_valid = (ret == RT_EOK);
+    motor->home_precommand_limit_status_valid = precommand_home_status_valid;
+    motor->home_precommand_limit_status = precommand_limit_status;
+    motor->home_stale_limit_grace_deadline = 0U;
+    motor->home_stale_limit_grace_expired_logged = RT_FALSE;
+    if (precommand_home_status_valid)
+    {
+        rt_kprintf("mks1 home origin gate: pre-command 3BH snapshot single=%u limit=%u\n",
+                   (unsigned)precommand_single_status,
+                   (unsigned)precommand_limit_status);
+    }
+    else
+    {
+        rt_kprintf("mks1 home origin gate: pre-command 3BH unavailable ret=%d\n",
+                   ret);
+        goto linear_home_failed;
+    }
+
+    ret = rtpa_mks_servo_can_enable_once(&motor->cfg);
+    if (ret != RT_EOK)
+    {
+        rt_kprintf("mks1 home origin gate: strict F3 enable/status=1 failed ret=%d\n",
+                   ret);
+        goto linear_home_failed;
+    }
+    home_f3_disable_confirmed = RT_FALSE;
+    home_f3_enable_confirmed = RT_TRUE;
+    motor->enabled = RT_TRUE;
+    motor->stall_status = 0U;
+    motor->mks_status = 0U;
+    rt_kprintf("mks1 home origin gate: strict F3 enable status=1 ACK verified; settle=%u ms before 91H\n",
+               (unsigned)RTPA_MKS_HOME_ENABLE_SETTLE_MS);
+    rt_thread_mdelay(RTPA_MKS_HOME_ENABLE_SETTLE_MS);
 
     motor->home_start_position_counts = motor->actual_position_counts;
     motor->home_start_zero_valid = motor->zero_valid &&
         (rtpa_stepper_abs_i64(motor->actual_position_counts) <=
          RTPA_MKS_HOME_POSITION_TOLERANCE_COUNTS);
-
     motor->zero_valid = RT_FALSE;
-    if (cmd->home_current_ma != 0U)
+    motor->home_start_confirmed = RT_FALSE;
+    motor->home_seen_run_status_5 = RT_FALSE;
+    motor->home_reported_failure = RT_FALSE;
+    motor->home_ack_status = 0U;
+    motor->home_protocol_complete = RT_FALSE;
+    motor->home_seen_limit_in_progress = RT_FALSE;
+    motor->home_last_run_status = 0U;
+    motor->home_run_status_poll_count = 0U;
+    rt_kprintf("mks1 home origin dispatch: single 91H mode=0, no 92H/39H/prelift\n");
+    ret = rtpa_mks_servo_can_home_once(&motor->cfg, &home_ack_status);
+    if ((ret == RT_EOK) && (home_ack_status == 1U))
     {
-        current_ma = cmd->home_current_ma;
+        home_start_confirmed = RT_TRUE;
+        rt_kprintf("mks1 home origin: synchronous 91H status=1 confirms start\n");
     }
-    else if (cmd->motor == RTPA_STEPPER_MOTOR_LINEAR)
+    else if ((ret == -RT_ETIMEOUT) ||
+             ((ret == -RT_EINVAL) && (home_ack_status == 2U)))
     {
-        current_ma = g_mks_linear_home_current_ma;
-    }
-    else
-    {
-        current_ma = RTPA_MKS_HOME_CURRENT_MA;
-    }
-    offset = cmd->home_offset_counts;
-    motor_offset = rtpa_stepper_logical_to_motor_counts(cmd->motor, offset);
-    if (cmd->motor == RTPA_STEPPER_MOTOR_LINEAR)
-    {
-        rt_uint32_t home_dir = (cmd->accel <= 1U) ? cmd->accel : RTPA_MKS_LINEAR_HOME_DIR;
-        int setup_ret;
-
-        setup_ret = rtpa_stepper_enable_checked_locked(cmd->motor, "home-enable");
-        if (setup_ret != RT_EOK)
+        if (home_ack_status == 2U)
         {
-            rt_kprintf("mks home: linear enable failed, abort result=%d\n",
-                       setup_ret);
-            ret = setup_ret;
+            delayed_home_complete_pending = RT_TRUE;
         }
-        else
+        home_start_wait_start_tick = rt_tick_get();
+        home_start_wait_deadline =
+            home_start_wait_start_tick +
+            rtpa_stepper_ms_to_tick(RTPA_MKS_HOME_START_WAIT_MS);
+        rt_kprintf("mks1 home origin: 91H raw=%u ret=%d; wait %u ms for delayed 91H event without active queries\n",
+                   (unsigned)home_ack_status,
+                   ret,
+                   (unsigned)RTPA_MKS_HOME_START_WAIT_MS);
+
+        while (!home_start_confirmed)
         {
-            setup_ret = rtpa_mks_servo_can_set_home_params(&motor->cfg,
-                                                           0U,
-                                                           home_dir,
-                                                           RTPA_MKS_LINEAR_HOME_SPEED_RPM,
-                                                           0U,
-                                                           1U);
-            if (setup_ret != RT_EOK)
+            evidence_ret = rtpa_mks_servo_can_take_home_event(
+                &motor->cfg,
+                &home_event_status);
+            if (evidence_ret == RT_EOK)
             {
-                rt_kprintf("mks home: linear home params failed, abort result=%d\n",
-                           setup_ret);
-                ret = setup_ret;
+                if (home_event_status == 0U)
+                {
+                    ret = -RT_ERROR;
+                    break;
+                }
+                if (home_event_status == 1U)
+                {
+                    home_start_confirmed = RT_TRUE;
+                    ret = RT_EOK;
+                }
+                else if (home_event_status == 2U)
+                {
+                    delayed_home_complete_pending = RT_TRUE;
+                }
+                if (home_start_confirmed)
+                {
+                    break;
+                }
+            }
+            else if (evidence_ret != -RT_ETIMEOUT)
+            {
+                ret = evidence_ret;
+                break;
+            }
+
+            home_start_wait_now = rt_tick_get();
+            if (rtpa_tick_reached(home_start_wait_now,
+                                  home_start_wait_deadline))
+            {
+                home_start_wait_expired = RT_TRUE;
+                break;
+            }
+            rt_thread_mdelay(RTPA_MKS_HOME_START_EVENT_POLL_MS);
+        }
+
+        if (home_start_wait_expired && !home_start_confirmed)
+        {
+            evidence_ret = rtpa_mks_servo_can_probe_home_evidence_once(
+                &motor->cfg,
+                RTPA_MKS_HOME_START_FALLBACK_READ_TIMEOUT_MS,
+                &home_evidence);
+            if ((home_evidence.event_mask &
+                 RTPA_MKS_HOME_EVENT_FAILED) != 0U)
+            {
+                ret = -RT_ERROR;
             }
             else
             {
-                rt_thread_mdelay(RTPA_MKS_HOME_PARAM_APPLY_DELAY_MS);
-                setup_ret = rtpa_mks_servo_can_set_home_limit(&motor->cfg,
-                                                              offset,
-                                                              current_ma);
-                if (setup_ret != RT_EOK)
+                if ((home_evidence.event_mask &
+                     RTPA_MKS_HOME_EVENT_STARTED) != 0U)
                 {
-                    motor->can_error_count++;
-                    rt_kprintf("mks home: linear home limit failed result=%d, abort before GoHome to avoid unknown driver limit config\n",
-                               setup_ret);
-                    ret = setup_ret;
+                    home_start_confirmed = RT_TRUE;
+                }
+                if ((home_evidence.event_mask &
+                     RTPA_MKS_HOME_EVENT_COMPLETED) != 0U)
+                {
+                    delayed_home_complete_pending = RT_TRUE;
+                }
+                if (home_evidence.run_status_valid &&
+                    (home_evidence.run_status ==
+                     RTPA_MKS_RUN_STATUS_HOMING))
+                {
+                    home_start_confirmed = RT_TRUE;
+                    motor->home_seen_run_status_5 = RT_TRUE;
+                    motor->home_last_run_status =
+                        home_evidence.run_status;
+                }
+                if (!home_start_confirmed &&
+                    home_evidence.home_status_valid &&
+                    precommand_home_status_valid &&
+                    (precommand_limit_status != 0U) &&
+                    (home_evidence.limit_status == 0U))
+                {
+                    home_start_confirmed = RT_TRUE;
+                    motor->home_seen_limit_in_progress = RT_TRUE;
+                }
+                if (home_start_confirmed)
+                {
+                    ret = RT_EOK;
+                }
+                else if ((evidence_ret == RT_EOK) ||
+                         (evidence_ret == -RT_ETIMEOUT))
+                {
+                    ret = -RT_ETIMEOUT;
                 }
                 else
                 {
-                    rt_thread_mdelay(RTPA_MKS_HOME_LIMIT_APPLY_DELAY_MS);
-                    ret = RT_EOK;
+                    ret = evidence_ret;
                 }
             }
         }
     }
-    else
+    else if ((ret == RT_EOK) || (home_ack_status != 1U))
     {
-        ret = RT_EOK;
+        if (ret == RT_EOK)
+        {
+            ret = -RT_ERROR;
+        }
     }
-    if (ret == RT_EOK)
+
+    if (home_start_confirmed && delayed_home_complete_pending)
     {
-        ret = rtpa_mks_servo_can_home(&motor->cfg, current_ma, motor_offset);
+        motor->home_protocol_complete = RT_TRUE;
+        motor->home_protocol_trusted_this_boot = RT_TRUE;
     }
-    motor->last_result = rtpa_stepper_result_from_ret(ret);
-    motor->last_error = (ret == RT_EOK) ? 0U : (rt_uint32_t)(-ret);
-    if (ret == RT_EOK)
+    if ((ret == RT_EOK) && !home_start_confirmed)
     {
-        motor->enabled = RT_TRUE;
-        motor->moving = RT_TRUE;
-        motor->homing = RT_TRUE;
-        rtpa_stepper_clear_home_fallback_locked(motor);
-        motor->home_stop_on_reverse = home_stop_on_reverse;
-        motor->target_position_counts = 0;
-        motor->start_tick = rt_tick_get();
-        motor->timeout_tick = motor->start_tick + rtpa_stepper_ms_to_tick(cmd->timeout_ms);
-        motor->next_feedback_tick = motor->start_tick + rt_tick_from_millisecond(RTPA_MKS_HOME_STATUS_POLL_MS);
-        motor->feedback_fail_count = 0U;
+        ret = -RT_ETIMEOUT;
     }
-    else
+    if ((ret != RT_EOK) || !home_start_confirmed)
     {
+        motor->last_result = rtpa_stepper_result_from_ret(ret);
+        motor->last_error = (rt_uint32_t)(-ret);
+        rt_kprintf("mks1 home origin rejected: no current-command start evidence ret=%d raw_status=%u\n",
+                   ret,
+                   (unsigned)home_ack_status);
+        goto linear_home_failed;
+    }
+
+    rtpa_mks_servo_can_transaction_end();
+    home_dispatch_transaction_held = RT_FALSE;
+
+    motor->last_result = RTPA_STEPPER_RESULT_OK;
+    motor->last_error = 0U;
+    motor->home_reported_failure = RT_FALSE;
+    motor->home_ack_status = home_ack_status;
+    motor->home_run_status_poll_count = 0U;
+    motor->enabled = RT_TRUE;
+    motor->moving = RT_TRUE;
+    motor->homing = RT_TRUE;
+    rtpa_stepper_clear_home_fallback_locked(motor);
+    motor->home_start_confirmed = home_start_confirmed;
+    motor->home_stop_on_reverse = RT_FALSE;
+    motor->target_position_counts = 0;
+    motor->start_tick = rt_tick_get();
+    motor->home_stale_limit_grace_deadline =
+        motor->start_tick +
+        rt_tick_from_millisecond(RTPA_MKS_HOME_STALE_STATUS_GRACE_MS);
+    motor->home_stale_limit_grace_expired_logged = RT_FALSE;
+    motor->home_next_protocol_tick = motor->start_tick;
+    motor->move_position_generation = motor->position_generation;
+    rtpa_stepper_invalidate_position_evidence_locked(motor);
+    motor->timeout_tick = motor->start_tick + rtpa_stepper_ms_to_tick(cmd->timeout_ms);
+    motor->next_feedback_tick = motor->start_tick;
+    motor->feedback_fail_count = 0U;
+    rt_kprintf("mks1 home origin accepted: raw 91H ACK status=%u start_evidence=%u\n",
+               (unsigned)home_ack_status,
+               motor->home_start_confirmed ? 1U : 0U);
+    rtpa_stepper_status_write(motor_id);
+
+    return motor->last_result;
+
+linear_home_failed:
+    motor = &g_motors[motor_id];
+    rtpa_stepper_reset_home_transient_locked(motor);
+    if (motor->home_active_report_enabled)
+    {
+        stop_ret = rtpa_mks_servo_can_stop_once(&motor->cfg);
+        if (home_f3_enable_confirmed)
+        {
+            cleanup_disable_ret = rtpa_mks_servo_can_disable_once(&motor->cfg);
+            if (cleanup_disable_ret == RT_EOK)
+            {
+                home_f3_disable_confirmed = RT_TRUE;
+                home_f3_enable_confirmed = RT_FALSE;
+                motor->enabled = RT_FALSE;
+            }
+            else
+            {
+                motor->enabled = RT_TRUE;
+                rt_kprintf("mks1 HOME cleanup F3 disable failed ret=%d; enabled remains true/unknown\n",
+                           cleanup_disable_ret);
+            }
+        }
+        else if (!home_f3_disable_confirmed)
+        {
+            rt_kprintf("mks1 HOME cleanup F3 state unknown before enable; preserve enabled=%u\n",
+                       motor->enabled ? 1U : 0U);
+        }
+        reply_mode_restored = rtpa_stepper_restore_normal_reply_mode_locked(
+            motor_id,
+            "home-command-failure");
+    }
+    if ((stop_ret != RT_EOK) || (cleanup_disable_ret != RT_EOK) ||
+        !reply_mode_restored)
+    {
+        motor->moving = RT_FALSE;
+        motor->homing = RT_FALSE;
         motor->initialized = RT_FALSE;
         motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (ret == RT_EOK) ?
+                            RTPA_STEPPER_RESULT_HW_ERROR :
+                            (rt_uint32_t)(-ret);
+        rtpa_stepper_clear_home_fallback_locked(motor);
+        rtpa_stepper_clear_move_resend_locked(motor);
+        rt_kprintf("mks1 HOME command cleanup failed; latch fault-idle: stop_ret=%d disable_ret=%d mode00=%u enabled=%u\n",
+                   stop_ret,
+                   cleanup_disable_ret,
+                   reply_mode_restored ? 1U : 0U,
+                   motor->enabled ? 1U : 0U);
+        if (home_dispatch_transaction_held)
+        {
+            rtpa_mks_servo_can_transaction_end();
+            home_dispatch_transaction_held = RT_FALSE;
+        }
+        rtpa_stepper_status_write(motor_id);
+        return motor->last_result;
     }
-    rtpa_stepper_status_write(cmd->motor);
-
+    motor->moving = RT_FALSE;
+    motor->homing = RT_FALSE;
+    motor->initialized = RT_FALSE;
+    motor->zero_valid = RT_FALSE;
+    if (home_config_verify_failed)
+    {
+        motor->last_result = RTPA_STEPPER_RESULT_HOME_ALIGNMENT_ERROR;
+        motor->last_error = RTPA_STEPPER_RESULT_HOME_ALIGNMENT_ERROR;
+    }
+    else
+    {
+        motor->last_result = rtpa_stepper_result_from_ret(ret);
+        motor->last_error = (ret == RT_EOK) ? RTPA_STEPPER_RESULT_HW_ERROR :
+                                             (rt_uint32_t)(-ret);
+    }
+    if (home_dispatch_transaction_held)
+    {
+        rtpa_mks_servo_can_transaction_end();
+        home_dispatch_transaction_held = RT_FALSE;
+    }
+    rtpa_stepper_status_write(motor_id);
     return motor->last_result;
 }
 
 static rt_uint32_t rtpa_stepper_set_zero_locked(rt_uint32_t motor_id, rt_uint32_t can_bitrate)
 {
+    struct rtpa_mks_motor_feedback feedback;
     struct rtpa_stepper_motor *motor;
     int ret;
 
@@ -4337,27 +5568,69 @@ static rt_uint32_t rtpa_stepper_set_zero_locked(rt_uint32_t motor_id, rt_uint32_
 
     if (motor_id == RTPA_STEPPER_MOTOR_TURNTABLE)
     {
-        (void)rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_TRUE);
+        ret = rtpa_stepper_set_reply_mode_locked(motor_id,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 RT_TRUE,
+                                                 RT_FALSE,
+                                                 "turntable-set-zero");
+        if (ret != RT_EOK)
+        {
+            motor->initialized = RT_FALSE;
+            motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+            motor->last_error = (rt_uint32_t)(-ret);
+            rtpa_stepper_status_write(motor_id);
+            return RTPA_STEPPER_RESULT_HW_ERROR;
+        }
         (void)rtpa_mks_servo_can_set_sync_enabled(&motor->cfg, RT_FALSE);
+        motor->zero_valid = RT_FALSE;
+        motor->target_position_counts = 0;
+        motor->move_position_generation = motor->position_generation;
+        motor->start_tick = rt_tick_get();
+        rtpa_stepper_invalidate_position_evidence_locked(motor);
         ret = rtpa_mks_servo_can_set_zero(&motor->cfg);
         rtpa_stepper_clear_home_fallback_locked(motor);
         rtpa_stepper_clear_move_resend_locked(motor);
         motor->moving = RT_FALSE;
         motor->homing = RT_FALSE;
         motor->enabled = RT_TRUE;
-        motor->initialized = (ret == RT_EOK) ? RT_TRUE : RT_FALSE;
-        motor->last_result = rtpa_stepper_result_from_ret(ret);
-        motor->last_error = (ret == RT_EOK) ? 0U : (rt_uint32_t)(-ret);
         if (ret == RT_EOK)
         {
-            motor->zero_valid = RT_TRUE;
-            motor->actual_position_counts = 0;
-            motor->target_position_counts = 0;
-            motor->feedback_fail_count = 0U;
-        }
-        else
-        {
-            motor->can_error_count++;
+            rt_thread_mdelay(100U);
+            feedback.actual_position_counts = motor->actual_position_counts;
+            feedback.mks_status = motor->mks_status;
+            feedback.can_error_count = motor->can_error_count;
+            ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+            if (ret != RT_EOK)
+            {
+                motor->initialized = RT_FALSE;
+                motor->last_result = rtpa_stepper_result_from_ret(ret);
+                motor->last_error = (rt_uint32_t)(-ret);
+                motor->can_error_count++;
+            }
+            else if (!rtpa_stepper_commit_hardware_position_locked(
+                         motor_id,
+                         &feedback,
+                         rt_tick_get(),
+                         "turntable-set-zero") ||
+                     !rtpa_stepper_position_evidence_fresh_locked(motor) ||
+                     (rtpa_stepper_abs_i64(motor->actual_position_counts) >
+                      rtpa_stepper_position_tolerance(motor_id)))
+            {
+                motor->initialized = RT_FALSE;
+                motor->zero_valid = RT_FALSE;
+                motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+                motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+                motor->feedback_fail_count++;
+            }
+            else
+            {
+                motor->initialized = RT_TRUE;
+                motor->zero_valid = RT_TRUE;
+                motor->last_result = RTPA_STEPPER_RESULT_OK;
+                motor->last_error = RTPA_STEPPER_RESULT_OK;
+                motor->feedback_fail_count = 0U;
+            }
         }
         rtpa_stepper_status_write(motor_id);
         return motor->last_result;
@@ -4430,7 +5703,7 @@ static rt_uint32_t rtpa_stepper_read_pos_locked(rt_uint32_t motor_id, rt_uint32_
         return RTPA_STEPPER_RESULT_BUSY;
     }
 
-    if (rtpa_stepper_prepare_motor_locked(motor_id, can_bitrate) != RTPA_STEPPER_RESULT_OK)
+    if (rtpa_stepper_hw_init_locked(can_bitrate) != RTPA_STEPPER_RESULT_OK)
     {
         return RTPA_STEPPER_RESULT_HW_ERROR;
     }
@@ -4439,27 +5712,25 @@ static rt_uint32_t rtpa_stepper_read_pos_locked(rt_uint32_t motor_id, rt_uint32_
     feedback.mks_status = motor->mks_status;
     feedback.can_error_count = motor->can_error_count;
     ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
-    motor->last_result = rtpa_stepper_result_from_ret(ret);
-    motor->last_error = (ret == RT_EOK) ? 0U : (rt_uint32_t)(-ret);
     if (ret == RT_EOK)
     {
-        rt_int64_t logical_counts =
-            rtpa_stepper_motor_to_logical_counts(motor_id, feedback.actual_position_counts);
-        if (!rtpa_stepper_linear_feedback_guard_locked(motor_id,
-                                                       logical_counts,
-                                                       "read-pos"))
+        if (!rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                          &feedback,
+                                                          rt_tick_get(),
+                                                          "read-pos"))
         {
             motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
             motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
             rtpa_stepper_status_write(motor_id);
             return motor->last_result;
         }
-        motor->actual_position_counts = logical_counts;
-        motor->mks_status = feedback.mks_status;
-        motor->can_error_count = feedback.can_error_count;
+        motor->last_result = RTPA_STEPPER_RESULT_OK;
+        motor->last_error = RTPA_STEPPER_RESULT_OK;
     }
     else
     {
+        motor->last_result = rtpa_stepper_result_from_ret(ret);
+        motor->last_error = (rt_uint32_t)(-ret);
         motor->can_error_count++;
     }
     rtpa_stepper_status_write(motor_id);
@@ -4534,6 +5805,25 @@ static rt_uint32_t rtpa_stepper_process_cmd_locked(const struct rtpa_stepper_cmd
     rt_uint32_t result = RTPA_STEPPER_RESULT_OK;
     rt_uint32_t i;
     rt_int64_t counts;
+
+    if (cmd->cmd != RTPA_STEPPER_CMD_STOP)
+    {
+        if ((cmd->motor < RTPA_STEPPER_MOTOR_COUNT) &&
+            g_motors[cmd->motor].startup_stop_pending)
+        {
+            return RTPA_STEPPER_RESULT_BUSY;
+        }
+        if (cmd->motor == RTPA_STEPPER_MOTOR_ALL)
+        {
+            for (i = 0; i < RTPA_STEPPER_MOTOR_COUNT; i++)
+            {
+                if (g_motors[i].startup_stop_pending)
+                {
+                    return RTPA_STEPPER_RESULT_BUSY;
+                }
+            }
+        }
+    }
 
     if ((cmd->motor < RTPA_STEPPER_MOTOR_COUNT) &&
         g_motors[cmd->motor].recovering)
@@ -4673,6 +5963,7 @@ static rt_uint32_t rtpa_stepper_wait_motion_done(rt_uint32_t motor_id, rt_uint32
 void rtpa_stepper_poll(void)
 {
     struct rtpa_stepper_block *block = rtpa_stepper_block();
+    struct rtpa_stepper_cmd cmd_snapshot;
     rt_tick_t now = rt_tick_get();
     rt_uint32_t i;
     rt_uint32_t seq;
@@ -4692,8 +5983,20 @@ void rtpa_stepper_poll(void)
     block->heartbeat++;
     rtpa_shm_barrier();
 
+    if (g_startup_sync_pending)
+    {
+        rtpa_stepper_startup_sync_locked();
+        g_startup_sync_pending = RT_FALSE;
+        now = rt_tick_get();
+    }
+
     for (i = 0; i < RTPA_STEPPER_MOTOR_COUNT; i++)
     {
+        if (g_motors[i].startup_stop_pending)
+        {
+            rtpa_stepper_startup_stop_monitor_locked(i, now);
+            continue;
+        }
         if (g_motors[i].recovering)
         {
             continue;
@@ -4705,7 +6008,10 @@ void rtpa_stepper_poll(void)
     seq = block->cmd.seq;
     if ((seq != 0U) && (seq != g_last_seq) && (seq != block->cmd.ack))
     {
-        result = rtpa_stepper_process_cmd_locked(&block->cmd);
+        rtpa_shm_barrier();
+        cmd_snapshot = block->cmd;
+        rtpa_shm_barrier();
+        result = rtpa_stepper_process_cmd_locked(&cmd_snapshot);
         g_last_seq = seq;
         block->cmd.result = result;
         block->cmd.ack = seq;
@@ -4722,9 +6028,215 @@ void rtpa_stepper_poll(void)
     }
 }
 
+static void rtpa_stepper_startup_stop_monitor_locked(rt_uint32_t motor_id, rt_tick_t now)
+{
+    struct rtpa_stepper_motor *motor;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_uint8_t run_status = 0U;
+    int run_ret;
+    int position_ret;
+    int stop_ret;
+
+    if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
+    {
+        return;
+    }
+
+    motor = &g_motors[motor_id];
+    if (!motor->startup_stop_pending ||
+        !rtpa_tick_reached(now, motor->startup_stop_next_tick))
+    {
+        return;
+    }
+    motor->startup_stop_next_tick = now +
+        rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_STARTUP_STOP_POLL_MS);
+
+    run_ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if (run_ret != RT_EOK)
+    {
+        motor->moving = RT_TRUE;
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (rt_uint32_t)(-run_ret);
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u startup stop: F1 unavailable ret=%d; keep busy/fault\n",
+                   (unsigned)motor_id,
+                   run_ret);
+        return;
+    }
+
+    motor->homing = (run_status == RTPA_MKS_RUN_STATUS_HOMING) ? RT_TRUE : RT_FALSE;
+    if (run_status != RTPA_MKS_RUN_STATUS_STOPPED)
+    {
+        motor->moving = RT_TRUE;
+        motor->enabled = RT_TRUE;
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_BUSY;
+        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+        stop_ret = rtpa_mks_servo_can_stop(&motor->cfg);
+        if (stop_ret != RT_EOK)
+        {
+            motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+            motor->last_error = (rt_uint32_t)(-stop_ret);
+        }
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u startup stop: run=%u stop_ret=%d; keep busy/fault\n",
+                   (unsigned)motor_id,
+                   (unsigned)run_status,
+                   stop_ret);
+        return;
+    }
+
+    motor->moving = RT_FALSE;
+    motor->homing = RT_FALSE;
+    motor->enabled = RT_FALSE;
+    feedback.actual_position_counts = motor->actual_position_counts;
+    feedback.mks_status = motor->mks_status;
+    feedback.can_error_count = motor->can_error_count;
+    position_ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+    if ((position_ret != RT_EOK) ||
+        !rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                      &feedback,
+                                                      rt_tick_get(),
+                                                      "startup-stop"))
+    {
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        motor->last_error = (position_ret == RT_EOK) ?
+                            RTPA_STEPPER_RESULT_HW_ERROR :
+                            (rt_uint32_t)(-position_ret);
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u startup stop: F1 stopped but fresh position unavailable ret=%d; keep fault\n",
+                   (unsigned)motor_id,
+                   position_ret);
+        return;
+    }
+
+    motor->target_position_counts = motor->actual_position_counts;
+    motor->move_position_generation = motor->position_generation;
+    motor->startup_stop_pending = RT_FALSE;
+    motor->moving = RT_FALSE;
+    motor->homing = RT_FALSE;
+    motor->initialized = RT_FALSE;
+    motor->enabled = RT_FALSE;
+    motor->zero_valid = RT_FALSE;
+    motor->last_result = RTPA_STEPPER_RESULT_OK;
+    motor->last_error = RTPA_STEPPER_RESULT_OK;
+    motor->feedback_fail_count = 0U;
+    motor->next_stall_watchdog_tick = rt_tick_get() +
+        rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_STALL_WATCHDOG_MS);
+    rtpa_stepper_status_write(motor_id);
+    rt_kprintf("mks%u startup stop: F1 stopped and fresh position synchronized",
+               (unsigned)motor_id);
+    rtpa_stepper_print_i64_hex("actual", motor->actual_position_counts);
+    rt_kprintf("\n");
+}
+
+/* Adopt stopped encoder state after AMP restart; STOP is the only safe startup action. */
+static void rtpa_stepper_startup_sync_axis_locked(rt_uint32_t motor_id)
+{
+    struct rtpa_stepper_motor *motor;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_uint8_t run_status = 0U;
+    int run_ret;
+    int position_ret;
+    int stop_ret;
+
+    if (motor_id >= RTPA_STEPPER_MOTOR_COUNT)
+    {
+        return;
+    }
+
+    motor = &g_motors[motor_id];
+    run_ret = rtpa_mks_servo_can_read_run_status(&motor->cfg, &run_status);
+    if (run_ret != RT_EOK)
+    {
+        rt_kprintf("mks%u startup sync: run-status unavailable ret=%d; leave axis unprepared\n",
+                   (unsigned)motor_id,
+                   run_ret);
+        return;
+    }
+
+    if (run_status != RTPA_MKS_RUN_STATUS_STOPPED)
+    {
+        motor->startup_stop_pending = RT_TRUE;
+        motor->startup_stop_next_tick = rt_tick_get();
+        motor->moving = RT_TRUE;
+        motor->homing = (run_status == RTPA_MKS_RUN_STATUS_HOMING) ? RT_TRUE : RT_FALSE;
+        motor->enabled = RT_TRUE;
+        motor->initialized = RT_FALSE;
+        motor->zero_valid = RT_FALSE;
+        motor->last_result = RTPA_STEPPER_RESULT_BUSY;
+        motor->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+        stop_ret = rtpa_mks_servo_can_stop(&motor->cfg);
+        if (stop_ret != RT_EOK)
+        {
+            motor->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+            motor->last_error = (rt_uint32_t)(-stop_ret);
+        }
+        rtpa_stepper_status_write(motor_id);
+        rt_kprintf("mks%u startup sync: run=%u requires safe STOP ret=%d\n",
+                   (unsigned)motor_id,
+                   (unsigned)run_status,
+                   stop_ret);
+        rtpa_stepper_startup_stop_monitor_locked(motor_id, rt_tick_get());
+        return;
+    }
+
+    feedback.actual_position_counts = motor->actual_position_counts;
+    feedback.mks_status = motor->mks_status;
+    feedback.can_error_count = motor->can_error_count;
+    position_ret = rtpa_mks_servo_can_read_position(&motor->cfg, &feedback);
+    if ((position_ret != RT_EOK) ||
+        !rtpa_stepper_commit_hardware_position_locked(motor_id,
+                                                      &feedback,
+                                                      rt_tick_get(),
+                                                      "startup-sync"))
+    {
+        rt_kprintf("mks%u startup sync: position unavailable ret=%d; leave axis unprepared\n",
+                   (unsigned)motor_id,
+                   position_ret);
+        return;
+    }
+
+    /* This is a measurement, not an authorization to drive the motor. */
+    motor->target_position_counts = motor->actual_position_counts;
+    motor->move_position_generation = motor->position_generation;
+    motor->startup_stop_pending = RT_FALSE;
+    motor->initialized = RT_FALSE;
+    motor->enabled = RT_FALSE;
+    motor->moving = RT_FALSE;
+    motor->homing = RT_FALSE;
+    motor->last_result = RTPA_STEPPER_RESULT_OK;
+    motor->last_error = RTPA_STEPPER_RESULT_OK;
+    motor->feedback_fail_count = 0U;
+    motor->next_stall_watchdog_tick = rt_tick_get() +
+        rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_STALL_WATCHDOG_MS);
+    rtpa_stepper_status_write(motor_id);
+    rt_kprintf("mks%u startup sync: run=%u",
+               (unsigned)motor_id,
+               (unsigned)run_status);
+    rtpa_stepper_print_i64_hex("actual", motor->actual_position_counts);
+    rt_kprintf("\n");
+}
+
+static void rtpa_stepper_startup_sync_locked(void)
+{
+    rt_uint32_t i;
+
+    for (i = 0; i < RTPA_STEPPER_MOTOR_COUNT; i++)
+    {
+        rtpa_stepper_startup_sync_axis_locked(i);
+    }
+}
+
 int rtpa_stepper_init(void)
 {
     rt_uint32_t i;
+    rt_uint32_t init_result;
 
     if (!g_stepper_lock_ready)
     {
@@ -4740,9 +6252,16 @@ int rtpa_stepper_init(void)
         g_motors[i].zero_valid = RT_FALSE;
         g_motors[i].homing = RT_FALSE;
         g_motors[i].recovering = RT_FALSE;
+        g_motors[i].startup_stop_pending = RT_FALSE;
+        g_motors[i].startup_stop_next_tick = 0U;
         g_motors[i].direction = 1;
         g_motors[i].target_position_counts = 0;
         g_motors[i].actual_position_counts = 0;
+        g_motors[i].position_valid = RT_FALSE;
+        g_motors[i].position_source = RTPA_STEPPER_POSITION_SOURCE_NONE;
+        g_motors[i].position_sample_tick = 0;
+        g_motors[i].position_generation = 0U;
+        g_motors[i].move_position_generation = 0U;
         g_motors[i].move_count = 0U;
         g_motors[i].last_result = RTPA_STEPPER_RESULT_OK;
         g_motors[i].last_error = RTPA_STEPPER_RESULT_OK;
@@ -4752,6 +6271,10 @@ int rtpa_stepper_init(void)
         g_motors[i].stall_status = 0U;
         g_motors[i].recover_count = 0U;
         g_motors[i].recover_fail_count = 0U;
+        g_motors[i].home_active_report_enabled = RT_FALSE;
+        g_motors[i].home_limit_write_attempted_this_boot = RT_FALSE;
+        g_motors[i].home_limit_configured_this_boot = RT_FALSE;
+        rtpa_stepper_invalidate_reply_mode_locked(&g_motors[i]);
         g_motors[i].next_stall_watchdog_tick = rt_tick_get() +
             rt_tick_from_millisecond((rt_int32_t)RTPA_MKS_STALL_WATCHDOG_MS);
         g_motors[i].home_near_zero_count = 0U;
@@ -4763,8 +6286,39 @@ int rtpa_stepper_init(void)
         g_motors[i].linear_blind_wait_ms = 0U;
     }
 
+    init_result = rtpa_stepper_hw_init_locked(RTPA_MKS_DEFAULT_BITRATE);
+    if (init_result == RTPA_STEPPER_RESULT_OK)
+    {
+        g_startup_sync_pending = RT_TRUE;
+    }
+    else
+    {
+        g_startup_sync_pending = RT_FALSE;
+        rt_kprintf("mks startup sync: CAN init unavailable result=%u\n",
+                   (unsigned)init_result);
+    }
+
     rtpa_stepper_status_write_all();
     (void)mks_start_auto_threads();
+    return RT_EOK;
+}
+
+int rtpa_stepper_get_position_evidence(
+    rt_uint32_t motor,
+    struct rtpa_stepper_position_evidence *evidence)
+{
+    if ((motor >= RTPA_STEPPER_MOTOR_COUNT) || (evidence == RT_NULL))
+    {
+        return -RT_EINVAL;
+    }
+
+    rtpa_stepper_lock();
+    evidence->valid = g_motors[motor].position_valid;
+    evidence->source = g_motors[motor].position_source;
+    evidence->sample_tick = g_motors[motor].position_sample_tick;
+    evidence->generation = g_motors[motor].position_generation;
+    evidence->position_counts = g_motors[motor].actual_position_counts;
+    rtpa_stepper_unlock();
     return RT_EOK;
 }
 
@@ -4821,7 +6375,8 @@ static void mks_auto_home_thread_entry(void *parameter)
                        (unsigned)RTPA_MKS_AUTO_HOME_RETRY_COUNT);
         }
 
-        ret = rtpa_mks_servo_can_reset(RTPA_MKS_DEFAULT_BITRATE);
+        ret = rtpa_mks_servo_can_reset(
+            RTPA_MKS_DEFAULT_BITRATE);
         if (ret != RT_EOK)
         {
             if (!g_mks_auto_home_quiet)
@@ -4836,7 +6391,8 @@ static void mks_auto_home_thread_entry(void *parameter)
         mks_can_pins_cycle(RT_FALSE);
 
         rt_thread_mdelay(100);
-        ret = rtpa_mks_servo_can_reset(RTPA_MKS_DEFAULT_BITRATE);
+        ret = rtpa_mks_servo_can_reset(
+            RTPA_MKS_DEFAULT_BITRATE);
         if (ret != RT_EOK)
         {
             if (!g_mks_auto_home_quiet)
@@ -5786,7 +7342,8 @@ static rt_bool_t mks_dual_prepare_bus(rt_bool_t reset_can)
 
     if (reset_can)
     {
-        ret0 = rtpa_mks_servo_can_reset(RTPA_MKS_DEFAULT_BITRATE);
+        ret0 = rtpa_mks_servo_can_reset(
+            RTPA_MKS_DEFAULT_BITRATE);
         if (ret0 != RT_EOK)
         {
             rt_kprintf("mks dual: CAN reset failed ret=%d\n", ret0);
@@ -6286,7 +7843,12 @@ static int mks_linear_diag_move(rt_bool_t absolute, rt_int32_t delta_um)
         return 0;
     }
 
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
+    ret = rtpa_stepper_set_reply_mode_locked(RTPA_STEPPER_MOTOR_LINEAR,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             "linear-diag");
     if (ret == RT_EOK)
     {
         ret = rtpa_stepper_enable_checked_locked(RTPA_STEPPER_MOTOR_LINEAR,
@@ -6428,7 +7990,12 @@ static int mks_zero_diag1(int argc, char **argv)
         return 0;
     }
 
-    ret = rtpa_mks_servo_can_set_reply_mode(&motor->cfg, RT_TRUE, RT_FALSE);
+    ret = rtpa_stepper_set_reply_mode_locked(RTPA_STEPPER_MOTOR_LINEAR,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             RT_TRUE,
+                                             RT_FALSE,
+                                             "zero-diag");
     if (ret == RT_EOK)
     {
         ret = rtpa_stepper_enable_checked_locked(RTPA_STEPPER_MOTOR_LINEAR,
@@ -6644,6 +8211,66 @@ static int mks_stallraw1(int argc, char **argv)
 }
 MSH_CMD_EXPORT(mks_stallraw1, diagnose MKS node2 raw 3EH response);
 
+static int mks_clear_stall_once1(int argc, char **argv)
+{
+    struct rtpa_stepper_motor *axis;
+    rt_uint8_t run_status = 0U;
+    rt_uint8_t enabled_status = 1U;
+    int run_ret = -RT_ERROR;
+    int enabled_ret = -RT_ERROR;
+    int clear_ret = -RT_ERROR;
+
+    (void)argc;
+    (void)argv;
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        rt_kprintf("mks_clear_stall_once1 rejected: external motion is busy\n");
+        return -RT_EBUSY;
+    }
+
+    rtpa_stepper_lock();
+    axis = &g_motors[RTPA_STEPPER_MOTOR_LINEAR];
+    if (axis->moving || axis->homing || axis->recovering || axis->enabled)
+    {
+        rt_kprintf("mks_clear_stall_once1 rejected: moving=%u homing=%u recovering=%u enabled=%u\n",
+                   axis->moving ? 1U : 0U,
+                   axis->homing ? 1U : 0U,
+                   axis->recovering ? 1U : 0U,
+                   axis->enabled ? 1U : 0U);
+        rtpa_stepper_unlock();
+        return -RT_EBUSY;
+    }
+
+    run_ret = rtpa_mks_servo_can_read_run_status(&axis->cfg, &run_status);
+    rt_thread_mdelay(RTPA_MKS_CLEAR_STALL_PREFLIGHT_SETTLE_MS);
+    enabled_ret = rtpa_mks_servo_can_read_enable_status(&axis->cfg,
+                                                         &enabled_status);
+    if ((run_ret != RT_EOK) ||
+        (run_status != RTPA_MKS_RUN_STATUS_STOPPED) ||
+        (enabled_ret != RT_EOK) ||
+        (enabled_status != 0U))
+    {
+        rt_kprintf("mks_clear_stall_once1 preflight failed: run_ret=%d run=%u enabled_ret=%d enabled=%u\n",
+                   run_ret,
+                   (unsigned)run_status,
+                   enabled_ret,
+                   (unsigned)enabled_status);
+        rtpa_stepper_unlock();
+        return -RT_ERROR;
+    }
+
+    clear_ret = rtpa_mks_servo_can_clear_stall_once(&axis->cfg);
+    rtpa_stepper_unlock();
+    rt_kprintf("mks_clear_stall_once1 run_ret=%d run=%u enabled_ret=%d enabled=%u clear_ret=%d\n",
+               run_ret,
+               (unsigned)run_status,
+               enabled_ret,
+               (unsigned)enabled_status,
+               clear_ret);
+    return clear_ret;
+}
+MSH_CMD_EXPORT(mks_clear_stall_once1, clear MKS node2 stall once while stopped and disabled);
+
 static int mks_clear0(int argc, char **argv)
 {
     (void)argc;
@@ -6737,7 +8364,8 @@ static int mks_safe_recover1(int argc, char **argv)
     }
     transaction_held = RT_TRUE;
 
-    init_ret = rtpa_mks_servo_can_init(cfg.can_bitrate);
+    init_ret = rtpa_mks_servo_can_init(
+        cfg.can_bitrate);
     if (init_ret != RT_EOK)
     {
         failure_stage = "prepare";
@@ -7395,11 +9023,86 @@ MSH_CMD_EXPORT(mks_dis0, disable MKS node1 turntable);
 
 static int mks_dis1(int argc, char **argv)
 {
+    struct rtpa_stepper_motor *axis;
+    rt_uint8_t run_status = 0U;
+    rt_uint8_t post_enabled_status = 1U;
+    int run_ret = -RT_ERROR;
+    int post_enabled_ret = -RT_ERROR;
+    int disable_ret = -RT_ERROR;
+    int result_ret = -RT_ERROR;
+
     (void)argc;
     (void)argv;
-    return mks_enable_axis(1U, RT_FALSE);
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        rt_kprintf("mks_dis1 rejected: external motion is busy\n");
+        return -RT_EBUSY;
+    }
+
+    rtpa_stepper_lock();
+    axis = &g_motors[RTPA_STEPPER_MOTOR_LINEAR];
+    if (axis->moving || axis->homing || axis->recovering)
+    {
+        rt_kprintf("mks_dis1 rejected: moving=%u homing=%u recovering=%u\n",
+                   axis->moving ? 1U : 0U,
+                   axis->homing ? 1U : 0U,
+                   axis->recovering ? 1U : 0U);
+        rtpa_stepper_unlock();
+        return -RT_EBUSY;
+    }
+
+    run_ret = rtpa_mks_servo_can_read_run_status(&axis->cfg, &run_status);
+    if ((run_ret != RT_EOK) ||
+        (run_status != RTPA_MKS_RUN_STATUS_STOPPED))
+    {
+        rt_kprintf("mks_dis1 preflight failed: run_ret=%d run=%u\n",
+                   run_ret,
+                   (unsigned)run_status);
+        rtpa_stepper_unlock();
+        return -RT_ERROR;
+    }
+
+    disable_ret = rtpa_mks_servo_can_disable_once(&axis->cfg);
+    result_ret = disable_ret;
+    if (disable_ret == RT_EOK)
+    {
+        axis->enabled = RT_FALSE;
+        post_enabled_ret = rtpa_mks_servo_can_read_enable_status(
+            &axis->cfg,
+            &post_enabled_status);
+        if (post_enabled_ret != RT_EOK)
+        {
+            rt_kprintf("mks_dis1 post-confirm unavailable: ret=%d; F3 ACK accepted\n",
+                       post_enabled_ret);
+        }
+        else if (post_enabled_status != 0U)
+        {
+            axis->enabled = RT_TRUE;
+            result_ret = -RT_ERROR;
+            rt_kprintf("mks_dis1 post-confirm mismatch: enabled=%u\n",
+                       (unsigned)post_enabled_status);
+        }
+        else
+        {
+            rt_kprintf("mks_dis1 post-confirm verified: enabled=0\n");
+        }
+    }
+    axis->last_result = rtpa_stepper_result_from_ret(result_ret);
+    axis->last_error = (result_ret == RT_EOK) ? 0U :
+                       (rt_uint32_t)(-result_ret);
+    rtpa_stepper_status_write(RTPA_STEPPER_MOTOR_LINEAR);
+    rtpa_stepper_unlock();
+
+    rt_kprintf("mks_dis1 run_ret=%d run=%u disable_ret=%d post_enable_ret=%d post_enabled=%u result_ret=%d\n",
+               run_ret,
+               (unsigned)run_status,
+               disable_ret,
+               post_enabled_ret,
+               (unsigned)post_enabled_status,
+               result_ret);
+    return result_ret;
 }
-MSH_CMD_EXPORT(mks_dis1, disable MKS node2 linear);
+MSH_CMD_EXPORT(mks_dis1, disable MKS node2 linear once with strict ACK);
 
 static int mks_stop(int argc, char **argv)
 {
@@ -7598,6 +9301,7 @@ static int mks_home_limit1(int argc, char **argv)
 {
     rt_int64_t return_counts;
     rt_uint32_t current_ma;
+    rt_uint8_t status = 0xFFU;
     int ret;
 
     if (argc < 2)
@@ -7616,19 +9320,45 @@ static int mks_home_limit1(int argc, char **argv)
         rt_kprintf("usage: CURRENT_MA <= %u\n", (unsigned)RTPA_MKS_MAX_HOME_CURRENT_MA);
         return 0;
     }
+    if ((return_counts != RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS) ||
+        (current_ma != RTPA_MKS_LINEAR_HOME_CURRENT_MA))
+    {
+        rt_kprintf("mks_home_limit1 rejected: only safe baseline return=%d current=%u is allowed\n",
+                   (int)RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS,
+                   (unsigned)RTPA_MKS_LINEAR_HOME_CURRENT_MA);
+        return 0;
+    }
 
     rt_kprintf("mks1 home limit:");
     rtpa_stepper_print_i64_hex("return", return_counts);
     rt_kprintf(" current=%u mA\n", (unsigned)current_ma);
-    ret = rtpa_mks_servo_can_set_home_limit(&g_motors[1].cfg,
-                                            return_counts,
-                                            current_ma);
-    if (ret == RT_EOK)
+    rtpa_stepper_lock();
+    if (g_motors[1].home_limit_configured_this_boot ||
+        g_motors[1].home_limit_write_attempted_this_boot)
     {
+        rt_kprintf("mks_home_limit1 per-boot guard rejected configured=%u attempted=%u\n",
+                   g_motors[1].home_limit_configured_this_boot ? 1U : 0U,
+                   g_motors[1].home_limit_write_attempted_this_boot ? 1U : 0U);
+        rtpa_stepper_unlock();
+        return 0;
+    }
+    g_motors[1].home_limit_write_attempted_this_boot = RT_TRUE;
+    ret = rtpa_mks_servo_can_set_home_limit_once(
+        &g_motors[1].cfg,
+        return_counts,
+        current_ma,
+        RTPA_MKS_HOME_CONFIG_ACK_TIMEOUT_MS,
+        &status);
+    if ((ret == RT_EOK) && (status == 1U))
+    {
+        g_motors[1].home_limit_configured_this_boot = RT_TRUE;
         g_mks_linear_home_retrace_counts = return_counts;
         g_mks_linear_home_current_ma = current_ma;
     }
-    rt_kprintf("mks_home_limit1 ret=%d\n", ret);
+    rtpa_stepper_unlock();
+    rt_kprintf("mks_home_limit1 ret=%d status=%u\n",
+               ret,
+               (unsigned)status);
     return 0;
 }
 MSH_CMD_EXPORT(mks_home_limit1, set MKS node2 mechanical home return counts and current);
@@ -7636,29 +9366,63 @@ MSH_CMD_EXPORT(mks_home_limit1, set MKS node2 mechanical home return counts and 
 static int mks_home_read1(int argc, char **argv)
 {
     rt_uint8_t param[6] = {0};
+    rt_uint8_t function_code;
     rt_uint32_t param_len = 0U;
     rt_int32_t return_counts = 0;
+    rt_uint32_t home_speed_rpm = 0U;
     rt_uint32_t current_ma = 0U;
     int ret;
 
-    (void)argc;
-    (void)argv;
+    if (argc != 2)
+    {
+        rt_kprintf("usage: mks_home_read1 90|94\n");
+        return 0;
+    }
+    if (rt_strcmp(argv[1], "90") == 0)
+    {
+        function_code = 0x90U;
+    }
+    else if (rt_strcmp(argv[1], "94") == 0)
+    {
+        function_code = 0x94U;
+    }
+    else
+    {
+        rt_kprintf("usage: mks_home_read1 90|94\n");
+        return 0;
+    }
 
     rtpa_stepper_lock();
     ret = rtpa_mks_servo_can_read_config(&g_motors[1].cfg,
-                                         0x94U,
+                                         function_code,
                                          param,
                                          sizeof(param),
                                          &param_len);
     rtpa_stepper_unlock();
 
-    rt_kprintf("mks_home_read1 ret=%d len=%u", ret, (unsigned)param_len);
+    rt_kprintf("mks_home_read1 code=0x%02x ret=%d len=%u",
+               (unsigned)function_code,
+               ret,
+               (unsigned)param_len);
     if ((ret == RT_EOK) && (param_len == 2U) &&
         (param[0] == 0xFFU) && (param[1] == 0xFFU))
     {
         rt_kprintf(" unsupported=1");
     }
-    else if ((ret == RT_EOK) && (param_len == 6U))
+    else if ((ret == RT_EOK) && (param_len == 6U) &&
+             (function_code == 0x90U))
+    {
+        home_speed_rpm = ((rt_uint32_t)param[2] << 8) |
+                         (rt_uint32_t)param[3];
+        rt_kprintf(" home_trig=%u home_dir=%u home_speed_rpm=%u end_limit=%u home_mode=%u",
+                   (unsigned)param[0],
+                   (unsigned)param[1],
+                   (unsigned)home_speed_rpm,
+                   (unsigned)param[4],
+                   (unsigned)param[5]);
+    }
+    else if ((ret == RT_EOK) && (param_len == 6U) &&
+             (function_code == 0x94U))
     {
         return_counts = (rt_int32_t)(((rt_uint32_t)param[0] << 24) |
                                      ((rt_uint32_t)param[1] << 16) |
@@ -7676,7 +9440,7 @@ static int mks_home_read1(int argc, char **argv)
     rt_kprintf("\n");
     return 0;
 }
-MSH_CMD_EXPORT(mks_home_read1, read MKS node2 94H return distance and home current);
+MSH_CMD_EXPORT(mks_home_read1, read one MKS node2 90H or 94H mechanical HOME parameter set);
 
 static int mks_home_limit_once1(int argc, char **argv)
 {
@@ -7704,13 +9468,35 @@ static int mks_home_limit_once1(int argc, char **argv)
                    (unsigned)RTPA_MKS_MAX_HOME_CURRENT_MA);
         return 0;
     }
+    if ((return_counts != RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS) ||
+        (current_ma != RTPA_MKS_LINEAR_HOME_CURRENT_MA))
+    {
+        rt_kprintf("mks_home_limit_once1 rejected: only safe baseline return=%d current=%u is allowed\n",
+                   (int)RTPA_MKS_LINEAR_HOME_RETRACE_COUNTS,
+                   (unsigned)RTPA_MKS_LINEAR_HOME_CURRENT_MA);
+        return 0;
+    }
 
     rtpa_stepper_lock();
+    if (g_motors[1].home_limit_configured_this_boot ||
+        g_motors[1].home_limit_write_attempted_this_boot)
+    {
+        rt_kprintf("mks_home_limit_once1 per-boot guard rejected configured=%u attempted=%u\n",
+                   g_motors[1].home_limit_configured_this_boot ? 1U : 0U,
+                   g_motors[1].home_limit_write_attempted_this_boot ? 1U : 0U);
+        rtpa_stepper_unlock();
+        return 0;
+    }
+    g_motors[1].home_limit_write_attempted_this_boot = RT_TRUE;
     ret = rtpa_mks_servo_can_set_home_limit_once(&g_motors[1].cfg,
                                                  return_counts,
                                                  current_ma,
                                                  timeout_ms,
                                                  &status);
+    if ((ret == RT_EOK) && (status == 1U))
+    {
+        g_motors[1].home_limit_configured_this_boot = RT_TRUE;
+    }
     rtpa_stepper_unlock();
     rt_kprintf("mks_home_limit_once1 ret=%d status=%u; run mks_home_read1 next\n",
                ret,
@@ -7721,15 +9507,104 @@ MSH_CMD_EXPORT(mks_home_limit_once1, write MKS node2 94H once without retry or C
 
 static int mks_reboot_axis(rt_uint32_t motor)
 {
+    struct rtpa_stepper_motor *axis;
+    struct rtpa_mks_motor_cfg cfg;
+    struct rtpa_mks_motor_feedback feedback;
+    rt_uint8_t run_status = 0U;
+    rt_int64_t reboot_position = 0;
     int ret;
+    int run_ret = -RT_ERROR;
+    int position_ret = -RT_ERROR;
+
+    if (!rtpa_motion_external_motion_allowed())
+    {
+        return -RT_EBUSY;
+    }
+
+    if (motor >= RTPA_STEPPER_MOTOR_COUNT)
+    {
+        return -RT_EINVAL;
+    }
 
     rtpa_stepper_lock();
-    ret = rtpa_mks_servo_can_reboot(&g_motors[motor].cfg);
+    axis = &g_motors[motor];
+    if (axis->moving || axis->homing || axis->recovering)
+    {
+        rt_kprintf("mks_reboot%u busy moving=%u homing=%u recovering=%u\n",
+                   (unsigned)motor,
+                   axis->moving ? 1U : 0U,
+                   axis->homing ? 1U : 0U,
+                   axis->recovering ? 1U : 0U);
+        rtpa_stepper_unlock();
+        return -RT_EBUSY;
+    }
+    axis->recovering = RT_TRUE;
+    axis->moving = RT_FALSE;
+    axis->homing = RT_FALSE;
+    axis->enabled = RT_FALSE;
+    axis->initialized = RT_FALSE;
+    rtpa_stepper_invalidate_reply_mode_locked(axis);
+    axis->zero_valid = RT_FALSE;
+    axis->actual_position_counts = 0;
+    axis->target_position_counts = 0;
+    axis->last_result = RTPA_STEPPER_RESULT_BUSY;
+    axis->last_error = RTPA_STEPPER_RESULT_BUSY;
+    rtpa_stepper_invalidate_position_evidence_locked(axis);
+    rtpa_stepper_status_write(motor);
+    cfg = axis->cfg;
     rtpa_stepper_unlock();
-    rt_kprintf("mks_reboot%u ret=%d; wait for driver startup before next command\n",
+
+    ret = rtpa_mks_servo_can_reboot(&cfg);
+    if (ret == RT_EOK)
+    {
+        rt_thread_mdelay(3000U);
+        run_ret = rtpa_mks_servo_can_read_run_status(&cfg, &run_status);
+        rt_memset(&feedback, 0, sizeof(feedback));
+        position_ret = rtpa_mks_servo_can_read_position(&cfg, &feedback);
+    }
+
+    rtpa_stepper_lock();
+    axis = &g_motors[motor];
+    axis->recovering = RT_FALSE;
+    axis->zero_valid = RT_FALSE;
+    axis->initialized = RT_FALSE;
+    axis->enabled = RT_FALSE;
+    axis->moving = RT_FALSE;
+    axis->homing = RT_FALSE;
+    axis->actual_position_counts = 0;
+    axis->target_position_counts = 0;
+    axis->mks_status = 0U;
+    axis->feedback_fail_count = 0U;
+    if ((ret == RT_EOK) &&
+        (run_ret == RT_EOK) &&
+        (run_status == RTPA_MKS_RUN_STATUS_STOPPED) &&
+        (position_ret == RT_EOK))
+    {
+        reboot_position = rtpa_stepper_motor_to_logical_counts(
+            motor,
+            feedback.actual_position_counts);
+        axis->actual_position_counts = reboot_position;
+        axis->target_position_counts = reboot_position;
+        axis->last_result = RTPA_STEPPER_RESULT_OK;
+        axis->last_error = RTPA_STEPPER_RESULT_OK;
+    }
+    else
+    {
+        axis->can_error_count++;
+        axis->last_result = RTPA_STEPPER_RESULT_HW_ERROR;
+        axis->last_error = RTPA_STEPPER_RESULT_HW_ERROR;
+        ret = -RT_ERROR;
+    }
+    rtpa_stepper_status_write(motor);
+    rtpa_stepper_unlock();
+
+    rt_kprintf("mks_reboot%u ret=%d run_ret=%d run=%u position_ret=%d; zero invalidated\n",
                (unsigned)motor,
-               ret);
-    return 0;
+               ret,
+               run_ret,
+               (unsigned)run_status,
+               position_ret);
+    return ret;
 }
 
 static int mks_reboot0(int argc, char **argv)
@@ -7860,7 +9735,8 @@ static int mks_can_reset(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    ret = rtpa_mks_servo_can_reset(RTPA_MKS_DEFAULT_BITRATE);
+    ret = rtpa_mks_servo_can_reset(
+        RTPA_MKS_DEFAULT_BITRATE);
     rt_kprintf("mks_can_reset ret=%d\n", ret);
     return 0;
 }
@@ -7873,7 +9749,8 @@ static int mks_can_reopen500(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    ret = rtpa_mks_servo_can_reset(RTPA_MKS_DEFAULT_BITRATE);
+    ret = rtpa_mks_servo_can_reset(
+        RTPA_MKS_DEFAULT_BITRATE);
     rt_kprintf("mks_can_reopen500 ret=%d\n", ret);
     return 0;
 }
@@ -8097,6 +9974,176 @@ static int mks_scan500_6b(int argc, char **argv)
 }
 MSH_CMD_EXPORT(mks_scan500_6b, scan MKS IDs 1..16 at 500 kbit/s with fixed 0x6B CRC);
 
+static rt_bool_t mks_diag_matrix_parse_args(int argc,
+                                             char **argv,
+                                             rt_uint32_t *first_id,
+                                             rt_uint32_t *last_id,
+                                             rt_uint8_t *command,
+                                             rt_uint32_t *timeout_ms)
+{
+    *first_id = RTPA_MKS_LINEAR_NODE_ID;
+    *last_id = RTPA_MKS_LINEAR_NODE_ID;
+    *command = RTPA_MKS_DIAG_CMD_READ_POS;
+    *timeout_ms = 120U;
+
+    if (argc == 1)
+    {
+        return RT_TRUE;
+    }
+    if ((argc < 3) || (argc > 5))
+    {
+        return RT_FALSE;
+    }
+    if (!mks_scan_parse_u32(argv[1], 2047U, first_id) ||
+        !mks_scan_parse_u32(argv[2], 2047U, last_id) ||
+        (*first_id == 0U) || (*first_id > *last_id))
+    {
+        return RT_FALSE;
+    }
+
+    if (argc >= 4)
+    {
+        if ((rt_strcmp(argv[3], "31") == 0) ||
+            (rt_strcmp(argv[3], "31H") == 0) ||
+            (rt_strcmp(argv[3], "31h") == 0) ||
+            (rt_strcmp(argv[3], "0x31") == 0))
+        {
+            *command = RTPA_MKS_DIAG_CMD_READ_POS;
+        }
+        else if ((rt_strcmp(argv[3], "40") == 0) ||
+                 (rt_strcmp(argv[3], "40H") == 0) ||
+                 (rt_strcmp(argv[3], "40h") == 0) ||
+                 (rt_strcmp(argv[3], "0x40") == 0))
+        {
+            *command = RTPA_MKS_DIAG_CMD_READ_VERSION;
+        }
+        else
+        {
+            return RT_FALSE;
+        }
+    }
+
+    if ((argc == 5) &&
+        !mks_scan_parse_u32(argv[4], 500U, timeout_ms))
+    {
+        return RT_FALSE;
+    }
+    if ((*timeout_ms < 10U) || (*timeout_ms > 500U))
+    {
+        return RT_FALSE;
+    }
+
+    return RT_TRUE;
+}
+
+static rt_bool_t mks_diag_matrix_busy(void)
+{
+    struct rtpa_linkage_block *linkage;
+    rt_uint32_t motor_id;
+    rt_uint32_t linkage_state;
+    rt_bool_t busy;
+
+    rtpa_stepper_lock();
+    busy = g_mks_dual_running ? RT_TRUE : RT_FALSE;
+    linkage = rtpa_linkage_block();
+    if (linkage != RT_NULL)
+    {
+        linkage_state = linkage->status.task_state;
+        if ((linkage_state != RTPA_LINKAGE_STATE_IDLE) &&
+            (linkage_state != RTPA_LINKAGE_STATE_DONE) &&
+            (linkage_state != RTPA_LINKAGE_STATE_ABORTED) &&
+            (linkage_state != RTPA_LINKAGE_STATE_FAULT))
+        {
+            busy = RT_TRUE;
+        }
+    }
+    for (motor_id = 0U; motor_id < RTPA_STEPPER_MOTOR_COUNT; motor_id++)
+    {
+        if (g_motors[motor_id].moving ||
+            g_motors[motor_id].homing ||
+            g_motors[motor_id].recovering)
+        {
+            busy = RT_TRUE;
+            break;
+        }
+    }
+    rtpa_stepper_unlock();
+
+    return busy;
+}
+
+static int mks_diag_matrix(int argc, char **argv)
+{
+    static const rt_uint32_t bitrates[] =
+    {
+        RTPA_MKS_CAN_BITRATE_125K,
+        RTPA_MKS_LOW_BITRATE,
+        RTPA_MKS_DEFAULT_BITRATE,
+        RTPA_MKS_MAX_BITRATE
+    };
+    static const rt_bool_t crc_modes[] = { RT_FALSE, RT_TRUE };
+    rt_uint32_t first_id;
+    rt_uint32_t last_id;
+    rt_uint32_t timeout_ms;
+    rt_uint8_t command;
+    rt_uint32_t bitrate_index;
+    rt_uint32_t crc_index;
+
+    if (!mks_diag_matrix_parse_args(argc,
+                                    argv,
+                                    &first_id,
+                                    &last_id,
+                                    &command,
+                                    &timeout_ms))
+    {
+        rt_kprintf("usage: mks_diag_matrix [START_ID END_ID [31|40 [TIMEOUT_MS]]]\n");
+        rt_kprintf("       ID range=1..2047, per-ID timeout=10..500 ms\n");
+        return 0;
+    }
+
+    if (mks_diag_matrix_busy())
+    {
+        rt_kprintf("mks_diag_matrix refused: stepper moving/homing/linkage busy\n");
+        return 0;
+    }
+
+    for (bitrate_index = 0U;
+         bitrate_index < (sizeof(bitrates) / sizeof(bitrates[0]));
+         bitrate_index++)
+    {
+        for (crc_index = 0U;
+             crc_index < (sizeof(crc_modes) / sizeof(crc_modes[0]));
+             crc_index++)
+        {
+            struct rtpa_mks_diag_stats stats;
+            int ret;
+
+            ret = rtpa_mks_servo_can_diag_probe_range(
+                bitrates[bitrate_index],
+                first_id,
+                last_id,
+                command,
+                crc_modes[crc_index],
+                timeout_ms,
+                &stats);
+            rt_kprintf("mks_diag_matrix bitrate=%u crc=%s cmd=0x%02x ids=%u..%u tx=%u rx=%u valid=%u mismatch=%u ret=%d\n",
+                       (unsigned)bitrates[bitrate_index],
+                       crc_modes[crc_index] ? "0x6b" : "sum8",
+                       (unsigned)command,
+                       (unsigned)first_id,
+                       (unsigned)last_id,
+                       (unsigned)stats.tx,
+                       (unsigned)stats.rx,
+                       (unsigned)stats.valid,
+                       (unsigned)stats.mismatch,
+                       ret);
+        }
+    }
+
+    return 0;
+}
+MSH_CMD_EXPORT(mks_diag_matrix, probe the read-only MKS CAN diagnostic matrix);
+
 static int mks_probe1_1m(int argc, char **argv)
 {
     (void)argc;
@@ -8169,7 +10216,8 @@ static void mks_can_pins_cycle(rt_bool_t verbose)
     }
 
     can1_m1_iomux_config();
-    rtpa_mks_servo_can_init(RTPA_MKS_DEFAULT_BITRATE);
+    rtpa_mks_servo_can_init(
+        RTPA_MKS_DEFAULT_BITRATE);
     if (verbose)
     {
         rt_kprintf("mks_can_pins: restored CAN1_M1 on pin38 RX / pin40 TX\n");

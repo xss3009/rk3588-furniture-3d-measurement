@@ -6,10 +6,16 @@ const PREVIEW_POINTCLOUD = "./assets/contest-logo-transparent.png";
 const MSH_HISTORY_STORAGE_KEY = "rtpa.msh.history";
 const MSH_READY_TEXT = "共享内存 MSH / 串口日志镜像已就绪。\n串口 uart3 控制台保留，网页同步显示共享内存命令结果和 RT console 日志镜像。\n";
 const MSH_SCROLL_BOTTOM_EPSILON = 24;
-const PAN_MIN_DEG = -180;
-const PAN_MAX_DEG = 180;
-const TILT_MIN_DEG = -180;
-const TILT_MAX_DEG = 180;
+const MSH_OUTPUT_MAX_CHARS = 120000;
+const MSH_OUTPUT_MAX_NODES = 4000;
+const MSH_TRUNCATION_NOTICE = "\n[\u65e7\u65e5\u5fd7\u5df2\u88c1\u526a\uff0c\u4ec5\u4fdd\u7559\u6700\u65b0\u8f93\u51fa]\n";
+const UI_EVENT_LIMIT = 100;
+const RENDERED_EVENT_LIMIT = 200;
+const RESULTS_PAGE_SIZE = 5;
+const PAN_MIN_DEG = -78;
+const PAN_MAX_DEG = 78;
+const TILT_MIN_DEG = -53;
+const TILT_MAX_DEG = 83;
 const TURNTABLE_MIN_DEG = -180;
 const TURNTABLE_MAX_DEG = 180;
 const HEIGHT_MIN_MM = 0;
@@ -70,7 +76,7 @@ const previewStatus = {
     measurement: {
       points_raw: 0,
       points_filtered: 0,
-      size_mm: [0, 0, 0],
+      size_mm: null,
       warp_mm: null,
       crop_rule: "full-frame point cloud AABB; foreground segmentation pending",
     },
@@ -101,13 +107,18 @@ const previewStatus = {
 
 let latestStatus = previewStatus;
 let latestResults = { ok: true, count: 0, ready_count: 0, root: "", results: [], updated_at: "--" };
+let resultsPage = 1;
 let activePlyViewer = null;
 let activeModalResolve = null;
+let activeModalTrigger = null;
+let activeSidebarTrigger = null;
 let captureControlsBusy = false;
 let actionRequestBusy = false;
 let controlRequestBusy = false;
+let controlResendQueued = false;
 let motionHardwareBusy = false;
 let motionHardwareBusyMessage = "";
+let pendingBackgroundAction = null;
 const uiEvents = [];
 const mshHistory = [];
 let mshHistoryIndex = 0;
@@ -134,6 +145,7 @@ function eventTimeNow() {
 
 function rememberUiEvent(message, level = "info") {
   uiEvents.unshift({ time: eventTimeNow(), level, message });
+  uiEvents.splice(UI_EVENT_LIMIT);
   renderEvents(latestStatus?.events || []);
 }
 
@@ -218,9 +230,10 @@ function getHeightAxis(motion) {
 }
 
 function axisHasFault(axis) {
-  return Boolean(axis?.fault)
-    || Number(axis?.last_result || 0) !== 0
-    || Number(axis?.last_error || 0) !== 0;
+  const resultHistorical = Boolean(axis?.result_historical);
+  return Boolean(axis?.fault || axis?.fault_latched)
+    || (!resultHistorical && Number(axis?.last_result || 0) > 1)
+    || (!resultHistorical && Number(axis?.last_error || 0) > 1);
 }
 
 function axisHasWarning(axis, state) {
@@ -254,7 +267,7 @@ function axisState(axis) {
 }
 
 function axisSeverity(axis, state) {
-  if (state === "fault") return "fault";
+  if (axisHasFault(axis)) return "fault";
   return axisHasWarning(axis, state) ? "warning" : "normal";
 }
 
@@ -267,6 +280,11 @@ const AXIS_STATE_LABELS = {
 };
 
 function axisStateLabel(state, severity) {
+  if (severity === "fault") {
+    return state === "moving"
+      ? `${AXIS_STATE_LABELS.moving} / ${AXIS_STATE_LABELS.fault}`
+      : AXIS_STATE_LABELS.fault;
+  }
   if (severity === "warning") return AXIS_STATE_LABELS.warning;
   return AXIS_STATE_LABELS[state] || String(state || "未知");
 }
@@ -383,36 +401,42 @@ function bindPair(rangeId, valueId, axis = "") {
   value.addEventListener("input", syncFromValue);
 }
 
+function setPanelHidden(panel, hidden) {
+  if (!panel) return;
+  panel.classList.toggle("is-hidden", hidden);
+  panel.setAttribute("aria-hidden", String(hidden));
+  panel.inert = hidden;
+}
+
 function setMode(nextMode) {
-  const mode = nextMode === "settings" ? "settings" : nextMode === "results" ? "results" : "status";
+  const requestedRoute = String(nextMode || "").toLowerCase();
+  const route = ["status", "settings", "results", "control", "msh"].includes(requestedRoute)
+    ? requestedRoute : "status";
+  const mode = ["control", "msh"].includes(route) ? "status" : route;
   const showWorkbench = mode === "status";
   const statusShell = $("status-shell");
   const mshShell = $("msh-shell");
   const settingsShell = $("settings-shell");
   const resultsShell = $("results-shell");
-  if (statusShell) {
-    statusShell.classList.toggle("is-hidden", !showWorkbench);
-    statusShell.setAttribute("aria-hidden", String(!showWorkbench));
-  }
-  if (mshShell) {
-    mshShell.classList.toggle("is-hidden", !showWorkbench);
-    mshShell.setAttribute("aria-hidden", String(!showWorkbench));
-  }
-  if (settingsShell) {
-    settingsShell.classList.toggle("is-hidden", mode !== "settings");
-    settingsShell.setAttribute("aria-hidden", String(mode !== "settings"));
-  }
-  if (resultsShell) {
-    resultsShell.classList.toggle("is-hidden", mode !== "results");
-    resultsShell.setAttribute("aria-hidden", String(mode !== "results"));
-  }
+  setPanelHidden(statusShell, !showWorkbench);
+  setPanelHidden(mshShell, !showWorkbench);
+  setPanelHidden(settingsShell, mode !== "settings");
+  setPanelHidden(resultsShell, mode !== "results");
   document.querySelectorAll(".mode-tabs [data-mode]").forEach((button) => {
     const active = button.dataset.mode === mode;
     button.classList.toggle("active", active);
-    button.setAttribute("aria-current", active ? "page" : "false");
+    button.setAttribute("aria-selected", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
-  if (window.location.hash !== `#${mode}`) {
-    window.history.replaceState(null, "", `#${mode}`);
+  if (window.location.hash !== `#${route}`) {
+    window.history.replaceState(null, "", `#${route}`);
+  }
+  if (route === "control") {
+    focusMotionControlPanel();
+  } else if (route === "msh") {
+    focusMshPanel();
+  } else if (mode === "status") {
+    scrollModePanelToTop(statusShell);
   }
   if (mode === "settings") {
     focusSettingsPanel();
@@ -425,17 +449,49 @@ function setMode(nextMode) {
 }
 
 function initialMode() {
-  const hash = window.location.hash.replace("#", "");
-  return ["settings", "results"].includes(hash) ? hash : "status";
+  const routes = ["status", "settings", "results", "control", "msh"];
+  const hash = window.location.hash.replace("#", "").toLowerCase();
+  if (routes.includes(hash)) return hash;
+
+  const pathname = window.location.pathname.toLowerCase();
+  if (/\/control(?:\.html)?\/?$/.test(pathname)) return "control";
+  if (/\/msh(?:\.html)?\/?$/.test(pathname)) return "msh";
+  return "status";
+}
+
+function scrollModePanelToTop(panel) {
+  if (!panel) return;
+  window.requestAnimationFrame(() => {
+    const compactScroller = document.documentElement.classList.contains("ui-scale-compact")
+      ? document.querySelector(".app-shell") : null;
+    if (compactScroller) {
+      const scrollerTop = compactScroller.getBoundingClientRect().top;
+      const panelTop = panel.getBoundingClientRect().top;
+      const zoom = Math.max(1, Number(getComputedStyle(document.body).zoom) || 1);
+      compactScroller.scrollTo({
+        top: Math.max(0, compactScroller.scrollTop + ((panelTop - scrollerTop) / zoom) - 12),
+        left: 0,
+        behavior: "auto",
+      });
+      return;
+    }
+    const topbar = document.querySelector(".topbar");
+    const topbarBottom = Math.max(0, topbar?.getBoundingClientRect().bottom || 0);
+    const panelTop = panel.getBoundingClientRect().top;
+    const nextTop = Math.max(0, window.scrollY + panelTop - topbarBottom - 12);
+    window.scrollTo({
+      top: nextTop,
+      left: 0,
+      behavior: "auto",
+    });
+  });
 }
 
 function focusMotionControlPanel() {
   const panel = $("motion-control-panel");
   if (!panel) return;
   panel.classList.add("is-targeted");
-  window.requestAnimationFrame(() => {
-    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-  });
+  scrollModePanelToTop(panel);
   window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
 }
 
@@ -443,9 +499,7 @@ function focusSettingsPanel() {
   const panel = $("settings-shell");
   if (!panel) return;
   panel.classList.add("is-targeted");
-  window.requestAnimationFrame(() => {
-    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-  });
+  scrollModePanelToTop(panel);
   window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
 }
 
@@ -453,9 +507,7 @@ function focusResultsPanel() {
   const panel = $("results-shell");
   if (!panel) return;
   panel.classList.add("is-targeted");
-  window.requestAnimationFrame(() => {
-    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-  });
+  scrollModePanelToTop(panel);
   window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
 }
 
@@ -463,9 +515,9 @@ function focusMshPanel() {
   const panel = $("msh-shell");
   if (!panel) return;
   panel.classList.add("is-targeted");
+  scrollModePanelToTop(panel);
   window.requestAnimationFrame(() => {
-    panel.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-    $("msh-command")?.focus();
+    $("msh-command")?.focus({ preventScroll: true });
   });
   window.setTimeout(() => panel.classList.remove("is-targeted"), 1200);
 }
@@ -477,6 +529,7 @@ const controlDraft = {
   height: 120,
   dirty: false,
   dirtyAxes: new Set(),
+  revisions: { pan: 0, tilt: 0, turntable: 0, height: 0 },
 };
 
 const controlDebounce = {
@@ -539,7 +592,7 @@ const BACKGROUND_PRESETS = {
 };
 const SCALE_PRESETS = [1, 1.25, 1.5, 1.75, 2];
 const MIN_SCALE = 1;
-const MAX_SCALE = 10;
+const MAX_SCALE = 2;
 const SCALE_STEP = 0.01;
 
 const settingsState = {
@@ -552,12 +605,33 @@ function markControlDirty(axis = "") {
   controlDraft.dirty = true;
   if (axis) {
     controlDraft.dirtyAxes.add(axis);
+    controlDraft.revisions[axis] = Number(controlDraft.revisions[axis] || 0) + 1;
+    if (controlRequestBusy) controlResendQueued = true;
   }
 }
 
-function markControlClean() {
-  controlDraft.dirty = false;
-  controlDraft.dirtyAxes.clear();
+function controlRevisionSnapshot(axes) {
+  return Object.fromEntries(axes.map((axis) => [axis, Number(controlDraft.revisions[axis] || 0)]));
+}
+
+function markControlAxesClean(axes, sentRevisions = null) {
+  axes.forEach((axis) => {
+    if (sentRevisions && Number(controlDraft.revisions[axis] || 0) !== Number(sentRevisions[axis])) return;
+    controlDraft.dirtyAxes.delete(axis);
+  });
+  controlDraft.dirty = controlDraft.dirtyAxes.size > 0;
+}
+
+function markControlClean(sentRevisions = null) {
+  const axes = sentRevisions ? Object.keys(sentRevisions) : [...controlDraft.dirtyAxes];
+  markControlAxesClean(axes, sentRevisions);
+}
+
+function controlAxesChangedSince(sentRevisions) {
+  return Object.entries(sentRevisions).some(([axis, revision]) => (
+    controlDraft.dirtyAxes.has(axis)
+    && Number(controlDraft.revisions[axis] || 0) !== Number(revision)
+  ));
 }
 
 function applyTheme(themeKey) {
@@ -570,7 +644,8 @@ function applyTheme(themeKey) {
   document.querySelectorAll(".theme-option").forEach((button) => {
     const active = button.dataset.theme === settingsState.theme;
     button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
+    button.setAttribute("aria-checked", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
   setText("active-theme-label", theme.label);
 }
@@ -589,7 +664,8 @@ function applyBackground(backgroundKey) {
   document.querySelectorAll(".background-option").forEach((button) => {
     const active = button.dataset.background === settingsState.background;
     button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
+    button.setAttribute("aria-checked", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
   setText("active-background-label", background.label);
 }
@@ -597,7 +673,7 @@ function applyBackground(backgroundKey) {
 function normalizeScale(rawScale) {
   let next = Number(rawScale);
   if (!Number.isFinite(next)) return 1;
-  if (next > MAX_SCALE) next /= 100;
+  if (next >= 100) next /= 100;
   next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
   return Number((Math.round(next / SCALE_STEP) * SCALE_STEP).toFixed(2));
 }
@@ -610,10 +686,11 @@ function updateScaleSliderPreview(scale, show = false) {
   const next = normalizeScale(scale);
   const percent = Math.round(next * 100);
   const min = Number(slider.min || 100);
-  const max = Number(slider.max || 1000);
+  const max = Number(slider.max || 200);
   const ratio = max > min ? (percent - min) / (max - min) : 0;
   const clampedRatio = Math.min(1, Math.max(0, ratio));
   slider.value = String(percent);
+  slider.setAttribute("aria-valuetext", `${percent}%`);
   bubble.textContent = `${percent}%`;
   bubble.style.setProperty("--scale-slider-left", `${(clampedRatio * 100).toFixed(2)}%`);
   bubble.parentElement?.classList.toggle("is-previewing", show);
@@ -623,17 +700,37 @@ function hideScaleSliderPreview() {
   $("scale-slider-bubble")?.parentElement?.classList.remove("is-previewing");
 }
 
+function syncScaleLayout(scale) {
+  const effectiveWidth = window.innerWidth / Math.max(1, Number(scale) || 1);
+  const root = document.documentElement;
+  root.classList.toggle("ui-scale-compact", effectiveWidth <= 1100);
+  root.classList.toggle("ui-scale-narrow", effectiveWidth <= 620);
+  root.classList.toggle("ui-scale-tiny", effectiveWidth <= 420);
+  root.classList.toggle("ui-scale-micro", effectiveWidth <= 280);
+  syncSidebarForEffectiveViewport();
+}
+
 function applyScale(scale) {
   const next = normalizeScale(scale);
   settingsState.scale = next;
   document.documentElement.style.setProperty("--ui-scale", String(next));
   document.body.style.zoom = String(next);
+  document.body.style.width = "";
+  syncScaleLayout(next);
+  window.requestAnimationFrame(() => {
+    const route = window.location.hash.replace("#", "").toLowerCase();
+    const panel = route === "msh" ? $("msh-shell")
+      : route === "control" ? $("motion-control-panel")
+        : document.querySelector(".shell-panel:not(.is-hidden)");
+    scrollModePanelToTop(panel);
+  });
   localStorage.setItem(SCALE_KEY, String(next));
   updateScaleSliderPreview(next);
   document.querySelectorAll(".scale-option").forEach((button) => {
     const active = Number(button.dataset.scale) === next;
     button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
+    button.setAttribute("aria-checked", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
   setText("active-scale-label", `${Math.round(next * 100)}%`);
 }
@@ -862,6 +959,13 @@ function renderCaptureStatus(data) {
   setActionFeedback(message, capture.state === "error" ? "error" : (capture.busy ? "busy" : "ok"));
 }
 
+function captureResultsNeedRefresh(previousCapture, nextCapture) {
+  const wasBusy = Boolean(previousCapture?.busy);
+  const isIdle = !Boolean(nextCapture?.busy);
+  const nextState = String(nextCapture?.state || "").toLowerCase();
+  return wasBusy && isIdle && ["complete", "error"].includes(nextState);
+}
+
 function actionResultMessage(action, result) {
   if (!result) return `${actionLabel(action)}：无返回`;
   const resultState = String(result.state || "").toLowerCase();
@@ -921,7 +1025,10 @@ function actionHasPartialResult(result) {
 function successfulAxesFromResult(result) {
   if (Array.isArray(result?.successful_axes)) return result.successful_axes;
   return Object.entries(result?.results || {})
-    .filter(([, item]) => item && item.ok === true && !item.skipped)
+    .filter(([, item]) => {
+      const state = String(item?.state || "").toLowerCase();
+      return item && item.ok === true && !item.skipped && !["busy", "pending", "skipped"].includes(state);
+    })
     .map(([axis]) => axis);
 }
 
@@ -933,6 +1040,7 @@ function actionSuccessDetail(result) {
 function actionResultState(result) {
   if (!result) return "error";
   if (String(result?.state || "").toLowerCase() === "busy") return "busy";
+  if (["unavailable", "diagnostic_only"].includes(String(result?.state || "").toLowerCase())) return "warn";
   if (result?.partial_ok || actionHasPartialResult(result)) return "warn";
   if (result.ok === false) return "error";
   if (result.background || ["running", "accepted", "busy"].includes(String(result.state || "").toLowerCase())) return "busy";
@@ -944,6 +1052,7 @@ function actionResultState(result) {
 function actionResultEvent(label, result) {
   const detail = actionErrorDetail(result);
   const resultState = String(result?.state || "").toLowerCase();
+  if (["unavailable", "diagnostic_only"].includes(resultState)) return `${label}：采集完成，但测量不可用 - ${detail}`;
   if (resultState === "busy") return String(result.warning || result.message || `${label}：正在运动，未重复下发`);
   if (result?.background || ["running", "accepted"].includes(resultState)) return `${label}：已接受，运动中`;
   if (result && result.ok !== false && !result.partial_ok && Array.isArray(result.pending_axes) && result.pending_axes.length) return `${label}：运动中，等待位置反馈`;
@@ -958,6 +1067,39 @@ function actionResultEvent(label, result) {
   if (heightResult?.mode === "already-zero") return `${label}：已在 0 点，零点有效`;
   if (heightResult?.mode === "set-zero") return `${label}：已同步当前位置为 0 点`;
   return `${label}：已下发`;
+}
+
+function updateBackgroundActionStatus(status) {
+  if (!pendingBackgroundAction || !status || typeof status !== "object") return;
+  const operationId = String(status?.operation_id || "");
+  if (!operationId || operationId !== pendingBackgroundAction.operationId) return;
+  const state = String(status.state || "").toLowerCase();
+  if (!["completed", "failed"].includes(state)) return;
+
+  const action = pendingBackgroundAction.action;
+  const label = actionLabel(action);
+  const result = status.result && typeof status.result === "object"
+    ? { ...status.result, action }
+    : { ok: state === "completed", action };
+  const resultState = String(result.state || "").toLowerCase();
+  if (["unavailable", "diagnostic_only"].includes(resultState)) {
+    const message = `${label}：采集完成，但测量不可用 - ${actionErrorDetail(result)}`;
+    setActionFeedback(message, "warn");
+    rememberUiEvent(message, "warn");
+    pendingBackgroundAction = null;
+    refreshResults(false);
+    return;
+  }
+  if (state === "completed") {
+    const message = `${label}\uff1a\u6267\u884c\u5b8c\u6210`;
+    setActionFeedback(message, "ok");
+    rememberUiEvent(message, "info");
+  } else {
+    const message = `${label}\uff1a\u6267\u884c\u5931\u8d25`;
+    setActionFeedback(`${message}\uff0c\u8be6\u60c5\u89c1\u4e8b\u4ef6\u8bb0\u5f55`, "error");
+    rememberUiEvent(`${message} - ${actionErrorDetail(result)}`, "error");
+  }
+  pendingBackgroundAction = null;
 }
 
 function axisIsFaulted(axis) {
@@ -981,12 +1123,19 @@ function buildControlPayload() {
   return payload;
 }
 
-function markSuccessfulControlAxesClean(result) {
+function controlResultIsFinished(result) {
+  if (!result || result.ok === false || result.background || result.skipped) return false;
+  const unfinishedStates = new Set(["running", "accepted", "busy", "pending", "skipped"]);
+  if (unfinishedStates.has(String(result.state || "").toLowerCase())) return false;
+  if (Array.isArray(result.pending_axes) && result.pending_axes.length) return false;
+  return !Object.values(result.results || {}).some((item) => (
+    item?.skipped || unfinishedStates.has(String(item?.state || "").toLowerCase())
+  ));
+}
+
+function markSuccessfulControlAxesClean(result, sentRevisions = null) {
   const axes = successfulAxesFromResult(result);
-  axes.forEach((axis) => controlDraft.dirtyAxes.delete(axis));
-  if (!controlDraft.dirtyAxes.size) {
-    controlDraft.dirty = false;
-  }
+  markControlAxesClean(axes, sentRevisions);
 }
 
 async function postJson(path, payload, timeoutMs = 45000) {
@@ -1120,6 +1269,26 @@ function initMshScrollLock() {
   syncMshJumpLatestButton();
 }
 
+function trimMshOutput(output) {
+  if (!output) return false;
+  const text = String(output.textContent || "");
+  if (text.length <= MSH_OUTPUT_MAX_CHARS && output.childNodes.length <= MSH_OUTPUT_MAX_NODES) {
+    return false;
+  }
+
+  const content = text.replaceAll(MSH_TRUNCATION_NOTICE, "");
+  const tailBudget = Math.max(0, MSH_OUTPUT_MAX_CHARS - MSH_TRUNCATION_NOTICE.length);
+  const tail = content.slice(-tailBudget);
+  output.replaceChildren();
+
+  const notice = document.createElement("span");
+  notice.className = "msh-truncation-notice";
+  notice.textContent = MSH_TRUNCATION_NOTICE;
+  output.appendChild(notice);
+  appendHighlightedTerminalText(output, tail, "console");
+  return true;
+}
+
 function appendMshOutput(text, kind = "info") {
   const output = $("msh-output");
   if (!output) return;
@@ -1129,6 +1298,7 @@ function appendMshOutput(text, kind = "info") {
   if (!output.textContent.endsWith("\n")) {
     output.appendChild(document.createTextNode("\n"));
   }
+  trimMshOutput(output);
   if (shouldFollow) {
     scrollMshToLatest();
   } else {
@@ -1367,6 +1537,18 @@ async function postAction(action) {
     const timeoutMs = action === "scan-4" ? 180000 : action === "merge-ply" ? 120000 : 45000;
     const result = await postJson(`${API_ROOT}/api/action`, { action }, timeoutMs);
     const state = actionResultState(result);
+    if (
+      result.background
+      && result.accepted === true
+      && result.dispatched === true
+      && String(result.state || "").toLowerCase() === "running"
+      && result.operation_id
+    ) {
+      pendingBackgroundAction = {
+        action,
+        operationId: String(result.operation_id),
+      };
+    }
     if (isEventsClear && result.ok !== false) {
       uiEvents.length = 0;
       if (latestStatus && Array.isArray(latestStatus.events)) {
@@ -1395,14 +1577,20 @@ async function postAction(action) {
 }
 
 async function postControl() {
-  if (actionRequestBusy || controlRequestBusy) {
+  if (actionRequestBusy) {
     rememberUiEvent("发送当前值：上一条命令未完成，已忽略重复点击", "warn");
+    return;
+  }
+  if (controlRequestBusy) {
+    controlResendQueued = true;
+    setActionFeedback("\u53d1\u9001\u5f53\u524d\u503c\uff1a\u65b0\u76ee\u6807\u5df2\u6392\u961f", "busy");
     return;
   }
   setControlRequestBusy(true);
   clearRealtimeTimer();
   syncDraftFromInputs();
   const control = buildControlPayload();
+  const requestRevisions = controlRevisionSnapshot(Object.keys(control));
   setActionFeedback("发送当前值：正在执行...", "busy");
   rememberUiEvent("发送当前值：开始执行", "info");
   if (!Object.keys(control).length) {
@@ -1418,7 +1606,7 @@ async function postControl() {
       message: `preview control: pan=${controlDraft.pan} tilt=${controlDraft.tilt} turntable=${controlDraft.turntable} height=${controlDraft.height}`,
     });
     setActionFeedback("发送当前值：预览模式", "warn");
-    markControlClean();
+    markControlClean(requestRevisions);
     renderShell(previewStatus);
     setControlRequestBusy(false);
     return;
@@ -1435,10 +1623,10 @@ async function postControl() {
     const state = actionResultState(result);
     setActionFeedback(actionResultMessage("apply-control", result), state);
     rememberUiEvent(actionResultEvent("发送当前值", result), state === "ok" ? "info" : state);
-    if (result.ok !== false) {
-      markControlClean();
-    } else if (result.partial_ok) {
-      markSuccessfulControlAxesClean(result);
+    if (controlResultIsFinished(result)) {
+      markControlClean(requestRevisions);
+    } else if (result.partial_ok || actionHasPartialResult(result)) {
+      markSuccessfulControlAxesClean(result, requestRevisions);
     }
   } catch (err) {
     const message = err.name === "AbortError" ? "执行超时" : err.message;
@@ -1446,7 +1634,12 @@ async function postControl() {
     rememberUiEvent(`发送当前值：执行失败 - ${message}`, "error");
   } finally {
     await refresh();
+    const shouldResend = controlResendQueued && controlAxesChangedSince(requestRevisions);
+    controlResendQueued = false;
     setControlRequestBusy(false);
+    if (shouldResend) {
+      window.setTimeout(() => postControl(), 0);
+    }
   }
 }
 
@@ -1561,6 +1754,69 @@ function renderVisionRoi(data, hiddenByMedia = false) {
   const imageWidth = Number(roi.image_width);
   const imageHeight = Number(roi.image_height);
   const fit = imageFitRect(stage, imageWidth, imageHeight);
+  const projection = roi.projection;
+  if (fit && projection?.available && Array.isArray(projection.base_ring) && Array.isArray(projection.top_ring)) {
+    let svg = roiEl.querySelector(".vision-roi-projection");
+    if (!svg) {
+      svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.classList.add("vision-roi-projection");
+      svg.innerHTML = `
+        <polygon class="vision-roi-volume"></polygon>
+        <polyline class="vision-roi-ring vision-roi-ring-top"></polyline>
+        <polyline class="vision-roi-ring vision-roi-ring-base"></polyline>
+        <line class="vision-roi-side vision-roi-side-left"></line>
+        <line class="vision-roi-side vision-roi-side-right"></line>
+        <line class="vision-roi-center-axis"></line>`;
+      roiEl.prepend(svg);
+    }
+    const finiteRing = (ring) => ring
+      .map((point) => [Number(point?.[0]), Number(point?.[1])])
+      .filter((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+    const finitePoint = (point) => {
+      const value = [Number(point?.[0]), Number(point?.[1])];
+      return value.every(Number.isFinite) ? value : null;
+    };
+    const baseRing = finiteRing(projection.base_ring);
+    const topRing = finiteRing(projection.top_ring);
+    const baseCenter = finitePoint(projection.base_center);
+    const topCenter = finitePoint(projection.top_center);
+    if (baseRing.length >= 8 && topRing.length >= 8 && baseCenter && topCenter) {
+      const pointsText = (ring, close = false) => {
+        const values = close ? [...ring, ring[0]] : ring;
+        return values.map((point) => `${point[0].toFixed(2)},${point[1].toFixed(2)}`).join(" ");
+      };
+      const leftBase = baseRing.reduce((best, point) => point[0] < best[0] ? point : best);
+      const rightBase = baseRing.reduce((best, point) => point[0] > best[0] ? point : best);
+      const leftTop = topRing.reduce((best, point) => point[0] < best[0] ? point : best);
+      const rightTop = topRing.reduce((best, point) => point[0] > best[0] ? point : best);
+      const hull = [leftTop, rightTop, rightBase, leftBase];
+      const setLine = (selector, start, end) => {
+        const line = svg.querySelector(selector);
+        line.setAttribute("x1", start[0]);
+        line.setAttribute("y1", start[1]);
+        line.setAttribute("x2", end[0]);
+        line.setAttribute("y2", end[1]);
+      };
+      svg.setAttribute("viewBox", `0 0 ${imageWidth} ${imageHeight}`);
+      svg.querySelector(".vision-roi-volume").setAttribute("points", pointsText(hull));
+      svg.querySelector(".vision-roi-ring-top").setAttribute("points", pointsText(topRing, true));
+      svg.querySelector(".vision-roi-ring-base").setAttribute("points", pointsText(baseRing, true));
+      setLine(".vision-roi-side-left", leftTop, leftBase);
+      setLine(".vision-roi-side-right", rightTop, rightBase);
+      setLine(".vision-roi-center-axis", topCenter, baseCenter);
+      roiEl.classList.add("is-projected");
+      roiEl.style.left = `${fit.left.toFixed(1)}px`;
+      roiEl.style.top = `${fit.top.toFixed(1)}px`;
+      roiEl.style.width = `${fit.width.toFixed(1)}px`;
+      roiEl.style.height = `${fit.height.toFixed(1)}px`;
+      roiEl.title = `标定三维圆柱 ${projection.radius_mm || "--"}mm / ${projection.height_mm || "--"}mm`;
+      roiEl.hidden = false;
+      stage.classList.add("has-roi");
+      latestVisionRoiHidden = false;
+      return;
+    }
+  }
+  roiEl.classList.remove("is-projected");
   const x = Number(roi.x);
   const y = Number(roi.y);
   const w = Number(roi.w);
@@ -1570,15 +1826,32 @@ function renderVisionRoi(data, hiddenByMedia = false) {
     return;
   }
 
-  const left = fit.left + (Math.max(0, x) / imageWidth) * fit.width;
-  const top = fit.top + (Math.max(0, y) / imageHeight) * fit.height;
-  const width = Math.min(imageWidth, w) / imageWidth * fit.width;
-  const height = Math.min(imageHeight, h) / imageHeight * fit.height;
+  const boundedX = Math.min(imageWidth, Math.max(0, x));
+  const boundedY = Math.min(imageHeight, Math.max(0, y));
+  const boundedW = Math.min(w, imageWidth - boundedX);
+  const boundedH = Math.min(h, imageHeight - boundedY);
+  if (boundedW <= 0 || boundedH <= 0) {
+    hideVisionRoi();
+    return;
+  }
+  const detectedLeft = fit.left + (boundedX / imageWidth) * fit.width;
+  const baseTop = fit.top + (boundedY / imageHeight) * fit.height;
+  const baseWidth = boundedW / imageWidth * fit.width;
+  const baseHeight = Math.min(baseWidth * 0.72, boundedH / imageHeight * fit.height);
+  const topWidth = Math.min(fit.width, baseWidth * 1.36);
+  const baseCenter = detectedLeft + baseWidth / 2;
+  const left = Math.max(fit.left, baseCenter - topWidth / 2);
+  const width = Math.min(topWidth, fit.left + fit.width - left);
+  const top = fit.top;
+  const height = Math.min(fit.height, Math.max(baseHeight, baseTop + baseHeight - top));
 
   roiEl.style.left = `${left.toFixed(1)}px`;
   roiEl.style.top = `${top.toFixed(1)}px`;
   roiEl.style.width = `${width.toFixed(1)}px`;
   roiEl.style.height = `${height.toFixed(1)}px`;
+  roiEl.style.setProperty("--roi-base-height", `${baseHeight.toFixed(1)}px`);
+  roiEl.style.setProperty("--roi-base-width", `${baseWidth.toFixed(1)}px`);
+  roiEl.style.setProperty("--roi-base-left", `${Math.max(0, baseCenter - baseWidth / 2 - left).toFixed(1)}px`);
   const calibration = roi.calibration || {};
   const offsetX = Number(calibration.offset_x_px || 0);
   const offsetY = Number(calibration.offset_y_px || 0);
@@ -1672,6 +1945,8 @@ function renderVisionMedia(data) {
   if (stage) stage.dataset.visionState = isPlaceholder ? "placeholder" : (data.vision?.camera_status?.state || "online");
   if (rgbFrame) rgbFrame.classList.toggle("active", !isDepth);
   if (depthFrame) depthFrame.classList.toggle("active", isDepth);
+  if (rgbFrame) rgbFrame.setAttribute("aria-hidden", String(isDepth));
+  if (depthFrame) depthFrame.setAttribute("aria-hidden", String(!isDepth));
   if (rgbFrame) rgbFrame.classList.toggle("is-placeholder", !isDepth && isPlaceholder);
   if (depthFrame) depthFrame.classList.toggle("is-placeholder", isDepth && isPlaceholder);
 
@@ -1683,6 +1958,7 @@ function renderVisionMedia(data) {
     const active = button.dataset.visionMode === visionMode;
     button.classList.toggle("active", active);
     button.setAttribute("aria-selected", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
   });
 }
 
@@ -1747,10 +2023,12 @@ function renderStatus(data) {
 
   const m = data.vision?.measurement || {};
   const size = m.size_mm || [];
-  setText("dim-x", fmt(size[0], 1));
-  setText("dim-y", fmt(size[1], 2));
-  setText("dim-z", fmt(size[2], 1));
-  setText("warp", fmt(m.warp_mm, 3));
+  const measurementAvailable = m.measurement_available === true;
+  const warpAvailable = measurementAvailable && m.warp_available === true;
+  setText("dim-x", measurementAvailable ? fmt(m.length_mm ?? size[0], 1) : "--");
+  setText("dim-z", measurementAvailable ? fmt(m.width_mm ?? size[2], 1) : "--");
+  setText("dim-y", measurementAvailable ? fmt(m.height_mm ?? size[1], 2) : "--");
+  setText("warp", warpAvailable ? fmt(m.warp_mm, 3) : "--");
 
   const motion = data.motion || {};
   const axisList = $("axis-list");
@@ -1807,7 +2085,7 @@ function renderStatus(data) {
 function renderEvents(serverEvents) {
   const eventTarget = $("events");
   if (!eventTarget) return;
-  const events = [...uiEvents, ...(serverEvents || [])];
+  const events = [...uiEvents, ...(serverEvents || [])].slice(0, RENDERED_EVENT_LIMIT);
   const levelLabel = { info: "INFO", warn: "WARN", error: "ERR" };
   eventTarget.innerHTML = events.length
     ? events.map((e) => {
@@ -1824,6 +2102,11 @@ function fmtResult(value, digits = 1) {
   return n.toFixed(digits);
 }
 
+function fmtAvailableResult(value, available, digits = 1) {
+  if (available === false) return "--";
+  return fmtResult(value, digits);
+}
+
 function resultStatusLabel(status) {
   if (status === "ready") return "已测量";
   if (status === "captured") return "已采集";
@@ -1833,8 +2116,36 @@ function resultStatusLabel(status) {
 }
 
 function resultAnglesText(item) {
-  const angles = Array.isArray(item?.angles_deg) ? item.angles_deg : [];
-  return angles.length ? angles.map((angle) => `${fmtResult(angle, 0)}°`).join(" / ") : "0° / 90° / 180° / 270°";
+  const angles = (Array.isArray(item?.angles_deg) ? item.angles_deg : [])
+    .filter((angle) => angle !== null && angle !== "" && Number.isFinite(Number(angle)))
+    .map((angle) => Number(angle));
+  if (item?.angles_available === false || !angles.length) return "角度不可用";
+  return `角度 ${angles.map((angle) => `${fmtResult(angle, 1)}°`).join(" / ")}`;
+}
+
+function resultCapabilityText(label, available, reason) {
+  if (available) return `${label}：可用`;
+  return `${label}：不可用（${String(reason || "原因未知")}）`;
+}
+
+const MODAL_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "a[href]",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+function modalFocusableElements(modal) {
+  if (!modal) return [];
+  return [...modal.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)].filter((element) => {
+    const style = window.getComputedStyle(element);
+    return element.tabIndex >= 0
+      && style.display !== "none"
+      && style.visibility !== "hidden"
+      && element.getAttribute("aria-hidden") !== "true";
+  });
 }
 
 function ensureAppModal() {
@@ -1850,8 +2161,31 @@ function ensureAppModal() {
     }
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && modal.classList.contains("is-open")) {
+    if (!modal.classList.contains("is-open")) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
       closeAppModal(false);
+      return;
+    }
+    if (event.key !== "Tab") return;
+
+    const focusable = modalFocusableElements(modal);
+    const panel = modal.querySelector(".app-modal-panel");
+    if (!focusable.length) {
+      event.preventDefault();
+      panel?.focus({ preventScroll: true });
+      return;
+    }
+
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || !modal.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || !modal.contains(active))) {
+      event.preventDefault();
+      first.focus();
     }
   });
   return modal;
@@ -1864,8 +2198,10 @@ function disposeActivePlyViewer() {
   activePlyViewer = null;
 }
 
-function closeAppModal(result = false) {
+function closeAppModal(result = false, { restoreFocus = true } = {}) {
   const modal = document.querySelector(".app-modal");
+  const trigger = activeModalTrigger;
+  activeModalTrigger = null;
   disposeActivePlyViewer();
   if (!modal) return;
   modal.classList.remove("is-open", "app-modal-wide", "app-modal-confirm");
@@ -1874,15 +2210,20 @@ function closeAppModal(result = false) {
   const resolver = activeModalResolve;
   activeModalResolve = null;
   if (resolver) resolver(result);
+  if (restoreFocus && trigger?.isConnected && typeof trigger.focus === "function") {
+    window.setTimeout(() => trigger.focus({ preventScroll: true }), 0);
+  }
 }
 
 function openAppModal({ title, subtitle = "", bodyHtml = "", footerHtml = "", size = "normal" }) {
-  closeAppModal(false);
+  const trigger = document.activeElement;
+  closeAppModal(false, { restoreFocus: false });
+  activeModalTrigger = trigger instanceof HTMLElement ? trigger : null;
   const modal = ensureAppModal();
   modal.className = `app-modal is-open ${size === "wide" ? "app-modal-wide" : ""} ${size === "confirm" ? "app-modal-confirm" : ""}`.trim();
   modal.setAttribute("aria-hidden", "false");
   modal.innerHTML = `
-    <section class="app-modal-panel" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+    <section class="app-modal-panel" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}" tabindex="-1">
       <header class="app-modal-head">
         <div>
           <strong>${escapeHtml(title)}</strong>
@@ -1894,6 +2235,11 @@ function openAppModal({ title, subtitle = "", bodyHtml = "", footerHtml = "", si
       ${footerHtml ? `<footer class="app-modal-foot">${footerHtml}</footer>` : ""}
     </section>`;
   document.body.classList.add("modal-open");
+  window.setTimeout(() => {
+    if (!modal.classList.contains("is-open")) return;
+    const panel = modal.querySelector(".app-modal-panel");
+    (modalFocusableElements(modal)[0] || panel)?.focus({ preventScroll: true });
+  }, 0);
   return modal;
 }
 
@@ -1910,7 +2256,7 @@ function confirmInPage({ title, message, confirmText = "确定", cancelText = "�
     activeModalResolve = resolve;
     modal.querySelector("[data-modal-cancel]")?.addEventListener("click", () => closeAppModal(false));
     modal.querySelector("[data-modal-confirm]")?.addEventListener("click", () => closeAppModal(true));
-    window.setTimeout(() => modal.querySelector("[data-modal-confirm]")?.focus(), 0);
+    window.setTimeout(() => modal.querySelector("[data-modal-cancel]")?.focus(), 0);
   });
 }
 
@@ -2185,11 +2531,34 @@ function createPointCloudViewer(canvas, cloud, onStatus) {
     requestRender();
   }
 
+  function onKeyDown(event) {
+    const rotationStep = 0.08;
+    if (event.key === "Home") {
+      event.preventDefault();
+      resetView();
+      return;
+    }
+    if (event.key === "ArrowLeft") yaw -= rotationStep;
+    else if (event.key === "ArrowRight") yaw += rotationStep;
+    else if (event.key === "ArrowUp") pitch = Math.max(-1.45, pitch - rotationStep);
+    else if (event.key === "ArrowDown") pitch = Math.min(1.45, pitch + rotationStep);
+    else if (["+", "="].includes(event.key)) zoom = Math.min(6, zoom * 1.12);
+    else if (["-", "_"].includes(event.key)) zoom = Math.max(0.25, zoom * 0.88);
+    else return;
+    event.preventDefault();
+    requestRender();
+  }
+
+  canvas.setAttribute(
+    "aria-label",
+    `PLY 点云交互视图，共 ${cloud.count.toLocaleString()} 个显示点，原始 ${cloud.originalCount.toLocaleString()} 个点`,
+  );
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerup", onPointerUp);
   canvas.addEventListener("pointercancel", onPointerUp);
   canvas.addEventListener("wheel", onWheel, { passive: false });
+  canvas.addEventListener("keydown", onKeyDown);
   canvas.addEventListener("dblclick", resetView);
   window.addEventListener("resize", requestRender);
   onStatus?.(`点数 ${cloud.count.toLocaleString()} / 原始 ${cloud.originalCount.toLocaleString()}${cloud.sampled ? "（已抽样）" : ""}`);
@@ -2204,6 +2573,7 @@ function createPointCloudViewer(canvas, cloud, onStatus) {
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointercancel", onPointerUp);
       canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("keydown", onKeyDown);
       canvas.removeEventListener("dblclick", resetView);
       window.removeEventListener("resize", requestRender);
     },
@@ -2222,8 +2592,8 @@ async function openPlyViewer(sessionId, title = "") {
           <span id="ply-viewer-status">正在加载 PLY...</span>
           <button class="modal-secondary" type="button" data-ply-reset>重置视角</button>
         </div>
-        <canvas id="ply-viewer-canvas" class="ply-viewer-canvas"></canvas>
-        <div class="ply-viewer-hint">拖动旋转 · 滚轮缩放 · 双击重置</div>
+        <canvas id="ply-viewer-canvas" class="ply-viewer-canvas" tabindex="0" role="img" aria-label="PLY 点云交互视图" aria-describedby="ply-viewer-help"></canvas>
+        <p id="ply-viewer-help" class="sr-only">方向键旋转，加号和减号缩放，Home 键重置视角。</p>
       </div>`,
     size: "wide",
   });
@@ -2250,7 +2620,41 @@ async function openPlyViewer(sessionId, title = "") {
   }
 }
 
-function renderResults(payload = latestResults) {
+function updateResultsPagination(itemCount) {
+  const pagination = $("results-pagination");
+  const previous = $("results-page-prev");
+  const next = $("results-page-next");
+  const status = $("results-page-status");
+  const pageCount = Math.max(1, Math.ceil(itemCount / RESULTS_PAGE_SIZE));
+  resultsPage = Math.min(pageCount, Math.max(1, resultsPage));
+  if (pagination) pagination.hidden = itemCount <= RESULTS_PAGE_SIZE;
+  if (previous) previous.disabled = resultsPage <= 1;
+  if (next) next.disabled = resultsPage >= pageCount;
+  if (status) status.textContent = `第 ${resultsPage} / ${pageCount} 页`;
+}
+
+function setResultsPage(nextPage) {
+  resultsPage = Number(nextPage) || 1;
+  renderResults(latestResults, { preservePage: true });
+  $("results-timeline")?.focus({ preventScroll: true });
+  scrollModePanelToTop($("results-shell"));
+}
+
+function resultPlyPresentation(kind) {
+  switch (String(kind || "").trim().toLowerCase()) {
+    case "final_merged":
+      return { capabilityLabel: "结果点云", actionLabel: "查看 PLY" };
+    case "raw_capture":
+      return { capabilityLabel: "原始帧点云", actionLabel: "查看原始帧" };
+    case "debug_merged":
+      return { capabilityLabel: "诊断点云", actionLabel: "查看诊断点云" };
+    default:
+      return { capabilityLabel: "点云", actionLabel: "查看 PLY" };
+  }
+}
+
+function renderResults(payload = latestResults, options = {}) {
+  if (!options.preservePage) resultsPage = 1;
   latestResults = payload || latestResults;
   const items = Array.isArray(latestResults.results) ? latestResults.results : [];
   setText("results-count", String(Number(latestResults.count ?? items.length) || 0));
@@ -2260,6 +2664,7 @@ function renderResults(payload = latestResults) {
 
   const target = $("results-timeline");
   if (!target) return;
+  updateResultsPagination(items.length);
   if (!items.length) {
     target.innerHTML = `
       <li class="result-item result-empty">
@@ -2272,24 +2677,38 @@ function renderResults(payload = latestResults) {
             <span data-status="empty">0</span>
           </div>
           <div class="result-measures">
-            <div><span>长</span><strong>0.0</strong><small>mm</small></div>
-            <div><span>宽</span><strong>0.0</strong><small>mm</small></div>
-            <div><span>高</span><strong>0.0</strong><small>mm</small></div>
-            <div><span>翘曲度</span><strong>0.000</strong><small>mm</small></div>
+            <div><span>长</span><strong>--</strong><small>mm</small></div>
+            <div><span>宽</span><strong>--</strong><small>mm</small></div>
+            <div><span>高</span><strong>--</strong><small>mm</small></div>
+            <div><span>翘曲度</span><strong>--</strong><small>mm</small></div>
           </div>
         </article>
       </li>`;
     return;
   }
 
-  target.innerHTML = items.map((item) => {
+  const pageStart = (resultsPage - 1) * RESULTS_PAGE_SIZE;
+  const pageItems = items.slice(pageStart, pageStart + RESULTS_PAGE_SIZE);
+  target.innerHTML = pageItems.map((item) => {
     const status = String(item.status || "unknown");
     const title = item.session_id || "未命名会话";
     const sessionId = String(item.session_id || "");
-    const canViewPly = Boolean(item.ply_available) && ["ready", "captured"].includes(status);
+    const canViewPly = Boolean(item.ply_available);
+    const plyPresentation = resultPlyPresentation(item.ply_kind);
     const plyButton = canViewPly
-      ? `<button class="result-view-ply" type="button" data-result-ply="${escapeHtml(sessionId)}" aria-label="查看 ${escapeHtml(title)} 的 PLY 模型">查看 PLY</button>`
+      ? `<button class="result-view-ply" type="button" data-result-ply="${escapeHtml(sessionId)}" aria-label="${escapeHtml(plyPresentation.actionLabel)} ${escapeHtml(title)}">${escapeHtml(plyPresentation.actionLabel)}</button>`
       : "";
+    const canRemeasure = Boolean(item.ply_available) && Number(item.captures || 0) >= 4;
+    const remeasureButton = canRemeasure
+      ? `<button class="result-remeasure" type="button" data-result-remeasure="${escapeHtml(sessionId)}" aria-label="重新测量 ${escapeHtml(title)}">重新测量</button>`
+      : "";
+    const plyStatus = resultCapabilityText(plyPresentation.capabilityLabel, item.ply_available, item.ply_reason);
+    const measurementStatus = resultCapabilityText("尺寸", item.measurement_available, item.measurement_reason);
+    const warpStatus = resultCapabilityText("翘曲度", item.warp_available, item.warp_reason);
+    const warpAvailable = item.measurement_available === true && item.warp_available === true;
+    const warpUnavailable = !warpAvailable && Boolean(String(item.warp_reason || "").trim());
+    const warpDisplay = warpAvailable ? fmtResult(item.warp_mm, 3) : (warpUnavailable ? "不可用" : "--");
+    const warpUnit = warpAvailable ? "mm" : "";
     const error = item.error ? `<span class="result-error">${escapeHtml(item.error)}</span>` : "";
     return `
       <li class="result-item" data-status="${escapeHtml(status)}">
@@ -2302,17 +2721,21 @@ function renderResults(payload = latestResults) {
             <div class="result-card-actions">
               <span data-status="${escapeHtml(status)}">${resultStatusLabel(status)}</span>
               ${plyButton}
+              ${remeasureButton}
               <button class="result-delete" type="button" data-result-delete="${escapeHtml(sessionId)}" aria-label="删除 ${escapeHtml(title)}">删除</button>
             </div>
           </div>
           <div class="result-measures">
-            <div><span>长</span><strong>${fmtResult(item.length_mm, 1)}</strong><small>mm</small></div>
-            <div><span>宽</span><strong>${fmtResult(item.width_mm, 1)}</strong><small>mm</small></div>
-            <div><span>高</span><strong>${fmtResult(item.height_mm, 1)}</strong><small>mm</small></div>
-            <div><span>翘曲度</span><strong>${fmtResult(item.warp_mm, 3)}</strong><small>mm</small></div>
+            <div><span>长</span><strong>${fmtAvailableResult(item.length_mm, item.measurement_available, 1)}</strong><small>mm</small></div>
+            <div><span>宽</span><strong>${fmtAvailableResult(item.width_mm, item.measurement_available, 1)}</strong><small>mm</small></div>
+            <div><span>高</span><strong>${fmtAvailableResult(item.height_mm, item.measurement_available, 1)}</strong><small>mm</small></div>
+            <div><span>翘曲度</span><strong>${warpDisplay}</strong><small>${warpUnit}</small></div>
           </div>
           <div class="result-meta">
-            <span>角度 ${escapeHtml(resultAnglesText(item))}</span>
+            <span>${escapeHtml(plyStatus)}</span>
+            <span>${escapeHtml(measurementStatus)}</span>
+            <span>${escapeHtml(warpStatus)}</span>
+            <span>${escapeHtml(resultAnglesText(item))}</span>
             <span>帧数 ${Number(item.captures || 0)}</span>
             <span>${escapeHtml(item.session_dir || "--")}</span>
             ${error}
@@ -2341,6 +2764,21 @@ async function deleteCaptureResult(sessionId) {
     rememberUiEvent(`采集结果已删除：${id}`, "warn");
   } catch (err) {
     rememberUiEvent(`采集结果删除失败：${err.message}`, "error");
+  }
+}
+
+async function remeasureCaptureResult(sessionId) {
+  const id = String(sessionId || "").trim();
+  if (!id) return;
+  try {
+    rememberUiEvent(`开始重新测量：${id}`, "info");
+    const payload = await postJson(`${API_ROOT}/api/results/remeasure`, { session_id: id }, 180000);
+    if (payload.ok === false) throw new Error(payload.error || "重新测量失败");
+    if (payload.results) renderResults(payload.results);
+    else await refreshResults(false);
+    rememberUiEvent(`重新测量完成：${id}`, "info");
+  } catch (err) {
+    rememberUiEvent(`重新测量失败：${id} - ${err.message}`, "error");
   }
 }
 
@@ -2393,15 +2831,21 @@ function renderControl(data) {
   const target = $("control-history");
   if (target) {
     target.innerHTML = events.length
-      ? events.map((e) => `<li>${e.time} · ${e.message}</li>`).join("")
+      ? events.map((e) => `<li>${escapeHtml(e.time || "--")} · ${escapeHtml(e.message || "")}</li>`).join("")
       : "<li>等待操作</li>";
   }
 }
 
 function renderShell(data) {
+  const previousCapture = latestStatus?.vision?.capture;
+  const nextCapture = data?.vision?.capture;
   latestStatus = data || previewStatus;
   renderStatus(data);
   renderControl(data);
+  updateBackgroundActionStatus(data?.background_action);
+  if (captureResultsNeedRefresh(previousCapture, nextCapture)) {
+    refreshResults(false);
+  }
 }
 
 async function refresh() {
@@ -2461,7 +2905,10 @@ function initActions() {
     });
   });
   $("sidebar-toggle")?.addEventListener("click", () => toggleSidebar());
+  $("mobile-sidebar-toggle")?.addEventListener("click", () => toggleSidebar());
   $("refresh-results")?.addEventListener("click", () => refreshResults(true));
+  $("results-page-prev")?.addEventListener("click", () => setResultsPage(resultsPage - 1));
+  $("results-page-next")?.addEventListener("click", () => setResultsPage(resultsPage + 1));
   $("results-timeline")?.addEventListener("click", (event) => {
     const plyButton = event.target.closest("[data-result-ply]");
     if (plyButton) {
@@ -2469,20 +2916,20 @@ function initActions() {
       openPlyViewer(plyButton.dataset.resultPly, plyButton.closest(".result-card")?.querySelector("strong")?.textContent || "");
       return;
     }
+    const remeasureButton = event.target.closest("[data-result-remeasure]");
+    if (remeasureButton) {
+      event.preventDefault();
+      remeasureCaptureResult(remeasureButton.dataset.resultRemeasure);
+      return;
+    }
     const button = event.target.closest("[data-result-delete]");
     if (!button) return;
     event.preventDefault();
     deleteCaptureResult(button.dataset.resultDelete);
   });
-  document.querySelectorAll(".theme-option").forEach((button) => {
-    button.addEventListener("click", () => applyTheme(button.dataset.theme));
-  });
-  document.querySelectorAll(".background-option").forEach((button) => {
-    button.addEventListener("click", () => applyBackground(button.dataset.background));
-  });
-  document.querySelectorAll(".scale-option").forEach((button) => {
-    button.addEventListener("click", () => applyScale(Number(button.dataset.scale)));
-  });
+  bindRadioGroup(".theme-option", (button) => applyTheme(button.dataset.theme));
+  bindRadioGroup(".background-option", (button) => applyBackground(button.dataset.background));
+  bindRadioGroup(".scale-option", (button) => applyScale(Number(button.dataset.scale)));
   $("scale-slider")?.addEventListener("pointerdown", (event) => {
     updateScaleSliderPreview(Number(event.target.value) / 100, true);
   });
@@ -2513,24 +2960,141 @@ function initActions() {
   }
 }
 
+function rovingButtonIndex(event, buttons) {
+  const current = buttons.indexOf(event.currentTarget);
+  if (["ArrowRight", "ArrowDown"].includes(event.key)) return (current + 1) % buttons.length;
+  if (["ArrowLeft", "ArrowUp"].includes(event.key)) return (current - 1 + buttons.length) % buttons.length;
+  if (event.key === "Home") return 0;
+  if (event.key === "End") return buttons.length - 1;
+  return -1;
+}
+
+function bindRovingButtons(selector, activate) {
+  const buttons = [...document.querySelectorAll(selector)];
+  buttons.forEach((button) => {
+    button.addEventListener("click", () => activate(button));
+    button.addEventListener("keydown", (event) => {
+      const nextIndex = rovingButtonIndex(event, buttons);
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      const next = buttons[nextIndex];
+      activate(next);
+      next.focus();
+    });
+  });
+}
+
+function bindRadioGroup(selector, activate) {
+  bindRovingButtons(selector, activate);
+}
+
 function initModeTabs() {
-  document.querySelectorAll(".mode-tabs [data-mode]").forEach((button) => {
-    button.addEventListener("click", () => setMode(button.dataset.mode));
+  bindRovingButtons(".mode-tabs [data-mode]", (button) => {
+    setMode(button.dataset.mode);
+    if (sidebarIsDrawer() && !document.body.classList.contains("sidebar-collapsed")) {
+      setSidebarCollapsed(true);
+    }
   });
 }
 
 function initVisionSwitch() {
-  document.querySelectorAll(".vision-mode").forEach((button) => {
-    button.addEventListener("click", () => setVisionMode(button.dataset.visionMode));
+  bindRovingButtons(".vision-mode", (button) => setVisionMode(button.dataset.visionMode));
+}
+
+function sidebarIsDrawer() {
+  return window.matchMedia("(max-width: 819px)").matches
+    || document.documentElement.classList.contains("ui-scale-compact");
+}
+
+function sidebarFocusableElements() {
+  return modalFocusableElements($("sidebar"));
+}
+
+function setSidebarBackgroundInert(inert) {
+  const workspace = document.querySelector(".workspace");
+  const topbar = document.querySelector(".topbar");
+  if (workspace) workspace.inert = inert;
+  if (topbar) topbar.inert = inert;
+  document.body.classList.toggle("sidebar-drawer-open", inert);
+}
+
+function syncSidebarForEffectiveViewport() {
+  if (sidebarIsDrawer()) {
+    if (!document.body.classList.contains("sidebar-collapsed")) {
+      setSidebarCollapsed(true, { restoreFocus: false });
+    }
+  } else {
+    setSidebarBackgroundInert(false);
+    activeSidebarTrigger = null;
+  }
+}
+
+function setSidebarCollapsed(collapsed, { restoreFocus = true } = {}) {
+  const wasCollapsed = document.body.classList.contains("sidebar-collapsed");
+  const drawer = sidebarIsDrawer();
+  if (!collapsed && drawer && wasCollapsed) {
+    activeSidebarTrigger = document.activeElement instanceof HTMLElement
+      ? document.activeElement : $("mobile-sidebar-toggle");
+  }
+
+  document.body.classList.toggle("sidebar-collapsed", collapsed);
+  document.body.classList.toggle("sidebar-open", !collapsed);
+  const sidebar = $("sidebar");
+  if (sidebar) {
+    sidebar.inert = collapsed;
+    sidebar.setAttribute("aria-hidden", String(collapsed));
+  }
+  [$("sidebar-toggle"), $("mobile-sidebar-toggle")].forEach((toggle) => {
+    if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
   });
+  const toggleText = document.querySelector(".sidebar-toggle-text");
+  if (toggleText) toggleText.textContent = collapsed ? "展开边栏" : "收起边栏";
+
+  const drawerOpen = drawer && !collapsed;
+  setSidebarBackgroundInert(drawerOpen);
+  if (drawerOpen) {
+    window.requestAnimationFrame(() => sidebarFocusableElements()[0]?.focus({ preventScroll: true }));
+  } else if (drawer && collapsed && !wasCollapsed) {
+    const trigger = activeSidebarTrigger;
+    activeSidebarTrigger = null;
+    if (restoreFocus && trigger?.isConnected && typeof trigger.focus === "function") {
+      window.setTimeout(() => trigger.focus({ preventScroll: true }), 0);
+    }
+  }
+}
+
+function handleSidebarKeydown(event) {
+  if (!sidebarIsDrawer() || document.body.classList.contains("sidebar-collapsed")) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    setSidebarCollapsed(true);
+    return;
+  }
+  if (event.key !== "Tab") return;
+
+  const focusable = sidebarFocusableElements();
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !$("sidebar")?.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || !$("sidebar")?.contains(active))) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function initSidebar() {
+  const media = window.matchMedia("(max-width: 819px)");
+  setSidebarCollapsed(sidebarIsDrawer(), { restoreFocus: false });
+  document.addEventListener("keydown", handleSidebarKeydown);
+  media.addEventListener?.("change", () => syncScaleLayout(settingsState.scale));
 }
 
 function toggleSidebar() {
-  const collapsed = !document.body.classList.contains("sidebar-collapsed");
-  document.body.classList.toggle("sidebar-collapsed", collapsed);
-  document.body.classList.toggle("sidebar-open", !collapsed);
-  const toggle = $("sidebar-toggle");
-  if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
+  setSidebarCollapsed(!document.body.classList.contains("sidebar-collapsed"));
 }
 
 function initControlPage() {
@@ -2545,6 +3109,7 @@ function initControlPage() {
   markControlClean();
 }
 
+initSidebar();
 loadMshHistory();
 initActions();
 initModeTabs();
@@ -2554,6 +3119,7 @@ loadSettings();
 renderResults();
 setMode(initialMode());
 window.addEventListener("resize", () => {
+  syncScaleLayout(settingsState.scale);
   if (!latestVisionRoiHidden) renderVisionRoi(latestStatus);
 });
 refresh();

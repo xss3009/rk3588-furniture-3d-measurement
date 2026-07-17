@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
 
 function Get-FunctionSlice(
@@ -59,7 +60,7 @@ $homePositionConfirm = Get-FunctionSlice `
 $lossyHomePositionConfirm = Get-FunctionSlice `
     $stepper `
     'static rt_bool_t rtpa_stepper_confirm_linear_home_position_lossy_locked' `
-    'static rt_bool_t rtpa_stepper_complete_linear_home_locked' `
+    'static rt_bool_t rtpa_stepper_rearm_home_endpoint_locked' `
     'loss-tolerant direct 31H home-position confirmation'
 
 $homeComplete = Get-FunctionSlice `
@@ -67,6 +68,11 @@ $homeComplete = Get-FunctionSlice `
     'static rt_bool_t rtpa_stepper_complete_linear_home_locked' `
     'static rt_bool_t rtpa_stepper_recover_driver_locked' `
     'linear home completion'
+$homeProtocol = Get-FunctionSlice `
+    $stepper `
+    'static rt_bool_t rtpa_stepper_linear_home_protocol_update_locked' `
+    'static rt_bool_t rtpa_stepper_linear_home_run_status_update_locked' `
+    'linear home protocol update'
 
 $homeCommand = Get-FunctionSlice `
     $stepper `
@@ -137,45 +143,26 @@ Reject-Text $lossyHomePositionConfirm `
     'rtpa_stepper_finish_home_locked|rtpa_mks_servo_can_set_zero|zero_valid\s*=' `
     'Loss-tolerant evidence collection must not establish a software zero.'
 
-Require-Text $homeComplete `
-    'limit_status\s*==\s*2U[\s\S]{0,700}motor->initialized\s*=\s*RT_FALSE[\s\S]{0,300}motor->zero_valid\s*=\s*RT_FALSE[\s\S]{0,700}return\s+RT_FALSE' `
-    'An explicit 3BH HOME-failed status must invalidate initialization and zero state.'
-Require-Text $homeComplete `
-    'home_status_valid\s*&&\s*\(limit_status\s*==\s*0U\)[\s\S]*return\s+RT_FALSE' `
-    'An in-progress 3BH status must not be accepted as completed homing.'
-Require-Text $homeComplete `
-    '!motor->home_start_zero_valid[\s\S]{0,900}rtpa_stepper_linear_driver_stopped_locked' `
-    'Unreadable 3BH with no travel evidence must require an explicit F1 stopped result.'
-Reject-Text $homeComplete `
-    'start position lacks travel evidence' `
-    'A low-end HOME after reboot must not fail before hardware F1 and endpoint validation.'
-
-$homeConfirmCalls = ([regex]::Matches(
-    $homeComplete,
-    'rtpa_stepper_confirm_linear_home_position_locked\('
-)).Count
-if ($homeConfirmCalls -ne 2) {
-    throw "Linear HOME must confirm endpoint position exactly twice on the status=1 path; found $homeConfirmCalls calls."
-}
-
-$lossyHomeConfirmCalls = ([regex]::Matches(
-    $homeComplete,
-    'rtpa_stepper_confirm_linear_home_position_lossy_locked\('
-)).Count
-if ($lossyHomeConfirmCalls -ne 2) {
-    throw "Linear HOME must confirm endpoint position exactly twice on the loss-tolerant path; found $lossyHomeConfirmCalls calls."
-}
-
 Require-Order $homeComplete @(
-    'rtpa_mks_servo_can_read_home_status',
-    'if (!home_status_valid)',
-    'if (home_status_valid && (limit_status == 2U))',
-    'rtpa_stepper_confirm_linear_home_position_lossy_locked',
-    'rtpa_mks_servo_can_stop',
-    'rt_thread_mdelay(RTPA_MKS_HOME_REARM_SETTLE_MS)',
-    'rtpa_stepper_confirm_linear_home_position_lossy_locked',
-    'rtpa_stepper_confirm_linear_zero_locked'
-) 'Mechanical endpoint evidence must be confirmed both before and after stop, before set-zero.'
+    'motor->home_protocol_complete',
+    'rtpa_stepper_confirm_linear_home_position_locked',
+    'rtpa_mks_servo_can_read_position',
+    'rtpa_stepper_commit_hardware_position_locked',
+    'rtpa_mks_servo_can_read_run_status',
+    'run_status != RTPA_MKS_RUN_STATUS_STOPPED'
+) 'Mechanical endpoint evidence must combine authoritative protocol completion, 31H, and final F1 stopped.'
+Require-Text $homeProtocol `
+    'event_status\s*==\s*0U[\s\S]{0,220}home_reported_failure\s*=\s*RT_TRUE[\s\S]{0,160}zero_valid\s*=\s*RT_FALSE' `
+    'A failed 91H event must fail HOME and invalidate zero.'
+Require-Text $homeProtocol `
+    'event_status\s*==\s*2U[\s\S]{0,220}!motor->home_start_confirmed[\s\S]{0,260}home_reported_failure\s*=\s*RT_TRUE[\s\S]{0,280}home_protocol_complete\s*=\s*RT_TRUE' `
+    'A current-command 91H status=2 must require status=1 before authoritative completion.'
+Reject-Text $homeProtocol `
+    'rtpa_mks_servo_can_(?:read_run_status|read_home_status|probe_home_evidence_once)\s*\(' `
+    'The active HOME protocol updater must not issue periodic F1/3BH probes.'
+Reject-Text $homeComplete `
+    'rtpa_mks_servo_can_clear_stall|rtpa_mks_servo_can_read_position_error|rtpa_stepper_rearm_home_endpoint_locked|rtpa_mks_servo_can_stop|rtpa_mks_servo_can_set_zero' `
+    'The F1 transition completion path must not use 3DH, 39H, endpoint rearm, F7, or 92H.'
 
 $failMotion = Get-FunctionSlice `
     $stepper `
@@ -195,7 +182,7 @@ if ($homeSetZeroCalls -ne 1) {
     throw "HOME must contain only the turntable zero command; found $homeSetZeroCalls set-zero calls."
 }
 Require-Text $homeCommand `
-    'cmd->motor\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]{0,500}rtpa_mks_servo_can_set_zero' `
+    'motor_id\s*=\s*cmd->motor[\s\S]*motor_id\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]*?rtpa_mks_servo_can_set_zero' `
     'Only the turntable HOME branch may clear the driver position before returning.'
 
 Require-Text $rawCommand `

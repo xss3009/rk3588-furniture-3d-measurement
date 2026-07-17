@@ -4,6 +4,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from turntable_calibration import (
@@ -23,6 +25,7 @@ def valid_config() -> dict:
         "axis": {
             "point_mm": [10.0, 20.0, 30.0],
             "direction": [0.0, 2.0, 0.0],
+            "angle_sign": 1,
         },
         "pose": {
             "height_mm": 375.0,
@@ -33,13 +36,41 @@ def valid_config() -> dict:
             "diameter_mm": 250.0,
             "radius_mm": 125.0,
             "edge_margin_mm": 3.0,
-            "min_height_mm": 2.0,
+            "min_height_mm": 5.0,
             "max_height_mm": 400.0,
         },
     }
 
 
 class TurntableCalibrationTests(unittest.TestCase):
+    def test_repository_calibration_uses_selected_capture_pose(self):
+        calibration_path = Path(__file__).resolve().parents[1] / "turntable_roi.json"
+
+        calibration = load_turntable_roi(calibration_path)
+
+        np.testing.assert_allclose(
+            calibration.axis.point_mm,
+            (-8.137, -21.6741, 678.9162),
+            atol=0.75,
+        )
+        np.testing.assert_allclose(
+            calibration.axis.direction,
+            (0.0246765, 0.8118189, -0.5833877),
+            atol=0.01,
+        )
+        self.assertEqual(calibration.axis.angle_sign, -1)
+        self.assertEqual(calibration.pose.height_mm, 390.0)
+        self.assertEqual(calibration.pose.pan_deg, -0.5)
+        self.assertEqual(calibration.pose.tilt_deg, 62.0)
+        self.assertEqual(calibration.roi.min_height_mm, 5.0)
+
+    def test_45_degree_tilt_is_a_supported_capture_pose(self):
+        config = valid_config()
+        config["pose"]["tilt_deg"] = 45.0
+
+        calibration = validate_turntable_roi(config)
+
+        self.assertEqual(calibration.pose.tilt_deg, 45.0)
     def test_validate_v1_config_normalizes_axis_direction(self):
         source = valid_config()
 
@@ -48,6 +79,7 @@ class TurntableCalibrationTests(unittest.TestCase):
         self.assertEqual(calibration.version, 1)
         self.assertEqual(calibration.axis.point_mm, (10.0, 20.0, 30.0))
         self.assertEqual(calibration.axis.direction, (0.0, 1.0, 0.0))
+        self.assertEqual(calibration.axis.angle_sign, 1)
         self.assertEqual(calibration.roi.effective_radius_mm, 122.0)
         self.assertEqual(calibration.pose.height_mm, 375.0)
         self.assertEqual(calibration.pose.pan_deg, 0.0)
@@ -124,6 +156,14 @@ class TurntableCalibrationTests(unittest.TestCase):
         nonfinite["axis"]["point_mm"][0] = float("nan")
         with self.assertRaisesRegex(CalibrationError, "point_mm"):
             validate_turntable_roi(nonfinite)
+
+    def test_rejects_invalid_axis_angle_sign(self):
+        for invalid in (0, 2, -2, 1.0, True):
+            with self.subTest(invalid=invalid):
+                config = valid_config()
+                config["axis"]["angle_sign"] = invalid
+                with self.assertRaisesRegex(CalibrationError, "angle_sign"):
+                    validate_turntable_roi(config)
 
     def test_pose_tolerance_accepts_pose_within_limits(self):
         calibration = validate_turntable_roi(valid_config())

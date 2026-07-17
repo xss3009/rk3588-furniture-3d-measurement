@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
-$mksPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_mks_servo_can.c'
-$mksHeaderPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_mks_servo_can.h'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
+$mksPath = Join-Path $bspDir 'applications\rtpa_mks_servo_can.c'
+$mksHeaderPath = Join-Path $bspDir 'applications\rtpa_mks_servo_can.h'
 $stepper = Get-Content $stepperPath -Raw
 $mks = Get-Content $mksPath -Raw
 $mksHeader = Get-Content $mksHeaderPath -Raw
@@ -230,6 +231,82 @@ if ($stallDiagBlock -match 'RTPA_MKS_CMD_CLEAR_STALL|rtpa_mks_servo_can_enable|r
 }
 if ($stepper -notmatch 'MSH_CMD_EXPORT\(mks_stallraw1,\s*diagnose MKS node2 raw 3EH response\)') {
     throw 'MSH must export the read-only mks_stallraw1 diagnostic.'
+}
+
+if ($mksHeader -notmatch 'rtpa_mks_servo_can_clear_stall_once') {
+    throw 'MKS header must expose the single-attempt 3DH clear operation.'
+}
+$clearOnceStart = $mks.IndexOf('int rtpa_mks_servo_can_clear_stall_once')
+$clearOnceEnd = $mks.IndexOf('int rtpa_mks_servo_can_clear_stall(', $clearOnceStart)
+if (($clearOnceStart -lt 0) -or ($clearOnceEnd -lt 0)) {
+    throw 'Single-attempt 3DH clear implementation is missing.'
+}
+$clearOnceBlock = $mks.Substring($clearOnceStart, $clearOnceEnd - $clearOnceStart)
+foreach ($required in @(
+    'RTPA_MKS_CMD_CLEAR_STALL',
+    'rtpa_mks_send_checked_once_locked',
+    'rtpa_mks_read_frame',
+    'rtpa_mks_checksum',
+    'cfg->node_id != 2U',
+    'rxmsg.len != 3U',
+    'rxmsg.data[0] != RTPA_MKS_CMD_CLEAR_STALL',
+    'rxmsg.data[1] != 1U',
+    'rxmsg.data[2] != 0x40U',
+    'clear-stall-once-ack'
+)) {
+    if ($clearOnceBlock -notmatch [regex]::Escape($required)) {
+        throw "Single-attempt 3DH clear is missing: $required"
+    }
+}
+if (([regex]::Matches($clearOnceBlock, 'payload\[0\]\s*=\s*RTPA_MKS_CMD_CLEAR_STALL')).Count -ne 1 -or
+    ([regex]::Matches($clearOnceBlock, 'rtpa_mks_send_checked_once_locked\s*\(')).Count -ne 1) {
+    throw 'Single-attempt 3DH clear must prepare exactly one clear-stall command.'
+}
+if ($clearOnceBlock -match 'rtpa_mks_send_checked\s*\(|rtpa_mks_send_checked_with_status|rtpa_mks_recover_can_locked|rtpa_mks_servo_can_(enable|move|home|reboot)\s*\(') {
+    throw 'Single-attempt 3DH clear must not retry, recover CAN, enable, move, home, or reboot.'
+}
+
+$clearRawStart = $stepper.IndexOf('static int mks_clear_stall_once1')
+$clearRawEnd = $stepper.IndexOf('static int mks_clear0', $clearRawStart)
+if (($clearRawStart -lt 0) -or ($clearRawEnd -lt 0)) {
+    throw 'Fail-closed mks_clear_stall_once1 MSH helper is missing.'
+}
+$clearRawBlock = $stepper.Substring($clearRawStart, $clearRawEnd - $clearRawStart)
+if ($stepper -notmatch '#define\s+RTPA_MKS_CLEAR_STALL_PREFLIGHT_SETTLE_MS\s+10U') {
+    throw 'Single-attempt 3DH preflight must give consecutive F1H/3AH reads a bounded settle interval.'
+}
+foreach ($required in @(
+    'rtpa_motion_external_motion_allowed',
+    'rtpa_stepper_lock',
+    'axis->moving',
+    'axis->homing',
+    'axis->recovering',
+    'rtpa_mks_servo_can_read_run_status',
+    'run_status != RTPA_MKS_RUN_STATUS_STOPPED',
+    'rt_uint8_t enabled_status = 1U',
+    'rtpa_mks_servo_can_read_enable_status',
+    'enabled_status != 0U',
+    'rtpa_mks_servo_can_clear_stall_once'
+)) {
+    if ($clearRawBlock -notmatch [regex]::Escape($required)) {
+        throw "mks_clear_stall_once1 is missing its fail-closed gate/action: $required"
+    }
+}
+$runReadIndex = $clearRawBlock.IndexOf('rtpa_mks_servo_can_read_run_status')
+$settleIndex = $clearRawBlock.IndexOf('rt_thread_mdelay(RTPA_MKS_CLEAR_STALL_PREFLIGHT_SETTLE_MS)')
+$enableReadIndex = $clearRawBlock.IndexOf('rtpa_mks_servo_can_read_enable_status')
+if (($runReadIndex -lt 0) -or ($settleIndex -lt 0) -or ($enableReadIndex -lt 0) -or
+    ($runReadIndex -gt $settleIndex) -or ($settleIndex -gt $enableReadIndex)) {
+    throw 'mks_clear_stall_once1 must settle between the F1H stopped and 3AH disabled reads.'
+}
+if (([regex]::Matches($clearRawBlock, 'rtpa_mks_servo_can_clear_stall_once')).Count -ne 1) {
+    throw 'mks_clear_stall_once1 must dispatch the single-attempt 3DH clear exactly once.'
+}
+if ($clearRawBlock -match 'rtpa_mks_servo_can_clear_stall\s*\(|rtpa_mks_servo_can_(enable|move|home|reboot)\s*\(|mks_force_clear|RTPA_MKS_CMD_(MOVE|HOME|REBOOT)') {
+    throw 'mks_clear_stall_once1 must not enter recovery, enable, move, home, or reboot paths.'
+}
+if ($stepper -notmatch 'MSH_CMD_EXPORT\(mks_clear_stall_once1,\s*clear MKS node2 stall once while stopped and disabled\)') {
+    throw 'MSH must export the confirmed single-attempt node2 3DH clear command.'
 }
 
 $delayIndex = $safeBlock.IndexOf('rt_thread_mdelay')

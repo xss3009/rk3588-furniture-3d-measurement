@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
 
 if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_HOME_WAIT_MIN_MS\s+1000U') {
@@ -10,23 +11,17 @@ if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_HOME_WAIT_MIN_MS\s+1000U') {
 if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_HOME_WAIT_MARGIN_MS\s+1000U') {
     throw 'Linear HOME must include a one-second arrival margin.'
 }
-if ($stepper -notmatch 'static\s+rt_uint32_t\s+rtpa_stepper_linear_home_wait_ms\s*\(') {
-    throw 'Linear HOME needs a distance-aware wait calculator.'
+if ($stepper -match 'static\s+rt_uint32_t\s+rtpa_stepper_linear_home_wait_ms\s*\(') {
+    throw 'Direct F1 HOME must not use a predicted blind completion wait.'
 }
-if ($stepper -notmatch 'home_start_position_counts[\s\S]{0,500}RTPA_MKS_LINEAR_HOME_SPEED_RPM') {
-    throw 'The HOME wait calculator must use the captured start position and configured HOME speed.'
+if ($stepper -notmatch 'rtpa_stepper_linear_home_run_status_update_locked[\s\S]*rtpa_mks_servo_can_read_run_status') {
+    throw 'Linear HOME must poll physical F1 run status instead of predicting completion.'
 }
-if ($stepper -notmatch 'wait_ms\s*>\s*g_mks_linear_home_assume_done_ms[\s\S]{0,200}wait_ms\s*=\s*g_mks_linear_home_assume_done_ms') {
-    throw 'The adaptive HOME wait must remain capped by the configured maximum.'
+if ($stepper -notmatch 'home_seen_run_status_5[\s\S]*RTPA_MKS_RUN_STATUS_STOPPED[\s\S]*rtpa_stepper_complete_linear_home_locked') {
+    throw 'Linear HOME completion must be driven by the observed F1 5-to-1 transition.'
 }
-if ($stepper -notmatch 'rtpa_stepper_linear_home_wait_ms\(motor->home_start_position_counts,\s*motor->home_start_zero_valid\)') {
-    throw 'Linear HOME polling must include whether the captured position is trusted.'
-}
-if ($stepper -notmatch 'if\s*\(!home_start_zero_valid\)[\s\S]{0,160}return\s+g_mks_linear_home_assume_done_ms') {
-    throw 'Linear HOME must use the full configured wait when a driver reboot made the start position untrusted.'
-}
-if ($stepper -match 'motor->start_tick\s*\+\s*rtpa_stepper_ms_to_tick\(g_mks_linear_home_assume_done_ms\)') {
-    throw 'Linear HOME must not blindly wait the full configured maximum at every height.'
+if ($stepper -notmatch 'home F1 observation timeout[\s\S]*rtpa_stepper_fail_motion_locked') {
+    throw 'Linear HOME F1 observation must remain bounded by the command timeout.'
 }
 
-Write-Host 'Linear HOME adaptive-wait static tests passed.'
+Write-Host 'Linear HOME F1-driven bounded-wait static tests passed.'

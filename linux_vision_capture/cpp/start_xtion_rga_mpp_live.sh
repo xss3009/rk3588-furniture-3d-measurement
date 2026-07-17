@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s nullglob
 
 cd "$(dirname "$0")"
 
@@ -7,10 +8,346 @@ PORT="${PORT:-8080}"
 LOG="${LOG:-xtion_rga_mpp_mjpeg.log}"
 PID_FILE="${PID_FILE:-/tmp/xtion_rga_mpp_mjpeg-${PORT}.pid}"
 LOCK_FILE="${LOCK_FILE:-/tmp/xtion_rga_mpp_mjpeg-${PORT}.lock}"
-XTION_RESET_USB="${XTION_RESET_USB:-1}"
+XTION_RESET_USB="${XTION_RESET_USB:-0}"
+XTION_USB_RECOVERY_ONLY="${XTION_USB_RECOVERY_ONLY:-0}"
+XTION_USB_DEVICES_DIR="${XTION_USB_DEVICES_DIR:-/sys/bus/usb/devices}"
+XTION_LOCAL_CONTROLLER_PATH="${XTION_LOCAL_CONTROLLER_PATH:-/sys/devices/platform/usbdrd3_1/fc400000.usb/xhci-hcd.4.auto}"
+XTION_LOCAL_USB_DEVICE="${XTION_LOCAL_USB_DEVICE:-3-1}"
+XTION_LOCAL_USB_PORT_DISABLE="${XTION_LOCAL_USB_PORT_DISABLE:-${XTION_LOCAL_CONTROLLER_PATH}/usb3/3-0:1.0/usb3-port1/disable}"
+XTION_USB_PORT_DISABLE="${XTION_USB_PORT_DISABLE:-${XTION_LOCAL_USB_PORT_DISABLE}}"
+XTION_RECOVERY_STATUS_FILE="${XTION_RECOVERY_STATUS_FILE:-/run/xtion/recovery-status}"
+XTION_UPTIME_FILE="${XTION_UPTIME_FILE:-/proc/uptime}"
+XTION_USB_DISCONNECT_DELAY_SEC="${XTION_USB_DISCONNECT_DELAY_SEC:-2}"
+XTION_USB_ENUMERATION_TIMEOUT_SEC="${XTION_USB_ENUMERATION_TIMEOUT_SEC:-55}"
 
-exec 9>"${LOCK_FILE}"
+readonly XTION_PERMISSION_DENIED=13
+readonly XTION_TOPOLOGY_REJECTED=23
+readonly XTION_PORT_OCCUPIED=24
+readonly XTION_VBUS_REQUIRED=42
+readonly XTION_DMESG_WINDOW_UNAVAILABLE=43
+
+AUTHORIZED_CLEANUP_PATH=""
+PORT_CLEANUP_PATH=""
+RECOVERY_DELAY_PID=""
+RECOVERY_START_MONOTONIC=""
+
+if [[ ! -e "${LOCK_FILE}" ]]; then
+  (umask 000; : >"${LOCK_FILE}")
+fi
+exec 9<"${LOCK_FILE}"
 flock -x 9
+
+usb_log() {
+  printf '%s XTION_USB_RECOVERY %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2
+}
+
+cleanup_recovery_controls() {
+  if [[ -n "${RECOVERY_DELAY_PID}" ]]; then
+    kill -TERM "${RECOVERY_DELAY_PID}" 2>/dev/null || true
+    wait "${RECOVERY_DELAY_PID}" 2>/dev/null || true
+    RECOVERY_DELAY_PID=""
+  fi
+  if [[ -n "${AUTHORIZED_CLEANUP_PATH}" ]]; then
+    if [[ -w "${AUTHORIZED_CLEANUP_PATH}" ]]; then
+      printf '1\n' >"${AUTHORIZED_CLEANUP_PATH}" || true
+      usb_log "device=${AUTHORIZED_CLEANUP_PATH%/authorized} cleanup=authorized-1"
+    else
+      usb_log "ERROR cleanup unavailable authorized=${AUTHORIZED_CLEANUP_PATH}"
+    fi
+    AUTHORIZED_CLEANUP_PATH=""
+  fi
+  if [[ -n "${PORT_CLEANUP_PATH}" ]]; then
+    if [[ -w "${PORT_CLEANUP_PATH}" ]]; then
+      printf '0\n' >"${PORT_CLEANUP_PATH}" || true
+      usb_log "port=${PORT_CLEANUP_PATH} cleanup=disable-0"
+    else
+      usb_log "ERROR cleanup unavailable disable=${PORT_CLEANUP_PATH}"
+    fi
+    PORT_CLEANUP_PATH=""
+  fi
+}
+
+trap 'cleanup_recovery_controls || true' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+recovery_delay() {
+  sleep "$1" &
+  RECOVERY_DELAY_PID=$!
+  wait "${RECOVERY_DELAY_PID}" || true
+  RECOVERY_DELAY_PID=""
+}
+
+set_recovery_status() {
+  local status="$1"
+  local status_dir status_tmp
+  if [[ -L "${XTION_RECOVERY_STATUS_FILE}" ]]; then
+    usb_log "ERROR refusing symlink recovery status path=${XTION_RECOVERY_STATUS_FILE}"
+    return 1
+  fi
+  status_dir="$(dirname "${XTION_RECOVERY_STATUS_FILE}")"
+  if ! mkdir -p "${status_dir}"; then
+    usb_log "ERROR cannot create recovery status directory path=${status_dir}"
+    return 1
+  fi
+  if ! status_tmp="$(mktemp "${status_dir}/.recovery-status.XXXXXX")"; then
+    usb_log "ERROR cannot allocate recovery status temporary file path=${status_dir}"
+    return 1
+  fi
+  if ! printf '%s\n' "${status}" >"${status_tmp}" || \
+     ! chmod 644 "${status_tmp}" || \
+     ! mv -f "${status_tmp}" "${XTION_RECOVERY_STATUS_FILE}"; then
+    rm -f "${status_tmp}"
+    usb_log "ERROR cannot commit recovery status path=${XTION_RECOVERY_STATUS_FILE}"
+    return 1
+  fi
+}
+
+clear_recovery_status() {
+  if [[ -L "${XTION_RECOVERY_STATUS_FILE}" ]]; then
+    usb_log "ERROR refusing symlink recovery status path=${XTION_RECOVERY_STATUS_FILE}"
+    return 1
+  fi
+  rm -f "${XTION_RECOVERY_STATUS_FILE}"
+}
+
+capture_recovery_start_boundary() {
+  local uptime _idle
+  if [[ ! -r "${XTION_UPTIME_FILE}" ]] || ! read -r uptime _idle <"${XTION_UPTIME_FILE}"; then
+    usb_log "WARN dmesg_window=unavailable reason=uptime-unreadable path=${XTION_UPTIME_FILE}"
+    return 1
+  fi
+  if [[ ! "${uptime}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    usb_log "WARN dmesg_window=unavailable reason=uptime-invalid value=${uptime}"
+    return 1
+  fi
+  RECOVERY_START_MONOTONIC="${uptime}"
+}
+
+read_recovery_dmesg_window() {
+  local kernel_log
+  if [[ -z "${RECOVERY_START_MONOTONIC}" ]]; then
+    return 2
+  fi
+  if ! kernel_log="$(dmesg 2>/dev/null)"; then
+    return 2
+  fi
+  if [[ -z "${kernel_log}" ]]; then
+    return 1
+  fi
+  printf '%s\n' "${kernel_log}" | awk -v start="${RECOVERY_START_MONOTONIC}" '
+    BEGIN { parsed = 0 }
+    /^\[[[:space:]]*[0-9]+([.][0-9]+)?\]/ {
+      line = $0
+      sub(/^\[[[:space:]]*/, "", line)
+      split(line, fields, "]")
+      parsed += 1
+      if ((fields[1] + 0) >= (start + 0)) print $0
+    }
+    END {
+      if (NR > 0 && parsed == 0) exit 2
+    }
+  '
+}
+
+enumeration_requires_vbus_power_cycle() {
+  local kernel_log port_name window_result=0
+  port_name="$(basename "$(dirname "${XTION_LOCAL_USB_PORT_DISABLE}")")"
+  kernel_log="$(read_recovery_dmesg_window)" || window_result=$?
+  if [[ "${window_result}" -eq 2 ]]; then
+    usb_log "WARN dmesg_window=unavailable reason=timestamp-boundary-unavailable"
+    return 2
+  fi
+  if [[ "${window_result}" -ne 0 ]]; then
+    return 1
+  fi
+  [[ "${kernel_log}" == *"usb ${XTION_LOCAL_USB_DEVICE}:"*"error -110"* ]] || return 1
+  [[ "${kernel_log}" == *"usb ${port_name}: unable to enumerate USB device"* ]]
+}
+
+latch_vbus_power_cycle_required() {
+  if ! set_recovery_status "VBUS_POWER_CYCLE_REQUIRED"; then
+    return 1
+  fi
+  usb_log "ERROR state=VBUS_POWER_CYCLE_REQUIRED device=${XTION_LOCAL_USB_DEVICE} reason=descriptor-timeout--110-and-unable-to-enumerate; safe software logic reset failed; authorized/disable is not a physical 5V power cut; hardware without controllable VBUS requires physically disconnecting camera power"
+  return "${XTION_VBUS_REQUIRED}"
+}
+
+latch_dmesg_window_unavailable() {
+  if ! set_recovery_status "DMESG_WINDOW_UNAVAILABLE"; then
+    return 1
+  fi
+  usb_log "ERROR state=DMESG_WINDOW_UNAVAILABLE device=${XTION_LOCAL_USB_DEVICE} dmesg_window=unavailable; refusing to infer VBUS state from unbounded kernel history"
+  return "${XTION_DMESG_WINDOW_UNAVAILABLE}"
+}
+
+classify_failed_safe_reset() {
+  local detection_result=0
+  enumeration_requires_vbus_power_cycle || detection_result=$?
+  if [[ "${detection_result}" -eq 0 ]]; then
+    latch_vbus_power_cycle_required
+    return $?
+  fi
+  if [[ "${detection_result}" -eq 2 ]]; then
+    latch_dmesg_window_unavailable
+    return $?
+  fi
+  usb_log "ERROR device=${XTION_LOCAL_USB_DEVICE} safe-software-reset-failed reason=no-new-descriptor-timeout"
+  return 1
+}
+
+find_xtion_device() {
+  local device path expected_path found=""
+  expected_path="${XTION_LOCAL_CONTROLLER_PATH}/usb3/${XTION_LOCAL_USB_DEVICE}"
+  for device in "${XTION_USB_DEVICES_DIR}"/*; do
+    [[ -f "${device}/idVendor" && -f "${device}/idProduct" ]] || continue
+    [[ "$(cat "${device}/idVendor")" == "1d27" ]] || continue
+    [[ "$(cat "${device}/idProduct")" == "0601" ]] || continue
+    path="$(readlink -f -- "${device}" 2>/dev/null || true)"
+    if [[ "${path}" != "${expected_path}" ]]; then
+      usb_log "ERROR enumerated Xtion topology rejected expected=${expected_path} actual=${path}"
+      return "${XTION_TOPOLOGY_REJECTED}"
+    fi
+    if [[ -n "${found}" ]]; then
+      usb_log "ERROR multiple Xtion device entries rejected first=${found} second=${path}"
+      return "${XTION_TOPOLOGY_REJECTED}"
+    fi
+    found="${path}"
+  done
+  if [[ -z "${found}" ]]; then
+    return 1
+  fi
+  printf '%s\n' "${found}"
+}
+
+wait_for_xtion_device() {
+  local deadline
+  deadline=$((SECONDS + XTION_USB_ENUMERATION_TIMEOUT_SEC))
+  while true; do
+    if find_xtion_device >/dev/null; then
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      break
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+verify_exact_port_is_safe() {
+  local approved actual controller device name vendor product path expected_path
+  if [[ "${XTION_USB_PORT_DISABLE}" != "${XTION_LOCAL_USB_PORT_DISABLE}" ]]; then
+    usb_log "ERROR Xtion USB port topology rejected expected=${XTION_LOCAL_USB_PORT_DISABLE} actual=${XTION_USB_PORT_DISABLE}"
+    return "${XTION_TOPOLOGY_REJECTED}"
+  fi
+  if [[ ! -e "${XTION_USB_PORT_DISABLE}" || ! -w "${XTION_USB_PORT_DISABLE}" ]]; then
+    usb_log "ERROR permission denied for Xtion USB port disable control path=${XTION_USB_PORT_DISABLE}"
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  approved="$(readlink -f -- "${XTION_LOCAL_USB_PORT_DISABLE}" 2>/dev/null || true)"
+  actual="$(readlink -f -- "${XTION_USB_PORT_DISABLE}" 2>/dev/null || true)"
+  controller="$(readlink -f -- "${XTION_LOCAL_CONTROLLER_PATH}" 2>/dev/null || true)"
+  if [[ -z "${approved}" || "${actual}" != "${approved}" || -z "${controller}" || "${actual}" != "${controller}/"* ]]; then
+    usb_log "ERROR Xtion USB port canonical topology rejected controller=${controller} approved=${approved} actual=${actual}"
+    return "${XTION_TOPOLOGY_REJECTED}"
+  fi
+
+  expected_path="${XTION_LOCAL_CONTROLLER_PATH}/usb3/${XTION_LOCAL_USB_DEVICE}"
+  for device in \
+    "${XTION_USB_DEVICES_DIR}/${XTION_LOCAL_USB_DEVICE}" \
+    "${XTION_USB_DEVICES_DIR}/${XTION_LOCAL_USB_DEVICE}."*; do
+    [[ -f "${device}/idVendor" && -f "${device}/idProduct" ]] || continue
+    name="$(basename "${device}")"
+    vendor="$(cat "${device}/idVendor")"
+    product="$(cat "${device}/idProduct")"
+    path="$(readlink -f -- "${device}" 2>/dev/null || true)"
+    if [[ "${vendor}" == "1d27" && "${product}" == "0601" && "${path}" == "${expected_path}" ]]; then
+      continue
+    fi
+    usb_log "ERROR non-Xtion USB device occupies approved port entry=${name} vid=${vendor} pid=${product} path=${path}"
+    return "${XTION_PORT_OCCUPIED}"
+  done
+}
+
+reset_enumerated_xtion_device() {
+  local device="$1"
+  local authorized="${device}/authorized"
+  if [[ ! -e "${authorized}" || ! -w "${authorized}" ]]; then
+    usb_log "ERROR permission denied for Xtion authorized control path=${authorized}"
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  AUTHORIZED_CLEANUP_PATH="${authorized}"
+  usb_log "device=${device} action=authorized-0"
+  if ! printf '0\n' >"${authorized}"; then
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  recovery_delay "${XTION_USB_DISCONNECT_DELAY_SEC}"
+  usb_log "device=${device} action=authorized-1"
+  if ! printf '1\n' >"${authorized}"; then
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  AUTHORIZED_CLEANUP_PATH=""
+  if wait_for_xtion_device; then
+    clear_recovery_status || return 1
+    return 0
+  fi
+  classify_failed_safe_reset
+}
+
+cycle_exact_xtion_port() {
+  local verify_result=0
+  verify_exact_port_is_safe || verify_result=$?
+  if [[ "${verify_result}" -ne 0 ]]; then
+    return "${verify_result}"
+  fi
+  PORT_CLEANUP_PATH="${XTION_USB_PORT_DISABLE}"
+  usb_log "port=${XTION_USB_PORT_DISABLE} action=disable-1"
+  if ! printf '1\n' >"${XTION_USB_PORT_DISABLE}"; then
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  recovery_delay "${XTION_USB_DISCONNECT_DELAY_SEC}"
+  usb_log "port=${XTION_USB_PORT_DISABLE} action=disable-0"
+  if ! printf '0\n' >"${XTION_USB_PORT_DISABLE}"; then
+    return "${XTION_PERMISSION_DENIED}"
+  fi
+  PORT_CLEANUP_PATH=""
+  if wait_for_xtion_device; then
+    clear_recovery_status || return 1
+    usb_log "port=${XTION_USB_PORT_DISABLE} result=xtion-enumerated"
+    return 0
+  fi
+  classify_failed_safe_reset
+}
+
+prepare_xtion_usb() {
+  local device discovery_result=0
+  device="$(find_xtion_device)" || discovery_result=$?
+  if [[ "${discovery_result}" -eq 0 ]]; then
+    if [[ "${XTION_RESET_USB}" == "1" ]]; then
+      reset_enumerated_xtion_device "${device}"
+      return $?
+    fi
+    clear_recovery_status || return 1
+    return 0
+  fi
+  if [[ "${discovery_result}" -eq "${XTION_TOPOLOGY_REJECTED}" ]]; then
+    return "${XTION_TOPOLOGY_REJECTED}"
+  fi
+  if [[ "${XTION_RESET_USB}" != "1" ]]; then
+    usb_log "ERROR device=${XTION_LOCAL_USB_DEVICE} missing in process-only recovery stage; no USB control was changed"
+    return 2
+  fi
+  cycle_exact_xtion_port
+}
+
+capture_recovery_start_boundary || true
+
+if [[ "${XTION_USB_RECOVERY_ONLY}" == "1" ]]; then
+  recovery_result=0
+  prepare_xtion_usb || recovery_result=$?
+  exit "${recovery_result}"
+fi
 
 stop_pid() {
   local pid="$1"
@@ -43,33 +380,12 @@ while read -r pid args; do
 done < <(ps -eo pid=,args=)
 rm -f "${PID_FILE}"
 
-find_xtion_controller() {
-  local device path name
-  for device in /sys/bus/usb/devices/*; do
-    [[ -f "${device}/idVendor" && -f "${device}/idProduct" ]] || continue
-    [[ "$(cat "${device}/idVendor")" == "1d27" ]] || continue
-    [[ "$(cat "${device}/idProduct")" == "0601" ]] || continue
-    path="$(readlink -f "${device}")"
-    while [[ "${path}" != "/" ]]; do
-      name="$(basename "${path}")"
-      if [[ "${name}" == xhci-hcd.*.auto ]]; then
-        printf '%s\n' "${name}"
-        return 0
-      fi
-      path="$(dirname "${path}")"
-    done
-  done
-  return 1
-}
-
-if [[ "${XTION_RESET_USB}" == "1" ]]; then
-  controller="$(find_xtion_controller || true)"
-  if [[ -n "${controller}" ]]; then
-    printf '%s\n' "${controller}" | tee /sys/bus/platform/drivers/xhci-hcd/unbind >/dev/null
-    sleep 3
-    printf '%s\n' "${controller}" | tee /sys/bus/platform/drivers/xhci-hcd/bind >/dev/null
-    sleep 6
-  fi
+if prepare_xtion_usb; then
+  :
+else
+  recovery_result=$?
+  usb_log "ERROR Xtion USB preparation failed result=${recovery_result}; camera stream will not be started"
+  exit "${recovery_result}"
 fi
 
 rm -f "${LOG}"

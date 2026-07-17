@@ -18,7 +18,7 @@ Require-Text $gimbal 'rt_bool_t\s+hold_authorized;' `
     'Feedback initialization and permission to drive the servo must be separate states.'
 Require-Text $gimbal 'if\s*\(\s*!axis->target_valid\s*&&[\s\S]{0,240}axis->target_mdeg\s*=\s*angle_mdeg;[\s\S]{0,120}axis->target_valid\s*=\s*RT_TRUE;' `
     'The first successful angle query must adopt the physical pose without commanding movement.'
-Require-Text $gimbal 'axis->target_mdeg\s*=\s*target_mdeg;[\s\S]{0,100}axis->target_valid\s*=\s*RT_TRUE;' `
+Require-Text $gimbal 'axis->target_mdeg\s*=\s*(?:\(rt_int32_t\)\s*)?target_mdeg;[\s\S]{0,100}axis->target_valid\s*=\s*RT_TRUE;' `
     'An explicit motion command must mark its target valid before the forced feedback query.'
 Require-Text $gimbal 'axis->target_valid\s*=\s*RT_TRUE;[\s\S]{0,100}axis->hold_authorized\s*=\s*RT_TRUE;' `
     'Only an explicit motion command may authorize idle hold.'

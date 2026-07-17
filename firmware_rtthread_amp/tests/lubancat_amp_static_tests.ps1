@@ -1,10 +1,17 @@
 $ErrorActionPreference = 'Stop'
 
-$rtosRoot = $PSScriptRoot
-for ($i = 0; $i -lt 4; $i++) {
-    $rtosRoot = Split-Path -Parent $rtosRoot
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$sdkRoot = Resolve-RtpaSdkRoot -StartPath $PSScriptRoot -RequiredPath @(
+    'build.sh',
+    'kernel-6.1\Makefile',
+    'u-boot\Makefile',
+    'rtos\Kconfig'
+) -AllowMissing
+if ($null -eq $sdkRoot) {
+    Write-Host 'SKIP: LubanCat AMP integration test requires a complete Linux/RTOS SDK tree.'
+    return
 }
-$sdkRoot = Split-Path -Parent $rtosRoot
+$rtosRoot = Join-Path $sdkRoot 'rtos'
 $chipDir = Join-Path $sdkRoot 'device\rockchip\.chips\rk3588'
 $dtsDir = Join-Path $sdkRoot 'kernel-6.1\arch\arm64\boot\dts\rockchip'
 

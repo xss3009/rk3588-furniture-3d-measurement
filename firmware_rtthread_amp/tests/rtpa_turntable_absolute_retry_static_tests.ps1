@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content -LiteralPath $stepperPath -Raw
 
 function Get-FunctionSlice(
@@ -29,8 +30,8 @@ $retry = Get-FunctionSlice `
     'static void rtpa_stepper_finish_move_locked' `
     'generic absolute retry function'
 
-if ($retry -match 'motor_id\s*!=\s*RTPA_STEPPER_MOTOR_(LINEAR|TURNTABLE)') {
-    throw 'The absolute retry helper must not reject either controlled CAN axis.'
+if ($retry -notmatch 'motor_id\s*!=\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]{0,260}return\s+RT_FALSE') {
+    throw 'The absolute retry helper must accept only the turntable axis.'
 }
 if ($retry -notmatch '!motor->move_dispatch_absolute') {
     throw 'The retry helper must reject commands that were not dispatched as absolute.'
@@ -44,7 +45,7 @@ if ($retry -notmatch 'rt_int64_t\s+retry_counts') {
 if ($retry -notmatch 'retry_counts\s*=\s*motor->move_dispatch_counts') {
     throw 'Every retry must start from the original stored absolute target.'
 }
-if ($retry -notmatch 'motor_id\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]*motor->move_resend_count\s*==\s*1U[\s\S]*retry_counts\s*\+=\s*1LL[\s\S]*motor->move_resend_count\s*==\s*2U[\s\S]*retry_counts\s*-=\s*1LL[\s\S]*retry_counts\s*\+=\s*2LL') {
+if ($retry -notmatch 'motor->move_resend_count\s*==\s*1U[\s\S]*retry_counts\s*\+=\s*1LL[\s\S]*motor->move_resend_count\s*==\s*2U[\s\S]*retry_counts\s*-=\s*1LL[\s\S]*retry_counts\s*\+=\s*2LL') {
     throw 'Turntable retries must dither silent F5 targets by +1, -1, then +2 counts.'
 }
 if ($retry -notmatch 'rtpa_mks_servo_can_move_start\(&motor->cfg,\s*RT_TRUE,\s*retry_counts') {
@@ -53,11 +54,11 @@ if ($retry -notmatch 'rtpa_mks_servo_can_move_start\(&motor->cfg,\s*RT_TRUE,\s*r
 if ($retry -match 'motor->target_position_counts\s*=') {
     throw 'Retry dithering must not change the original completion target.'
 }
-if ($retry -notmatch 'motor_id\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]*turntable_blind_wait_ms[\s\S]*turntable_blind_move\s*=\s*RT_TRUE') {
+if ($retry -notmatch 'turntable_blind_wait_ms[\s\S]*turntable_blind_move\s*=\s*RT_TRUE') {
     throw 'A turntable retry must re-arm the protected turntable completion window.'
 }
-if ($retry -notmatch 'motor_id\s*==\s*RTPA_STEPPER_MOTOR_LINEAR[\s\S]*linear_blind_wait_ms[\s\S]*linear_blind_move\s*=\s*RT_TRUE') {
-    throw 'The existing protected linear retry window must remain intact.'
+if ($retry -match 'RTPA_STEPPER_MOTOR_LINEAR|linear_blind_wait_ms|linear_blind_move') {
+    throw 'Turntable retry must contain no protected linear redispatch window.'
 }
 
 $progress = Get-FunctionSlice `

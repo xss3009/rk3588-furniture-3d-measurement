@@ -93,6 +93,7 @@ Assert-Contains $apiHeader 'rtpa_motor_move_rel_linear_um' 'C API must provide r
 Assert-Contains $apiHeader 'rtpa_motor_move_abs_linear_um' 'C API must provide absolute linear moves in micrometers.'
 Assert-Contains $apiHeader 'rtpa_motor_move_rel_counts' 'C API must keep a raw-count escape hatch.'
 Assert-Contains $apiHeader 'rtpa_motor_home' 'C API must provide homing.'
+Assert-Contains $api 'int\s+rtpa_motor_home\([\s\S]{0,900}send_cmd\(ctx,\s*&req\)[\s\S]{0,300}wait_stepper_motion_complete\(ctx,\s*motor,\s*req\.timeout_ms\)' 'Synchronous HOME must wait for physical completion after the command ACK.'
 Assert-Contains $apiHeader 'rtpa_motor_set_zero' 'C API must provide set-zero.'
 Assert-Contains $apiHeader 'rtpa_motor_read_pos' 'C API must provide read-position.'
 Assert-Contains $apiHeader 'rtpa_motor_clear_error_axis' 'C API must provide per-axis clear-error.'

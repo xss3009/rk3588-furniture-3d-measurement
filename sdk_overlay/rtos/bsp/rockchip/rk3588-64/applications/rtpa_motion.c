@@ -43,6 +43,10 @@ struct rtpa_motion_pose
     rt_uint32_t moving_flags;
     rt_uint32_t fault_flags;
     rt_bool_t height_homing;
+    rt_bool_t turntable_position_valid;
+    rt_uint32_t turntable_position_source;
+    rt_tick_t turntable_position_sample_tick;
+    rt_uint32_t turntable_position_generation;
 };
 
 static const rt_int32_t g_rtpa_motion_scan4_angles_mdeg[4] =
@@ -69,6 +73,8 @@ static rt_bool_t g_rtpa_motion_abort_requested;
 static rt_tick_t g_rtpa_motion_started_tick;
 static rt_tick_t g_rtpa_motion_deadline_tick;
 static rt_tick_t g_rtpa_motion_stable_since_tick;
+static rt_tick_t g_rtpa_motion_turntable_command_tick;
+static rt_uint32_t g_rtpa_motion_turntable_position_generation;
 static rt_thread_t g_rtpa_motion_internal_thread;
 static rt_uint32_t g_rtpa_motion_internal_depth;
 
@@ -80,6 +86,41 @@ static rt_bool_t rtpa_motion_tick_reached(rt_tick_t now, rt_tick_t target)
 static rt_int32_t rtpa_motion_abs32(rt_int32_t value)
 {
     return (value < 0) ? -value : value;
+}
+
+static void rtpa_motion_arm_turntable_evidence(void)
+{
+    struct rtpa_stepper_position_evidence evidence;
+
+    rt_memset(&evidence, 0, sizeof(evidence));
+    if (rtpa_stepper_get_position_evidence(
+            RTPA_STEPPER_MOTOR_TURNTABLE,
+            &evidence) == RT_EOK)
+    {
+        g_rtpa_motion_turntable_position_generation = evidence.generation;
+    }
+    else
+    {
+        g_rtpa_motion_turntable_position_generation = 0U;
+    }
+    g_rtpa_motion_turntable_command_tick = rt_tick_get();
+}
+
+static rt_bool_t rtpa_motion_turntable_evidence_fresh(
+    const struct rtpa_motion_pose *pose)
+{
+    if ((pose == RT_NULL) || !pose->turntable_position_valid ||
+        (pose->turntable_position_source !=
+         RTPA_STEPPER_POSITION_SOURCE_HARDWARE_0X31) ||
+        (pose->turntable_position_generation ==
+         g_rtpa_motion_turntable_position_generation))
+    {
+        return RT_FALSE;
+    }
+
+    return rtpa_motion_tick_reached(
+        pose->turntable_position_sample_tick,
+        g_rtpa_motion_turntable_command_tick);
 }
 
 static rt_tick_t rtpa_motion_ms_from_now(rt_uint32_t ms)
@@ -203,13 +244,29 @@ static void rtpa_motion_read_pose(struct rtpa_motion_pose *pose)
     const struct rtpa_stepper_motor_status *height;
     const struct rtpa_gimbal_axis_status *pan;
     const struct rtpa_gimbal_axis_status *tilt;
+    struct rtpa_stepper_position_evidence turntable_evidence;
 
     rt_memset(pose, 0, sizeof(*pose));
+    rt_memset(&turntable_evidence, 0, sizeof(turntable_evidence));
     if ((stepper != RT_NULL) && (stepper->magic == RTPA_STEPPER_MAGIC))
     {
         turntable = &stepper->motors[RTPA_STEPPER_MOTOR_TURNTABLE];
         height = &stepper->motors[RTPA_STEPPER_MOTOR_LINEAR];
-        pose->turntable_mdeg = turntable->actual_mdeg;
+        if (rtpa_stepper_get_position_evidence(
+                RTPA_STEPPER_MOTOR_TURNTABLE,
+                &turntable_evidence) == RT_EOK)
+        {
+            pose->turntable_position_valid = turntable_evidence.valid;
+            pose->turntable_position_source = turntable_evidence.source;
+            pose->turntable_position_sample_tick = turntable_evidence.sample_tick;
+            pose->turntable_position_generation = turntable_evidence.generation;
+            pose->turntable_mdeg = rtpa_mks_turntable_counts_to_mdeg(
+                turntable_evidence.position_counts);
+        }
+        else
+        {
+            pose->turntable_mdeg = turntable->actual_mdeg;
+        }
         pose->height_um = height->actual_linear_um;
         pose->target_turntable_mdeg =
             rtpa_mks_turntable_counts_to_mdeg(turntable->target_position_counts);
@@ -406,6 +463,8 @@ static void rtpa_motion_start_scan4(rt_uint32_t capture_timeout_ms)
     g_rtpa_motion_started_tick = rt_tick_get();
     g_rtpa_motion_deadline_tick = 0;
     g_rtpa_motion_stable_since_tick = 0;
+    g_rtpa_motion_turntable_command_tick = 0;
+    g_rtpa_motion_turntable_position_generation = 0U;
     g_rtpa_motion_internal_thread = RT_NULL;
     g_rtpa_motion_internal_depth = 0U;
 }
@@ -489,6 +548,7 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
     switch (g_rtpa_motion_task_state)
     {
     case RTPA_LINKAGE_STATE_PRECHECK:
+        rtpa_motion_arm_turntable_evidence();
         result = rtpa_motion_set_turntable_zero();
         if (result != RTPA_STEPPER_RESULT_OK)
         {
@@ -509,10 +569,10 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
             g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_WAIT_STABLE;
             break;
         }
+        rtpa_motion_arm_turntable_evidence();
         result = rtpa_motion_move_turntable_abs(
             g_rtpa_motion_scan4_angles_mdeg[g_rtpa_motion_capture_index]);
-        if ((result != RTPA_STEPPER_RESULT_OK) &&
-            (result != RTPA_STEPPER_RESULT_BUSY))
+        if (result != RTPA_STEPPER_RESULT_OK)
         {
             rtpa_motion_fault(RTPA_LINKAGE_RESULT_HW_ERROR);
             return;
@@ -534,6 +594,7 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
                                     RTPA_LINKAGE_MOVING_HEIGHT |
                                     RTPA_LINKAGE_MOVING_PAN |
                                     RTPA_LINKAGE_MOVING_TILT)) == 0U) &&
+            rtpa_motion_turntable_evidence_fresh(pose) &&
             rtpa_motion_pose_within_target(
                 pose, rtpa_motion_target_turntable_mdeg(pose)))
         {
@@ -546,6 +607,7 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
                     rt_tick_from_millisecond((rt_int32_t)RTPA_MOTION_STABLE_SETTLE_MS)))
             {
                 g_rtpa_motion_task_state = RTPA_LINKAGE_STATE_CAPTURE_READY;
+                break;
             }
         }
         else
@@ -561,6 +623,7 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
     case RTPA_LINKAGE_STATE_CAPTURE_READY:
         if ((pose->moving_flags != 0U) ||
             (pose->fault_flags != 0U) ||
+            !rtpa_motion_turntable_evidence_fresh(pose) ||
             !rtpa_motion_pose_within_target(
                 pose, rtpa_motion_target_turntable_mdeg(pose)))
         {
@@ -634,6 +697,7 @@ static void rtpa_motion_publish(struct rtpa_linkage_block *block,
         flags |= RTPA_LINKAGE_FLAG_BUSY;
     }
     if ((g_rtpa_motion_task_state == RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE) &&
+        rtpa_motion_turntable_evidence_fresh(pose) &&
         (g_rtpa_motion_capture_ready_seq != g_rtpa_motion_capture_done_seq))
     {
         flags |= RTPA_LINKAGE_FLAG_CAPTURE_READY;
@@ -678,6 +742,7 @@ static void rtpa_motion_publish(struct rtpa_linkage_block *block,
     status->fault_flags = pose->fault_flags;
     status->stable_flags =
         ((pose->moving_flags == 0U) &&
+         rtpa_motion_turntable_evidence_fresh(pose) &&
          rtpa_motion_pose_within_target(pose, target_turntable_mdeg)) ? 1U : 0U;
     status->abort_requested = g_rtpa_motion_abort_requested ? 1U : 0U;
     rtpa_shm_barrier();
@@ -704,6 +769,8 @@ int rtpa_motion_init(void)
     g_rtpa_motion_started_tick = 0;
     g_rtpa_motion_deadline_tick = 0;
     g_rtpa_motion_stable_since_tick = 0;
+    g_rtpa_motion_turntable_command_tick = 0;
+    g_rtpa_motion_turntable_position_generation = 0U;
 
     if ((block != RT_NULL) && (block->magic == RTPA_LINKAGE_MAGIC))
     {

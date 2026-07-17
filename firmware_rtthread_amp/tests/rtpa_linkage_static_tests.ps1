@@ -1,10 +1,11 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$motionPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_motion.c'
-$motionHeaderPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_motion.h'
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
-$gimbalPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_gimbal.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$motionPath = Join-Path $bspDir 'applications\rtpa_motion.c'
+$motionHeaderPath = Join-Path $bspDir 'applications\rtpa_motion.h'
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
+$gimbalPath = Join-Path $bspDir 'applications\rtpa_gimbal.c'
 $motion = Get-Content $motionPath -Raw
 $motionHeader = Get-Content $motionHeaderPath -Raw
 $stepper = Get-Content $stepperPath -Raw
@@ -22,6 +23,28 @@ function Reject-Text($Text, $Pattern, $Message) {
     }
 }
 
+function Get-WaitStableBoundaryOutcome(
+    [bool]$CaptureReady,
+    [int64]$Now,
+    [int64]$Deadline
+) {
+    if ($CaptureReady) {
+        return 'CAPTURE_READY'
+    }
+    if (($Deadline -ne 0) -and ($Now -ge $Deadline)) {
+        return 'TIMEOUT'
+    }
+    return 'WAIT_STABLE'
+}
+
+$boundaryTick = 1000
+if ((Get-WaitStableBoundaryOutcome -CaptureReady $true -Now $boundaryTick -Deadline $boundaryTick) -ne 'CAPTURE_READY') {
+    throw 'WAIT_STABLE must prefer capture_ready when stability and deadline are reached on the same tick.'
+}
+if ((Get-WaitStableBoundaryOutcome -CaptureReady $false -Now $boundaryTick -Deadline $boundaryTick) -ne 'TIMEOUT') {
+    throw 'WAIT_STABLE must still time out at now == deadline when capture_ready is not reached.'
+}
+
 Require-Text $motion 'RTPA_LINKAGE_CMD_CAPTURE_DONE[\s\S]*g_rtpa_motion_task_state\s*!=\s*RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE[\s\S]*RTPA_LINKAGE_RESULT_BAD_PARAM' `
     'CAPTURE_DONE must only be accepted while scan4 is waiting for the current capture.'
 Require-Text $motion 'RTPA_LINKAGE_CMD_CAPTURE_DONE[\s\S]*cmd->capture_done_seq\s*!=\s*g_rtpa_motion_capture_ready_seq[\s\S]*RTPA_LINKAGE_RESULT_BAD_PARAM' `
@@ -34,6 +57,10 @@ Require-Text $motion 'RTPA_LINKAGE_SAFETY_AXIS_FAULT[\s\S]*rtpa_motion_fault\(RT
     'Linkage safety axis faults must enter FAULT instead of staying forever in SAFETY_CORRECT.'
 Require-Text $motion 'RTPA_LINKAGE_STATE_CAPTURE_READY:[\s\S]*pose->moving_flags[\s\S]*pose->fault_flags[\s\S]*rtpa_motion_pose_within_target[\s\S]*g_rtpa_motion_task_state\s*=\s*RTPA_LINKAGE_STATE_WAIT_STABLE[\s\S]*g_rtpa_motion_capture_ready_seq\+\+' `
     'CAPTURE_READY must re-check motion/fault/tolerance and fall back to WAIT_STABLE before publishing capture_ready_seq.'
+Require-Text $motion 'static\s+rt_bool_t\s+rtpa_motion_tick_reached[\s\S]{0,200}\(now\s*-\s*target\)\s*>=\s*0' `
+    'The linkage deadline helper must treat now == deadline as reached.'
+Require-Text $motion 'RTPA_LINKAGE_STATE_WAIT_STABLE:[\s\S]{0,1800}g_rtpa_motion_task_state\s*=\s*RTPA_LINKAGE_STATE_CAPTURE_READY;\s*break;\s*\}[\s\S]{0,500}g_rtpa_motion_deadline_tick[\s\S]{0,300}rtpa_motion_fault\(RTPA_LINKAGE_RESULT_TIMEOUT\)' `
+    'WAIT_STABLE capture_ready success must exit before the same-tick deadline timeout check.'
 Require-Text $motion 'static\s+void\s+rtpa_motion_fault\([\s\S]{0,300}rtpa_motion_stop_all\(\)[\s\S]{0,300}RTPA_LINKAGE_STATE_FAULT' `
     'Every linkage FAULT transition must stop all stepper and gimbal axes before publishing FAULT.'
 Require-Text $motion 'void\s+rtpa_motion_poll\(void\)[\s\S]*rtpa_fsus_servo_estop_active\(\)[\s\S]{0,500}rtpa_motion_stop_all\(\)' `

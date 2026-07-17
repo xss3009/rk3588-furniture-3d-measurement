@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import copy
+from contextlib import redirect_stdout
 import errno
+import hashlib
+from io import StringIO
 import json
 import os
 import sys
@@ -10,6 +14,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
+
+import numpy as np
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +30,49 @@ except ModuleNotFoundError:
     if str(DASHBOARD_ROOT) not in sys.path:
         sys.path.insert(0, str(DASHBOARD_ROOT))
     import dashboard_server
+
+import measure_aabb
+
+
+def ready_measurement_payload(
+    size_xyz: tuple[float, float, float] = (120.0, 45.0, 80.0),
+    *,
+    warp_mm: float | None = None,
+) -> dict[str, object]:
+    size = list(size_xyz)
+    warp_available = warp_mm is not None
+    return {
+        "schema_version": 1,
+        "method": "percentile-aabb",
+        "units": "mm",
+        "coordinate_frame": "turntable_upright_xyz_mm",
+        "axis_mapping": {"length": "X", "width": "Z", "height": "Y"},
+        "state": "ready",
+        "measurement_available": True,
+        "size_ready": True,
+        "points_raw": 1000,
+        "points_voxel": 800,
+        "points_filtered": 600,
+        "aabb_min_mm": [0.0, 0.0, 0.0],
+        "aabb_max_mm": size,
+        "size_mm": size,
+        "size_mm_xyz": size,
+        "length_mm": size[0],
+        "width_mm": size[2],
+        "height_mm": size[1],
+        "flatness_mm": warp_mm,
+        "warp_mm": warp_mm,
+        "flatness_available": warp_available,
+        "warp_available": warp_available,
+        "warpage": {
+            "available": warp_available,
+            "warp_mm": warp_mm,
+            "flatness_mm": warp_mm,
+            "points_used": 400 if warp_available else 0,
+            "method": "robust-top-plane-p95-p05",
+            "reason": "" if warp_available else "insufficient_top_surface_points",
+        },
+    }
 
 
 class FakeMotionBackend:
@@ -54,6 +103,9 @@ class FakeMotionBackend:
     def apply_control(self, control: dict[str, object]) -> dict[str, object]:
         self.applied.append(control)
         return {"ok": True, "backend": self.name, "control": control}
+
+    def linkage_status(self) -> dict[str, object]:
+        return {"available": True, "busy": False, "task_state": "idle"}
 
     def move_height_relative(self, delta_mm: float) -> dict[str, object]:
         self.height_relative_moves.append(delta_mm)
@@ -114,7 +166,6 @@ class MotionBusyGuardTests(unittest.TestCase):
             self.assertNotIn("errors", result)
         finally:
             dashboard_server.motion_backend = old_backend
-
 
 class StepperUnavailableGuardTests(unittest.TestCase):
     def test_turntable_relative_refuses_uninitialized_axis_without_dispatch(self) -> None:
@@ -180,6 +231,30 @@ class FakeBusyLinkageMotionBackend(FakeMotionBackend):
 
 
 class DashboardServerMotionTest(unittest.TestCase):
+    def test_dashboard_startup_prewarms_motion_backend_before_http_listen(self) -> None:
+        class WarmBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snapshot_calls = 0
+
+            def snapshot(self) -> dict[str, object]:
+                self.snapshot_calls += 1
+                return super().snapshot()
+
+        backend = WarmBackend()
+        dashboard_server.motion_backend = backend
+
+        result = dashboard_server.warm_motion_backend_for_requests()
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(backend.snapshot_calls, 1)
+        source = (DASHBOARD_ROOT / "dashboard_server.py").read_text(encoding="utf-8")
+        main_source = source.split("def main() -> int:", 1)[1]
+        self.assertLess(
+            main_source.index("warm_motion_backend_for_requests()"),
+            main_source.index("ThreadingHTTPServer("),
+        )
+
     def setUp(self) -> None:
         self._old_backend = dashboard_server.motion_backend
         self._old_capture_service = dashboard_server.capture_service
@@ -193,7 +268,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self._old_event_log = list(dashboard_server.event_log)
         dashboard_server.stop_camera_stream_for_capture = lambda: None
         dashboard_server.set_camera_stream_paused_for_capture = lambda paused: None
-        dashboard_server.restart_camera_stream = lambda reason, hints=None: None
+        dashboard_server.restart_camera_stream = lambda reason, hints=None: {"ok": True, "message": "restarted"}
 
         class OnlineCameraMonitor:
             def poll(self) -> dict[str, object]:
@@ -255,9 +330,77 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(status["motion"]["height"]["actual"], 215.0)
         self.assertEqual(status["motion"]["pan"]["actual"], 45.0)
         self.assertEqual(status["motion"]["tilt"]["actual"], -15.0)
+        self.assertEqual(status["motion_limits"]["pan"], {"min": -78.0, "max": 78.0, "unit": "deg"})
+        self.assertEqual(status["motion_limits"]["tilt"], {"min": -53.0, "max": 83.0, "unit": "deg"})
+        self.assertIn("background_action", status)
         self.assertEqual(status["vision"]["media"]["rgb"]["url"], "/api/vision/rgb")
         self.assertEqual(status["vision"]["media"]["depth"]["url"], "/api/vision/depth")
         self.assertEqual(status["vision"]["depth_mode"], "深度画面 (Depth) 640 × 480@30fps")
+
+    def test_read_status_uses_background_camera_snapshot_without_polling(self) -> None:
+        class SnapshotOnlyCameraMonitor:
+            def __init__(self) -> None:
+                self.snapshot_calls = 0
+
+            def snapshot(self) -> dict[str, object]:
+                self.snapshot_calls += 1
+                return {
+                    "state": "online",
+                    "online": True,
+                    "rgb_live": True,
+                    "depth_live": True,
+                    "reason": "RGB/Depth frame counters active",
+                    "rgb": {"frame_count": 20, "live": True},
+                    "depth": {"frame_count": 30, "live": True},
+                    "raw": {"frame_count": 20, "depth_frame_count": 30},
+                }
+
+            @staticmethod
+            def poll() -> dict[str, object]:
+                raise AssertionError("API status must not drive the camera monitor")
+
+        monitor = SnapshotOnlyCameraMonitor()
+        dashboard_server.camera_monitor = monitor
+        dashboard_server.motion_backend = FakeMotionBackend()
+        dashboard_server.measurement_cache.get = lambda force=False: {}
+        dashboard_server.read_rtthread_runtime = lambda: {"available": True, "heartbeat": 1}
+
+        status = dashboard_server.read_status()
+
+        self.assertEqual(monitor.snapshot_calls, 1)
+        self.assertEqual(status["vision"]["camera_status"]["rgb"]["frame_count"], 20)
+        self.assertEqual(status["vision"]["camera_status"]["depth"]["frame_count"], 30)
+
+    def test_read_status_exposes_dmesg_window_block_in_camera_ui_text(self) -> None:
+        class DmesgBlockedCameraMonitor:
+            @staticmethod
+            def snapshot() -> dict[str, object]:
+                return {
+                    "state": "dmesg_window_unavailable",
+                    "online": False,
+                    "rgb_live": False,
+                    "depth_live": False,
+                    "reason": dashboard_server.DMESG_WINDOW_UNAVAILABLE_REASON,
+                    "raw": {},
+                    "recovery": {
+                        "blocked": True,
+                        "blocked_code": dashboard_server.DMESG_WINDOW_UNAVAILABLE,
+                    },
+                }
+
+        dashboard_server.camera_monitor = DmesgBlockedCameraMonitor()
+        dashboard_server.motion_backend = FakeMotionBackend()
+        dashboard_server.measurement_cache.get = lambda force=False: {}
+        dashboard_server.read_rtthread_runtime = lambda: {"available": True, "heartbeat": 1}
+
+        status = dashboard_server.read_status()
+
+        self.assertEqual(
+            status["vision"]["camera_status"]["recovery"]["blocked_code"],
+            dashboard_server.DMESG_WINDOW_UNAVAILABLE,
+        )
+        self.assertIn("无法建立 dmesg 判定窗口", status["vision"]["rgb_mode"])
+        self.assertIn("不能可靠判断 USB 恢复", status["vision"]["rgb_mode"])
 
     def test_read_status_preserves_motion_backend_safety_snapshot(self) -> None:
         class SafetyBackend(FakeMotionBackend):
@@ -282,15 +425,32 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(status["safety"]["available"])
         self.assertEqual(status["safety"]["source"], "rtpa-gimbal-axis-flags")
 
-    def test_repo_production_entry_imports_four_angle_capture_service(self) -> None:
+    def test_production_entry_prefers_deployed_four_angle_capture_service(self) -> None:
         self.assertIn(str(REPO_ROOT / "linux_vision_capture"), sys.path)
         if dashboard_server.FourAngleCaptureService is None:
             self.assertIn("No module named 'numpy'", dashboard_server._capture_service_import_error)
         else:
             self.assertEqual(
                 dashboard_server.FourAngleCaptureService.__module__,
-                "linux_vision_capture.capture_session",
+                "capture_session",
             )
+
+    def test_measure_script_falls_back_to_repository_copy(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            deployed = root / "deployment" / "measure_aabb.py"
+            repository = root / "repository" / "measure_aabb.py"
+            repository.parent.mkdir(parents=True)
+            repository.write_text("# repository measurement script\n", encoding="utf-8")
+
+            selected = dashboard_server.resolve_measure_script(deployed, repository)
+
+        self.assertEqual(selected, repository)
+
+    def test_repository_includes_measure_aabb_script(self) -> None:
+        script = REPO_ROOT / "linux_vision_capture" / "measure_aabb.py"
+
+        self.assertTrue(script.is_file())
 
     def test_production_backend_initialization_failure_is_fail_closed(self) -> None:
         with mock.patch.dict(os.environ, {"RTPA_DASHBOARD_MOCK": ""}, clear=False):
@@ -314,28 +474,204 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertIsInstance(backend, dashboard_server.MockMotionBackend)
 
-    def test_aabb_measurement_does_not_fabricate_flatness_or_warp(self) -> None:
+    def test_measure_aabb_main_json_flows_through_parser_and_measurement_cache(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             ply = root / "merged.ply"
             script = root / "measure_aabb.py"
             ply.write_text("ply\n", encoding="utf-8")
             script.write_text("# test\n", encoding="utf-8")
-            cache = dashboard_server.MeasurementCache()
-            cache.ply = ply
-            output = "percentile_aabb_size_mm_xyz: [100.0, 50.0, 25.0]\npoints_raw: 1000"
+            points = np.array([[0.0, 0.0, 0.0], [100.0, 50.0, 25.0]])
+            filter_evidence = {"points_raw": 3, "points_voxel": 2, "points_filtered": 2}
+            stdout = StringIO()
+            with mock.patch.object(
+                measure_aabb,
+                "load_filtered_points",
+                return_value=(points, filter_evidence),
+            ), redirect_stdout(stdout):
+                exit_code = measure_aabb.main([str(ply), "--percentile", "1"])
 
-            with mock.patch.object(dashboard_server, "MEASURE_SCRIPT", script):
+            output = stdout.getvalue()
+            parsed = dashboard_server.parse_measure_output(output)
+            cache = dashboard_server.MeasurementCache(ply=ply)
+
+            with mock.patch.object(dashboard_server, "MEASURE_SCRIPT", script), mock.patch.object(
+                dashboard_server, "RESULTS_DIR", root / "sessions"
+            ):
                 with mock.patch.object(dashboard_server, "run_command", return_value=output):
                     result = cache.get(force=True)
 
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(parsed["source_format"], "json")
+        self.assertTrue(parsed["measurement_available"])
+        self.assertTrue(parsed["size_ready"])
         self.assertEqual(result["size_mm"], [100.0, 50.0, 25.0])
+        self.assertEqual(result["length_mm"], 100.0)
+        self.assertEqual(result["width_mm"], 25.0)
+        self.assertEqual(result["height_mm"], 50.0)
         self.assertTrue(result["size_ready"])
         self.assertIsNone(result["flatness_mm"])
         self.assertIsNone(result["warp_mm"])
         self.assertFalse(result["flatness_available"])
         self.assertFalse(result["warp_available"])
-        self.assertFalse(result["ready"])
+        self.assertTrue(result["ready"])
+
+    def test_measurement_cache_returns_none_for_unavailable_size(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            cache = dashboard_server.MeasurementCache(ply=Path(temp_dir) / "missing.ply")
+
+            empty = cache.empty()
+            refreshed = cache.get(force=True)
+
+        self.assertIsNone(empty["size_mm"])
+        self.assertFalse(empty["size_ready"])
+        self.assertFalse(empty["ready"])
+        self.assertIsNone(refreshed["size_mm"])
+        self.assertFalse(refreshed["size_ready"])
+        self.assertFalse(refreshed["ready"])
+
+    def test_measurement_parser_marks_legacy_text_unavailable(self) -> None:
+        parsed = dashboard_server.parse_measure_output(
+            "percentile_aabb_size_mm_xyz: [100.0, 50.0, 25.0]\npoints_raw: 1000"
+        )
+
+        self.assertEqual(parsed["source_format"], "legacy-text")
+        self.assertEqual(parsed["state"], "unavailable")
+        self.assertFalse(parsed["measurement_available"])
+        self.assertFalse(parsed["size_ready"])
+        self.assertIsNone(parsed["size_mm"])
+        self.assertIn("legacy", parsed["unavailable_reason"])
+
+    def test_measurement_parser_rejects_schema_availability_frame_axis_units_and_dimensions(self) -> None:
+        invalid_payloads = (
+            ({**ready_measurement_payload(), "schema_version": 2}, "schema_version"),
+            ({**ready_measurement_payload(), "measurement_available": False}, "availability"),
+            ({**ready_measurement_payload(), "coordinate_frame": "camera_xyz_mm"}, "coordinate_frame"),
+            (
+                {
+                    **ready_measurement_payload(),
+                    "axis_mapping": {"length": "X", "width": "Y", "height": "Z"},
+                },
+                "axis_mapping",
+            ),
+            ({**ready_measurement_payload(), "units": "cm"}, "units"),
+            ({**ready_measurement_payload(), "size_mm": [120.0, 0.0, 80.0]}, "dimensions"),
+            ({**ready_measurement_payload(), "size_mm_xyz": [120.0, 46.0, 80.0]}, "dimensions"),
+        )
+
+        for payload, reason_fragment in invalid_payloads:
+            with self.subTest(reason=reason_fragment):
+                parsed = dashboard_server.parse_measure_output(json.dumps(payload))
+                self.assertFalse(parsed["measurement_available"])
+                self.assertFalse(parsed["size_ready"])
+                self.assertIsNone(parsed["size_mm"])
+                self.assertIn(reason_fragment, parsed["unavailable_reason"])
+
+    def test_measurement_cache_keeps_ply_but_rejects_failed_invalid_or_conflicting_output(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            ply = root / "merged.ply"
+            script = root / "measure_aabb.py"
+            ply.write_text("ply\n", encoding="utf-8")
+            script.write_text("# test\n", encoding="utf-8")
+            conflicting = ready_measurement_payload()
+            conflicting["axis_mapping"] = {"length": "X", "width": "Y", "height": "Z"}
+            outputs = (
+                ("", "empty"),
+                ("{not valid json", "invalid_json"),
+                (json.dumps(conflicting), "axis_mapping"),
+            )
+
+            for output, reason_fragment in outputs:
+                with self.subTest(reason=reason_fragment), mock.patch.object(
+                    dashboard_server, "MEASURE_SCRIPT", script
+                ), mock.patch.object(dashboard_server, "RESULTS_DIR", root / "sessions"), mock.patch.object(
+                    dashboard_server, "run_command", return_value=output
+                ):
+                    result = dashboard_server.MeasurementCache(ply=ply).get(force=True)
+                    self.assertTrue(result["exists"])
+                    self.assertIsNone(result["size_mm"])
+                    self.assertIsNone(result["length_mm"])
+                    self.assertIsNone(result["width_mm"])
+                    self.assertIsNone(result["height_mm"])
+                    self.assertFalse(result["size_ready"])
+                    self.assertIsNone(result["warp_mm"])
+                    self.assertFalse(result["ready"])
+                    self.assertIn(reason_fragment, result["measurement_reason"])
+
+    def test_measurement_cache_prefers_latest_structured_session_measurement(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            results_dir = root / "sessions"
+            session_dir = results_dir / "latest"
+            session_dir.mkdir(parents=True)
+            ply = session_dir / "merged_turntable.ply"
+            ply.write_text("ply\n", encoding="utf-8")
+            (session_dir / "session.json").write_text(
+                json.dumps(
+                    {
+                        "session_id": "latest",
+                        "merged_ply": str(ply),
+                        "measurement": {
+                            **ready_measurement_payload(warp_mm=1.75),
+                            "points_filtered": 321,
+                            "filter_mode": "geometry_roi",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache = dashboard_server.MeasurementCache(ply=root / "global.ply")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir), mock.patch.object(
+                dashboard_server, "run_command"
+            ) as run:
+                result = cache.get(force=True)
+
+        run.assert_not_called()
+        self.assertEqual(result["size_mm"], [120.0, 45.0, 80.0])
+        self.assertEqual(result["length_mm"], 120.0)
+        self.assertEqual(result["width_mm"], 80.0)
+        self.assertEqual(result["height_mm"], 45.0)
+        self.assertEqual(result["warp_mm"], 1.75)
+        self.assertEqual(result["points_filtered"], 321)
+        self.assertEqual(result["crop_rule"], "geometry_roi")
+        self.assertTrue(result["ready"])
+
+    def test_measurement_cache_refreshes_after_ttl_and_replaces_stale_ready_on_failure(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            ply = root / "global.ply"
+            script = root / "measure_aabb.py"
+            results_dir = root / "sessions"
+            ply.write_text("ply\n", encoding="utf-8")
+            script.write_text("# test\n", encoding="utf-8")
+            cache = dashboard_server.MeasurementCache(ply=ply, ttl_ms=10)
+
+            with mock.patch.object(dashboard_server, "MEASURE_SCRIPT", script), mock.patch.object(
+                dashboard_server, "RESULTS_DIR", results_dir
+            ), mock.patch.object(
+                dashboard_server,
+                "run_command",
+                side_effect=(json.dumps(ready_measurement_payload()), ""),
+            ) as run, mock.patch.object(
+                dashboard_server,
+                "monotonic_ms",
+                side_effect=(1000, 1005, 1011),
+            ):
+                ready = cache.get(force=True)
+                within_ttl = cache.get()
+                expired = cache.get()
+
+        self.assertIs(within_ttl, ready)
+        self.assertTrue(ready["ready"])
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(expired["exists"])
+        self.assertEqual(expired["source"], str(ply))
+        self.assertFalse(expired["measurement_available"])
+        self.assertFalse(expired["ready"])
+        self.assertIsNone(expired["size_mm"])
+        self.assertIn("empty", expired["measurement_reason"])
 
     def test_read_rtthread_runtime_uses_isolated_probe(self) -> None:
         completed = mock.Mock(
@@ -637,8 +973,20 @@ class DashboardServerMotionTest(unittest.TestCase):
             True,
             position_tolerance=0.1,
         )
-        self.assertFalse(fault_snapshot["fault"])
+        self.assertTrue(fault_snapshot["fault"])
         self.assertTrue(fault_snapshot["fault_latched"])
+
+        busy_snapshot = dashboard_server.axis_snapshot(
+            274.87,
+            274.87,
+            "mm",
+            True,
+            True,
+            False,
+            last_result=1,
+            last_error=1,
+        )
+        self.assertFalse(busy_snapshot["fault"])
 
     def test_motion_position_tolerances_match_hardware_targets(self) -> None:
         self.assertEqual(dashboard_server.HEIGHT_POSITION_WARNING_MM, 0.1)
@@ -670,6 +1018,100 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertIsNotNone(last_result)
         self.assertEqual(last_result["measurement"]["size_mm"], [1, 2, 3])
 
+    def test_scan4_diagnostic_result_is_not_recorded_as_success(self) -> None:
+        class DiagnosticCaptureService:
+            @staticmethod
+            def scan_four_angles() -> dict[str, object]:
+                return {
+                    "ok": True,
+                    "state": "diagnostic_only",
+                    "session_dir": "/tmp/session",
+                    "captures": [0, 90, 180, 270],
+                    "merged_ply": "",
+                    "debug_ply": "/tmp/session/debug/geometry_roi_merged.ply",
+                    "final_result_available": False,
+                    "merge": {
+                        "ok": False,
+                        "state": "unavailable",
+                        "reason": "foreground_segmentation_unavailable",
+                    },
+                }
+
+        dashboard_server.capture_service = DiagnosticCaptureService()
+        dashboard_server.measurement_cache.get = lambda force=False: {
+            "measurement_available": False,
+            "size_ready": False,
+            "measurement_reason": "foreground_segmentation_unavailable",
+        }
+        dashboard_server.event_log.clear()
+
+        accepted = dashboard_server.handle_action({"action": "scan-4"})
+
+        self.assertTrue(accepted["ok"])
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("scan-4")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["state"], "unavailable")
+        self.assertFalse(final["final_result_available"])
+        self.assertEqual(
+            final["debug_ply"],
+            "/tmp/session/debug/geometry_roi_merged.ply",
+        )
+        self.assertEqual(final["error"], "foreground_segmentation_unavailable")
+        self.assertEqual(
+            dashboard_server.background_action_runner.status_snapshot()["state"],
+            "failed",
+        )
+        self.assertTrue(
+            any(
+                event["level"] == "warn"
+                and "four-angle capture completed but measurement unavailable" in event["message"]
+                for event in dashboard_server.event_log
+            )
+        )
+        self.assertFalse(
+            any(event["message"] == "four-angle capture completed" for event in dashboard_server.event_log)
+        )
+
+    def test_scan4_hard_capture_failure_is_not_downgraded_to_measurement_unavailable(self) -> None:
+        class FailedCaptureService:
+            @staticmethod
+            def scan_four_angles() -> dict[str, object]:
+                return {
+                    "ok": False,
+                    "state": "error",
+                    "error": "depth capture timeout",
+                    "final_result_available": False,
+                }
+
+        dashboard_server.capture_service = FailedCaptureService()
+        dashboard_server.event_log.clear()
+
+        dashboard_server.handle_action({"action": "scan-4"})
+
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("scan-4")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["state"], "error")
+        self.assertEqual(final["error"], "depth capture timeout")
+        self.assertTrue(
+            any(
+                event["level"] == "error"
+                and event["message"] == "four-angle capture failed: depth capture timeout"
+                for event in dashboard_server.event_log
+            )
+        )
+        self.assertFalse(
+            any(
+                "four-angle capture completed but measurement unavailable" in event["message"]
+                for event in dashboard_server.event_log
+            )
+        )
+
     def test_scan4_action_returns_immediately_and_runs_in_background(self) -> None:
         class SlowCaptureService:
             def __init__(self) -> None:
@@ -699,6 +1141,123 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
         self.assertEqual(service.calls, 1)
         self.assertEqual(measurements, [True])
+
+    def test_background_action_status_exposes_operation_id_and_terminal_result(self) -> None:
+        release = threading.Event()
+        runner = dashboard_server.BackgroundActionRunner()
+
+        def finish_after_release() -> dict[str, object]:
+            release.wait(1.0)
+            return {"ok": True}
+
+        accepted = runner.start(
+            "test-action",
+            "test action",
+            finish_after_release,
+        )
+
+        running = runner.status_snapshot()
+        self.assertEqual(accepted["operation_id"], running["operation_id"])
+        self.assertEqual(running["state"], "running")
+        release.set()
+        self.assertTrue(runner.wait_idle(timeout_s=1.0))
+
+        terminal = runner.status_snapshot()
+        self.assertEqual(terminal["operation_id"], accepted["operation_id"])
+        self.assertEqual(terminal["state"], "completed")
+        self.assertEqual(terminal["result"], {"ok": True})
+        self.assertIsNotNone(terminal["finished_ms"])
+
+    def test_background_duplicate_is_explicitly_not_accepted_or_dispatched(self) -> None:
+        release = threading.Event()
+        started = threading.Event()
+        runner = dashboard_server.BackgroundActionRunner()
+
+        def held_action() -> dict[str, object]:
+            started.set()
+            release.wait(1.0)
+            return {"ok": True}
+
+        accepted = runner.start("height-home", "height home", held_action)
+        self.assertTrue(started.wait(0.5))
+        duplicate = runner.start("height-home", "height home", held_action)
+
+        try:
+            self.assertTrue(accepted["accepted"])
+            self.assertTrue(accepted["dispatched"])
+            self.assertTrue(duplicate["ok"])
+            self.assertFalse(duplicate["accepted"])
+            self.assertFalse(duplicate["dispatched"])
+            self.assertEqual(duplicate["state"], "busy")
+        finally:
+            release.set()
+            self.assertTrue(runner.wait_idle(timeout_s=1.0))
+
+    def test_background_action_does_not_mark_pending_motion_completed(self) -> None:
+        runner = dashboard_server.BackgroundActionRunner()
+
+        accepted = runner.start(
+            "height-up-100",
+            "高度上升100mm",
+            lambda: {
+                "ok": True,
+                "pending_axes": ["height"],
+                "results": {"height": {"ok": True, "state": "pending"}},
+            },
+        )
+
+        self.assertTrue(runner.wait_idle(timeout_s=1.0))
+        terminal = runner.status_snapshot()
+        self.assertEqual(terminal["operation_id"], accepted["operation_id"])
+        self.assertEqual(terminal["state"], "pending")
+        self.assertEqual(terminal["result"]["results"]["height"]["state"], "pending")
+
+    def test_background_pending_motion_converges_from_hardware_status(self) -> None:
+        class ReachedBackend:
+            name = "reached-test"
+
+            def snapshot(self) -> dict[str, object]:
+                return {
+                    "motion": {
+                        "height": {
+                            "target": 25.0,
+                            "actual": 25.0,
+                            "moving": False,
+                            "fault": False,
+                            "enabled": True,
+                            "zero_valid": True,
+                            "last_result": 0,
+                            "last_error": 0,
+                        }
+                    }
+                }
+
+        runner = dashboard_server.BackgroundActionRunner()
+        dashboard_server.motion_backend = ReachedBackend()
+        accepted = runner.start(
+            "height-up-25",
+            "高度上升25mm",
+            lambda: {
+                "ok": True,
+                "pending_axes": ["height"],
+                "results": {
+                    "height": {
+                        "ok": True,
+                        "state": "pending",
+                        "target": 25.0,
+                        "actual": 0.0,
+                    }
+                },
+            },
+        )
+
+        self.assertTrue(runner.wait_idle(timeout_s=1.0))
+        terminal = runner.status_snapshot()
+
+        self.assertEqual(terminal["operation_id"], accepted["operation_id"])
+        self.assertEqual(terminal["state"], "completed")
+        self.assertEqual(terminal["result"]["results"]["height"]["state"], "reached")
+        self.assertEqual(runner.last_result("height-up-25")["results"]["height"]["actual"], 25.0)
 
     def test_scan4_does_not_start_linkage_when_rgb_depth_frames_are_not_live(self) -> None:
         class OfflineCameraMonitor:
@@ -737,6 +1296,63 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertIn("no devices found", final["error"])
         self.assertEqual(service.calls, 0)
         self.assertEqual(stop_calls, [])
+
+    def test_scan4_camera_restart_failure_marks_capture_failed_and_logs_error(self) -> None:
+        class SuccessfulCaptureService:
+            def __init__(self) -> None:
+                self._lock = threading.RLock()
+                self._state: dict[str, object] = {
+                    "busy": False,
+                    "state": "complete",
+                    "step": "done",
+                    "session_dir": "/tmp/session",
+                    "error": "",
+                }
+
+            def scan_four_angles(self) -> dict[str, object]:
+                return {"ok": True, "session_dir": "/tmp/session", "captures": [0, 90, 180, 270]}
+
+            def status(self) -> dict[str, object]:
+                with self._lock:
+                    return dict(self._state)
+
+            def _set_state(self, **updates: object) -> None:
+                self._state.update(updates)
+
+        service = SuccessfulCaptureService()
+        dashboard_server.capture_service = service
+        dashboard_server.measurement_cache.get = lambda force=False: {"size_mm": [1, 2, 3]}
+        dashboard_server.restart_camera_stream = lambda reason, status: {
+            "ok": False,
+            "reason": reason,
+            "message": "camera process did not restart",
+        }
+        dashboard_server.event_log.clear()
+
+        accepted = dashboard_server.handle_action({"action": "scan-4"})
+
+        self.assertEqual(accepted["state"], "running")
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("scan-4")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertTrue(final["camera_restart_failed"])
+        self.assertFalse(final["camera_restart"]["ok"])
+        self.assertIn("camera process did not restart", final["error"])
+        self.assertEqual(final.get("capture", {}).get("state"), "error")
+        self.assertEqual(final.get("capture", {}).get("step"), "camera-restart-failed")
+        self.assertEqual(service.status()["state"], "error")
+        self.assertIn("camera process did not restart", service.status()["error"])
+        self.assertTrue(
+            any(
+                event["level"] == "error"
+                and "camera stream recovery failed" in event["message"]
+                and "camera process did not restart" in event["message"]
+                for event in dashboard_server.event_log
+            )
+        )
+        self.assertFalse(any(event["message"] == "four-angle capture completed" for event in dashboard_server.event_log))
 
     def test_capture_ready_timeout_reports_last_linkage_context(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -796,6 +1412,142 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["capture_ready_seq"], 1)
+
+    def test_capture_ready_retries_transient_linkage_snapshot_eagain(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        statuses = iter(
+            [
+                {
+                    "available": False,
+                    "busy": False,
+                    "error": "rtpa_linkage_get_status failed: -11",
+                },
+                {
+                    "available": True,
+                    "task_type": dashboard_server.RTPA_LINKAGE_TASK_SCAN4,
+                    "task_state": dashboard_server.RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE,
+                    "capture_ready": True,
+                    "stable_flags": 1,
+                    "moving_flags": 0,
+                    "fault_flags": 0,
+                    "block_reason": 0,
+                    "capture_ready_seq": 4,
+                    "capture_done_seq": 3,
+                    "capture_index": 3,
+                    "target_turntable_mdeg": 270000,
+                    "actual_turntable_mdeg": 269950,
+                    "actual_height_um": 390000,
+                    "actual_pan_mdeg": 0,
+                    "actual_tilt_mdeg": 62000,
+                },
+            ]
+        )
+        backend.linkage_status = lambda: next(statuses)
+
+        result = dashboard_server.RtpaMotionBackend.wait_linkage_capture_ready(
+            backend,
+            3,
+            timeout_s=0.2,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["capture_ready_seq"], 4)
+        self.assertEqual(result["capture_index"], 3)
+
+    def test_capture_done_waits_for_rt_shared_memory_ack(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        calls: list[int] = []
+        status_reads = 0
+
+        class FakeMotor:
+            def linkage_mark_capture_done(self, seq: int) -> None:
+                calls.append(seq)
+
+        def status() -> dict[str, object]:
+            nonlocal status_reads
+            status_reads += 1
+            return {
+                "available": True,
+                "task_type": dashboard_server.RTPA_LINKAGE_TASK_SCAN4,
+                "task_state": dashboard_server.RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE,
+                "capture_ready_seq": 4,
+                "capture_done_seq": 4 if status_reads >= 2 else 3,
+            }
+
+        backend._motor = FakeMotor()
+        backend.linkage_status = status
+
+        with mock.patch.object(dashboard_server, "LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS", 50, create=True):
+            result = backend.mark_linkage_capture_done(4)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["acknowledged"])
+        self.assertEqual(result["capture_done_seq"], 4)
+        self.assertEqual(calls, [4])
+        self.assertGreaterEqual(status_reads, 2)
+
+    def test_capture_done_retries_idempotently_when_ack_is_delayed(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        calls: list[int] = []
+
+        class FakeMotor:
+            def linkage_mark_capture_done(self, seq: int) -> None:
+                calls.append(seq)
+
+        backend._motor = FakeMotor()
+        backend.linkage_status = lambda: {
+            "available": True,
+            "task_type": dashboard_server.RTPA_LINKAGE_TASK_SCAN4,
+            "task_state": dashboard_server.RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE,
+            "capture_ready_seq": 4,
+            "capture_done_seq": 4 if len(calls) >= 2 else 3,
+        }
+
+        with mock.patch.object(dashboard_server, "LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS", 1, create=True), mock.patch.object(
+            dashboard_server, "LINKAGE_CAPTURE_DONE_RETRY_LIMIT", 2, create=True
+        ):
+            result = backend.mark_linkage_capture_done(4)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["acknowledged"])
+        self.assertEqual(calls, [4, 4])
+        self.assertEqual(result["attempts"], 2)
+
+    def test_capture_done_without_rt_ack_fails_with_context(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        calls: list[int] = []
+
+        class FakeMotor:
+            def linkage_mark_capture_done(self, seq: int) -> None:
+                calls.append(seq)
+
+        backend._motor = FakeMotor()
+        backend.linkage_status = lambda: {
+            "available": True,
+            "task_type": dashboard_server.RTPA_LINKAGE_TASK_SCAN4,
+            "task_state": dashboard_server.RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE,
+            "capture_index": 3,
+            "capture_ready_seq": 4,
+            "capture_done_seq": 3,
+            "moving_flags": 0,
+            "fault_flags": 0,
+            "block_reason": 0,
+        }
+
+        with mock.patch.object(dashboard_server, "LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS", 1, create=True), mock.patch.object(
+            dashboard_server, "LINKAGE_CAPTURE_DONE_RETRY_LIMIT", 1, create=True
+        ):
+            result = backend.mark_linkage_capture_done(4)
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["acknowledged"])
+        self.assertEqual(calls, [4, 4])
+        self.assertIn("capture_done ACK timeout", result["error"])
+        self.assertIn("ready_seq=4", result["error"])
+        self.assertIn("done_seq=3", result["error"])
 
     def test_merge_ply_action_routes_to_capture_service_and_refreshes_measurement(self) -> None:
         class FakeCaptureService:
@@ -863,6 +1615,16 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(status["events"][0]["message"], "event-74")
         self.assertEqual(status["events"][-1]["message"], "event-0")
 
+    def test_event_log_discards_the_oldest_records_at_the_limit(self) -> None:
+        dashboard_server.event_log.clear()
+        total = dashboard_server.EVENT_LOG_LIMIT + 25
+        for index in range(total):
+            dashboard_server.push_event(f"bounded-{index}")
+
+        self.assertEqual(dashboard_server.EVENT_LOG_LIMIT, len(dashboard_server.event_log))
+        self.assertEqual("bounded-25", dashboard_server.event_log[0]["message"])
+        self.assertEqual(f"bounded-{total - 1}", dashboard_server.event_log[-1]["message"])
+
     def test_events_clear_action_empties_event_log(self) -> None:
         dashboard_server.event_log.clear()
         dashboard_server.push_event("first")
@@ -912,6 +1674,23 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertIn("linkage", result)
         self.assertEqual(backend.applied, [])
 
+    def test_gimbal_preset_is_accepted_then_worker_blocks_busy_linkage(self) -> None:
+        backend = FakeBusyLinkageMotionBackend()
+        dashboard_server.motion_backend = backend
+
+        result = dashboard_server.handle_action({"action": "gimbal-5"})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "running")
+        self.assertTrue(result["background"])
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("gimbal-5")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["state"], "busy")
+        self.assertEqual(backend.applied, [])
+
     def test_linkage_scan_start_uses_dedicated_120_second_timeout(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
@@ -929,6 +1708,45 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(calls, [120000])
+
+    def test_linkage_scan_start_ack_wait_does_not_block_status_or_abort(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        start_entered = threading.Event()
+        release_start = threading.Event()
+
+        class FakeMotor:
+            def linkage_start_scan4(self, timeout_ms: int) -> None:
+                start_entered.set()
+                release_start.wait(1.0)
+
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": True, "busy": True}
+
+            def linkage_abort(self) -> None:
+                return None
+
+        backend._motor = FakeMotor()
+        backend._read_linkage_status = lambda: backend._motor.linkage_status()
+        start_thread = threading.Thread(target=backend.start_linkage_scan4)
+        status_done = threading.Event()
+        abort_done = threading.Event()
+        status_thread = threading.Thread(target=lambda: (backend.linkage_status(), status_done.set()))
+        abort_thread = threading.Thread(target=lambda: (backend.abort_linkage(), abort_done.set()))
+
+        start_thread.start()
+        self.assertTrue(start_entered.wait(0.5))
+        status_thread.start()
+        abort_thread.start()
+        status_unblocked = status_done.wait(0.2)
+        abort_unblocked = abort_done.wait(0.2)
+        release_start.set()
+        start_thread.join(1.0)
+        status_thread.join(1.0)
+        abort_thread.join(1.0)
+
+        self.assertTrue(status_unblocked, "linkage status was blocked by the start ACK wait")
+        self.assertTrue(abort_unblocked, "linkage abort was blocked by the start ACK wait")
 
     def test_scan_capture_pose_uses_safe_axis_order_and_waits_for_each_axis(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -948,6 +1766,8 @@ class DashboardServerMotionTest(unittest.TestCase):
                         "actual": value,
                         "moving": False,
                         "fault": False,
+                        "enabled": True,
+                        "zero_valid": True,
                     }
                     for axis, value in state.items()
                 }
@@ -976,6 +1796,230 @@ class DashboardServerMotionTest(unittest.TestCase):
             calls,
             [{"tilt": 60.0}, {"pan": 0.0}, {"height": 375.0}, {"tilt": 70.0}],
         )
+
+    def test_scan_capture_pose_rejects_untrusted_axis_even_when_position_matches(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.snapshot = lambda: {
+            "motion": {
+                "height": {
+                    "target": 375.0,
+                    "actual": 375.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": True,
+                    "zero_valid": False,
+                },
+                "pan": {
+                    "target": 0.0,
+                    "actual": 0.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": True,
+                },
+                "tilt": {
+                    "target": 70.0,
+                    "actual": 70.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": True,
+                },
+            }
+        }
+        backend.apply_control = lambda _control: self.fail("untrusted capture pose must not move")
+
+        with self.assertRaisesRegex(RuntimeError, "height.*zero_valid|zero_valid.*height"):
+            dashboard_server.RtpaMotionBackend.prepare_capture_pose(
+                backend,
+                height_mm=375.0,
+                pan_deg=0.0,
+                tilt_deg=70.0,
+            )
+
+    def test_scan_capture_pose_accepts_zeroed_stationary_height_when_driver_is_disabled(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.snapshot = lambda: {
+            "motion": {
+                "height": {
+                    "target": 390.0,
+                    "actual": 390.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": False,
+                    "zero_valid": True,
+                },
+                "pan": {
+                    "target": 0.0,
+                    "actual": 0.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": True,
+                },
+                "tilt": {
+                    "target": 62.0,
+                    "actual": 62.0,
+                    "moving": False,
+                    "fault": False,
+                    "enabled": True,
+                },
+            }
+        }
+        backend.apply_control = lambda _control: self.fail("settled capture pose must not move")
+
+        result = dashboard_server.RtpaMotionBackend.prepare_capture_pose(
+            backend,
+            height_mm=390.0,
+            pan_deg=0.0,
+            tilt_deg=62.0,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["sequence"], [])
+
+    def test_scan_capture_pose_rejects_missing_trust_fields(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.snapshot = lambda: {
+            "motion": {
+                axis: {"target": value, "actual": value, "moving": False, "fault": False}
+                for axis, value in {"height": 375.0, "pan": 0.0, "tilt": 70.0}.items()
+            }
+        }
+        backend.apply_control = lambda _control: self.fail("untrusted capture pose must not move")
+
+        with self.assertRaisesRegex(RuntimeError, "enabled|zero_valid"):
+            dashboard_server.RtpaMotionBackend.prepare_capture_pose(
+                backend,
+                height_mm=375.0,
+                pan_deg=0.0,
+                tilt_deg=70.0,
+            )
+
+    def test_scan_capture_pose_wait_does_not_block_status_or_linkage_abort(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend._axis_inflight = {}
+        backend.targets = dashboard_server.MotionTargets(height_mm=100.0, pan_deg=10.0, tilt_deg=0.0)
+        state = {"height": 100.0, "pan": 10.0, "tilt": 0.0}
+        move_entered = threading.Event()
+        release_move = threading.Event()
+
+        class FakeMotor:
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": True, "busy": False}
+
+            def linkage_abort(self) -> None:
+                return None
+
+        backend._motor = FakeMotor()
+        backend._read_linkage_status = lambda: backend._motor.linkage_status()
+
+        def hardware_snapshot() -> dict[str, object]:
+            return {
+                "motion": {
+                    axis: {
+                        "target": value,
+                        "actual": value,
+                        "moving": False,
+                        "fault": False,
+                        "enabled": True,
+                        "zero_valid": True,
+                    }
+                    for axis, value in state.items()
+                }
+            }
+
+        def apply_control(control: dict[str, float]) -> dict[str, object]:
+            move_entered.set()
+            release_move.wait(1.0)
+            state.update(control)
+            return {"ok": True, "results": {axis: {"ok": True} for axis in control}}
+
+        backend._hardware_snapshot = hardware_snapshot
+        backend.apply_control = apply_control
+        pose_thread = threading.Thread(
+            target=lambda: backend.prepare_capture_pose(height_mm=100.0, pan_deg=0.0, tilt_deg=0.0)
+        )
+        status_done = threading.Event()
+        abort_done = threading.Event()
+        status_thread = threading.Thread(target=lambda: (backend.snapshot(), status_done.set()))
+        abort_thread = threading.Thread(target=lambda: (backend.abort_linkage(), abort_done.set()))
+
+        pose_thread.start()
+        self.assertTrue(move_entered.wait(0.5))
+        status_thread.start()
+        abort_thread.start()
+        status_unblocked = status_done.wait(0.2)
+        abort_unblocked = abort_done.wait(0.2)
+        release_move.set()
+        pose_thread.join(1.0)
+        status_thread.join(1.0)
+        abort_thread.join(1.0)
+
+        self.assertTrue(status_unblocked, "motion status was blocked by capture pose convergence")
+        self.assertTrue(abort_unblocked, "linkage abort was blocked by capture pose convergence")
+
+    def test_height_home_does_not_block_status_snapshot(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend._home_lock = threading.Lock()
+        backend._axis_inflight = {}
+        backend.targets = dashboard_server.MotionTargets()
+        home_entered = threading.Event()
+        release_home = threading.Event()
+        home_result: list[dict[str, object]] = []
+
+        def hardware_snapshot() -> dict[str, object]:
+            return {
+                "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+                "motion": {
+                    "turntable": {"actual": 0.0, "moving": False, "fault": False},
+                    "height": {
+                        "actual": 0.0,
+                        "moving": False,
+                        "homing": False,
+                        "fault": False,
+                        "enabled": True,
+                        "zero_valid": True,
+                        "last_result": 0,
+                        "last_error": 0,
+                        "mks_status": 0,
+                    },
+                    "pan": {"actual": 0.0, "enabled": True, "moving": False, "fault": False},
+                    "tilt": {"actual": 0.0, "enabled": True, "moving": False, "fault": False},
+                },
+                "linkage": {"available": True, "busy": False},
+            }
+
+        def blocking_home(_axis: str, _motor: int, _state: dict[str, object]) -> dict[str, object]:
+            home_entered.set()
+            release_home.wait(1.0)
+            return {"ok": True, "state": "completed", "zero_valid": True, "actual": 0.0}
+
+        backend._hardware_snapshot = hardware_snapshot
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._prepare_height_home_gimbal = lambda *_args: None
+        backend._home_stepper_axis = blocking_home
+
+        home_thread = threading.Thread(
+            target=lambda: home_result.append(backend.home_axes(("height",), emit_events=False))
+        )
+        status_done = threading.Event()
+        status_thread = threading.Thread(
+            target=lambda: (dashboard_server.RtpaMotionBackend.snapshot(backend), status_done.set())
+        )
+
+        home_thread.start()
+        self.assertTrue(home_entered.wait(0.5))
+        status_thread.start()
+        status_unblocked = status_done.wait(0.2)
+        release_home.set()
+        home_thread.join(1.0)
+        status_thread.join(1.0)
+
+        self.assertTrue(status_unblocked, "motion status was blocked by mechanical home")
+        self.assertTrue(home_result[0]["ok"])
 
     def test_msh_motion_is_rejected_while_rt_linkage_task_is_busy(self) -> None:
         backend = FakeBusyLinkageMotionBackend()
@@ -1091,6 +2135,392 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
         self.assertEqual(backend.height_relative_moves, [25.0])
 
+    def test_gimbal_and_tilt_presets_return_running_within_500ms_with_slow_linkage_status(self) -> None:
+        class SlowLinkageBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started = threading.Event()
+
+            def linkage_status(self) -> dict[str, object]:
+                self.started.set()
+                time.sleep(0.55)
+                return super().linkage_status()
+
+        actions = (
+            "gimbal-0",
+            "gimbal--5",
+            "gimbal-5",
+            "gimbal--10",
+            "gimbal-10",
+            "tilt-0",
+            "tilt--5",
+            "tilt-5",
+            "tilt--10",
+            "tilt-10",
+        )
+        for action in actions:
+            with self.subTest(action=action):
+                backend = SlowLinkageBackend()
+                dashboard_server.motion_backend = backend
+                try:
+                    started = time.monotonic()
+                    result = dashboard_server.handle_action({"action": action})
+                    elapsed = time.monotonic() - started
+
+                    self.assertLess(elapsed, 0.5)
+                    self.assertTrue(result["ok"])
+                    self.assertTrue(result["background"])
+                    self.assertEqual(result["state"], "running")
+                    self.assertTrue(backend.started.wait(0.5))
+                finally:
+                    self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=2.0))
+
+    def test_gimbal_and_tilt_presets_return_running_within_500ms_with_slow_snapshot(self) -> None:
+        class SlowSnapshotBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started = threading.Event()
+
+            def snapshot(self) -> dict[str, object]:
+                self.started.set()
+                time.sleep(0.55)
+                return super().snapshot()
+
+        actions = (
+            "gimbal-0",
+            "gimbal--5",
+            "gimbal-5",
+            "gimbal--10",
+            "gimbal-10",
+            "tilt-0",
+            "tilt--5",
+            "tilt-5",
+            "tilt--10",
+            "tilt-10",
+        )
+        for action in actions:
+            with self.subTest(action=action):
+                backend = SlowSnapshotBackend()
+                dashboard_server.motion_backend = backend
+                try:
+                    started = time.monotonic()
+                    result = dashboard_server.handle_action({"action": action})
+                    elapsed = time.monotonic() - started
+
+                    self.assertLess(elapsed, 0.5)
+                    self.assertTrue(result["ok"])
+                    self.assertTrue(result["background"])
+                    self.assertEqual(result["state"], "running")
+                    self.assertTrue(backend.started.wait(0.5))
+                finally:
+                    self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=2.0))
+
+    def test_gimbal_preset_worker_fails_closed_when_linkage_status_is_unavailable(self) -> None:
+        class UnavailableLinkageBackend(FakeMotionBackend):
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": False, "busy": False, "error": "linkage timeout"}
+
+        backend = UnavailableLinkageBackend()
+        dashboard_server.motion_backend = backend
+
+        accepted = dashboard_server.handle_action({"action": "gimbal-5"})
+
+        self.assertEqual(accepted["state"], "running")
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("gimbal-5")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertIn(final["state"], {"blocked", "failed"})
+        self.assertEqual(backend.applied, [])
+
+    def test_gimbal_preset_worker_fails_closed_when_snapshot_raises(self) -> None:
+        class UnavailableSnapshotBackend(FakeMotionBackend):
+            def snapshot(self) -> dict[str, object]:
+                raise TimeoutError("motion snapshot timeout")
+
+        backend = UnavailableSnapshotBackend()
+        dashboard_server.motion_backend = backend
+
+        accepted = dashboard_server.handle_action({"action": "gimbal-5"})
+
+        self.assertEqual(accepted["state"], "running")
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        final = dashboard_server.background_action_runner.last_result("gimbal-5")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertEqual(backend.applied, [])
+
+    def test_gimbal_preset_worker_captures_backend_and_blocks_serial_dispatch_on_toctou(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=50.0)
+        backend._turntable_speed_rpm = 500
+        backend._linear_speed_rpm = 500
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        linkage_entered = threading.Event()
+        release_worker = threading.Event()
+        serial_calls: list[tuple[int, int]] = []
+        snapshot_calls = 0
+
+        class FakeMotor:
+            def linkage_status(self) -> dict[str, object]:
+                linkage_entered.set()
+                release_worker.wait(2.0)
+                return {"available": True, "busy": False, "task_state": "idle"}
+
+        class FakeSerialGimbal:
+            enabled = True
+
+            def move_abs_mdeg(self, axis, target_mdeg, **_kwargs):
+                serial_calls.append((axis, target_mdeg))
+                return {"ok": True, "backend": "linux-serial"}
+
+        def snapshot() -> dict[str, object]:
+            nonlocal snapshot_calls
+            snapshot_calls += 1
+            dangerous = snapshot_calls >= 3
+            tilt = 65.0 if dangerous else 0.0
+            return {
+                "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+                "motion": {
+                    "turntable": {"actual": 0.0, "moving": False, "fault": False},
+                    "height": {
+                        "actual": 50.0,
+                        "moving": False,
+                        "fault": False,
+                        "zero_valid": True,
+                        "last_result": 0,
+                        "last_error": 0,
+                        "mks_status": 0,
+                    },
+                    "pan": {
+                        "target": 0.0,
+                        "actual": 0.0,
+                        "moving": False,
+                        "enabled": True,
+                        "fault": False,
+                        "serial_last_error": 0,
+                        "flags": 0,
+                    },
+                    "tilt": {
+                        "target": tilt,
+                        "actual": tilt,
+                        "moving": False,
+                        "enabled": True,
+                        "fault": False,
+                        "serial_last_error": 0,
+                        "flags": 0,
+                    },
+                },
+            }
+
+        backend._motor = FakeMotor()
+        backend._gimbal_serial = FakeSerialGimbal()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._probe_gimbal_heartbeat_live = lambda: True
+        backend.snapshot = snapshot
+        dashboard_server.motion_backend = backend
+
+        accepted = dashboard_server.handle_action({"action": "gimbal-5"})
+        replacement_backend = FakeMotionBackend()
+        dashboard_server.motion_backend = replacement_backend
+        try:
+            self.assertEqual(accepted["state"], "running")
+            self.assertTrue(linkage_entered.wait(0.5))
+        finally:
+            release_worker.set()
+            self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=2.0))
+
+        final = dashboard_server.background_action_runner.last_result("gimbal-5")
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["results"]["pan"]["state"], "blocked")
+        self.assertEqual(serial_calls, [])
+        self.assertEqual(replacement_backend.applied, [])
+
+    def test_rtpa_strict_preset_dispatch_blocks_when_final_snapshot_is_unavailable(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets()
+        backend._turntable_speed_rpm = 500
+        backend._linear_speed_rpm = 500
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        serial_calls: list[tuple[int, int]] = []
+
+        class FakeSerialGimbal:
+            enabled = True
+
+            def move_abs_mdeg(self, axis, target_mdeg, **_kwargs):
+                serial_calls.append((axis, target_mdeg))
+                return {"ok": True, "backend": "linux-serial"}
+
+        class FakeMotor:
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": True, "busy": False, "task_state": "idle"}
+
+        backend._motor = FakeMotor()
+        backend._gimbal_serial = FakeSerialGimbal()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._probe_gimbal_heartbeat_live = lambda: True
+        backend.snapshot = lambda: (_ for _ in ()).throw(TimeoutError("final snapshot timeout"))
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(
+            backend,
+            {"tilt": 0.0},
+            require_safe_snapshot=True,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["results"]["tilt"]["state"], "blocked")
+        self.assertIn("snapshot", result["results"]["tilt"]["error"])
+        self.assertEqual(serial_calls, [])
+
+    def test_rtpa_strict_preset_dispatch_rechecks_linkage_before_serial_motion(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=50.0)
+        backend._turntable_speed_rpm = 500
+        backend._linear_speed_rpm = 500
+        backend._gimbal_velocity_dps = 90
+        backend._gimbal_power_mw = 300
+        backend._move_timeout_ms = 30000
+        serial_calls: list[tuple[int, int]] = []
+
+        class FakeMotor:
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": True, "busy": True, "task_state": "move_to_pose"}
+
+        class FakeSerialGimbal:
+            enabled = True
+
+            def move_abs_mdeg(self, axis, target_mdeg, **_kwargs):
+                serial_calls.append((axis, target_mdeg))
+                return {"ok": True, "backend": "linux-serial"}
+
+        def trusted_axis(actual: float = 0.0) -> dict[str, object]:
+            return {
+                "target": actual,
+                "actual": actual,
+                "moving": False,
+                "enabled": True,
+                "fault": False,
+                "serial_last_error": 0,
+                "flags": 0,
+            }
+
+        backend._motor = FakeMotor()
+        backend._gimbal_serial = FakeSerialGimbal()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._probe_gimbal_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": trusted_axis(),
+                "height": {
+                    **trusted_axis(50.0),
+                    "zero_valid": True,
+                    "last_result": 0,
+                    "last_error": 0,
+                    "mks_status": 0,
+                },
+                "pan": trusted_axis(),
+                "tilt": trusted_axis(),
+            },
+        }
+
+        result = dashboard_server.RtpaMotionBackend.apply_control(
+            backend,
+            {"pan": 5.0},
+            require_safe_snapshot=True,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["results"]["pan"]["state"], "blocked")
+        self.assertIn("linkage", result["results"]["pan"]["error"])
+        self.assertEqual(serial_calls, [])
+
+    def test_gimbal_preset_rejects_same_axis_duplicate_while_background_action_is_running(self) -> None:
+        class SlowGimbalBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started = threading.Event()
+
+            def apply_control(self, control: dict[str, object]) -> dict[str, object]:
+                self.started.set()
+                time.sleep(0.25)
+                return super().apply_control(control)
+
+        backend = SlowGimbalBackend()
+        dashboard_server.motion_backend = backend
+
+        first = dashboard_server.handle_action({"action": "gimbal-5"})
+        self.assertTrue(backend.started.wait(0.5))
+        second = dashboard_server.handle_action({"action": "gimbal-5"})
+
+        self.assertEqual(first.get("state"), "running")
+        self.assertEqual(second.get("state"), "busy")
+        self.assertEqual(second["busy_action"], "gimbal-5")
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        self.assertEqual(backend.applied, [{"pan": 50.0}])
+
+    def test_running_preset_blocks_manual_motion_but_msh_stop_stays_immediate(self) -> None:
+        class HeldPresetBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linkage_entered = threading.Event()
+                self.release = threading.Event()
+                self.msh_calls: list[tuple[str, int]] = []
+
+            def linkage_status(self) -> dict[str, object]:
+                self.linkage_entered.set()
+                self.release.wait(2.0)
+                return super().linkage_status()
+
+            def msh_exec(self, command: str, timeout_ms: int = 5000) -> dict[str, object]:
+                self.msh_calls.append((command, timeout_ms))
+                return super().msh_exec(command, timeout_ms)
+
+        backend = HeldPresetBackend()
+        dashboard_server.motion_backend = backend
+        motion_command = "mks_move0 1000"
+        motion_token = dashboard_server.issue_msh_confirmation(motion_command)
+        stop_token = dashboard_server.issue_msh_confirmation("mks_stop")
+
+        accepted = dashboard_server.handle_action({"action": "gimbal-5"})
+        try:
+            self.assertEqual(accepted["state"], "running")
+            self.assertTrue(backend.linkage_entered.wait(0.5))
+
+            manual = dashboard_server.handle_action(
+                {"action": "apply-control", "control": {"pan": 10.0}}
+            )
+            msh_motion = dashboard_server.handle_msh(
+                {"command": motion_command, "confirm_token": motion_token}
+            )
+            stop_started = time.monotonic()
+            msh_stop = dashboard_server.handle_msh(
+                {"command": "mks_stop", "confirm_token": stop_token}
+            )
+            stop_elapsed = time.monotonic() - stop_started
+
+            self.assertEqual(manual["state"], "busy")
+            self.assertFalse(msh_motion["ok"])
+            self.assertEqual(msh_motion["state"], "busy")
+            self.assertTrue(msh_stop["ok"])
+            self.assertLess(stop_elapsed, 0.5)
+            self.assertEqual(backend.applied, [])
+            self.assertEqual(backend.msh_calls, [("mks_stop", 5000)])
+        finally:
+            backend.release.set()
+            self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=2.0))
+
     def test_height_step_rejects_when_height_axis_is_already_moving(self) -> None:
         class MovingHeightBackend(FakeMotionBackend):
             def snapshot(self) -> dict[str, object]:
@@ -1166,6 +2596,8 @@ class DashboardServerMotionTest(unittest.TestCase):
                             "ok": True,
                             "state": "pending",
                             "home_confirm": "pending",
+                            "command_ack_before": 41,
+                            "rollback_actual": 0.0,
                         }
                     },
                 }
@@ -1180,6 +2612,9 @@ class DashboardServerMotionTest(unittest.TestCase):
                             "homing": False,
                             "fault": False,
                             "zero_valid": True,
+                            "last_result": 0,
+                            "last_error": 0,
+                            "command_ack": 42,
                             "position_tolerance": 0.1,
                         }
                     }
@@ -1195,6 +2630,104 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["height"]["state"], "completed")
         self.assertNotIn("pending_axes", result)
         self.assertGreaterEqual(dashboard_server.HEIGHT_HOME_BACKGROUND_CONFIRM_TIMEOUT_MS, 60000)
+
+    def test_background_height_home_ignores_clean_zero_until_command_ack_advances(self) -> None:
+        class AckRtpaBackend(dashboard_server.RtpaMotionBackend):
+            name = "ack-rtpa"
+
+            def __init__(self) -> None:
+                self.targets = dashboard_server.MotionTargets(height_mm=83.0)
+                self.reads = 0
+                self.targets_seen: list[float] = []
+
+            def snapshot(self) -> dict[str, object]:
+                self.reads += 1
+                self.targets_seen.append(self.targets.height_mm)
+                return {
+                    "motion": {
+                        "height": {
+                            "actual": 0.0,
+                            "moving": False,
+                            "homing": False,
+                            "fault": False,
+                            "zero_valid": True,
+                            "last_result": 0,
+                            "last_error": 0,
+                            "command_ack": 41 if self.reads == 1 else 42,
+                            "position_tolerance": 0.1,
+                        }
+                    }
+                }
+
+        backend = AckRtpaBackend()
+        dashboard_server.motion_backend = backend
+        response = {
+            "ok": True,
+            "results": {
+                "height": {
+                    "ok": True,
+                    "state": "pending",
+                    "target": 0.0,
+                    "command_ack_before": 41,
+                    "rollback_actual": 83.0,
+                }
+            },
+        }
+
+        result = dashboard_server._wait_background_home_completion(response)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(backend.reads, 2)
+        self.assertEqual(backend.targets_seen, [83.0, 83.0])
+        self.assertEqual(backend.targets.height_mm, 0.0)
+        self.assertEqual(result["results"]["height"]["state"], "completed")
+        self.assertEqual(result["results"]["height"]["command_ack"], 42)
+
+    def test_background_height_home_rejects_failing_fresh_ack_and_rolls_back(self) -> None:
+        class FailedAckRtpaBackend(dashboard_server.RtpaMotionBackend):
+            name = "failed-ack-rtpa"
+
+            def __init__(self) -> None:
+                self.targets = dashboard_server.MotionTargets(height_mm=0.0)
+
+            def snapshot(self) -> dict[str, object]:
+                return {
+                    "motion": {
+                        "height": {
+                            "actual": 0.0,
+                            "moving": False,
+                            "homing": False,
+                            "fault": False,
+                            "zero_valid": True,
+                            "last_result": 5,
+                            "last_error": 5,
+                            "command_ack": 8,
+                            "position_tolerance": 0.1,
+                        }
+                    }
+                }
+
+        backend = FailedAckRtpaBackend()
+        dashboard_server.motion_backend = backend
+        response = {
+            "ok": True,
+            "results": {
+                "height": {
+                    "ok": True,
+                    "state": "pending",
+                    "target": 0.0,
+                    "command_ack_before": 7,
+                    "rollback_actual": 64.0,
+                }
+            },
+        }
+
+        result = dashboard_server._wait_background_home_completion(response)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["results"]["height"]["state"], "failed")
+        self.assertIn("last_result=5", result["results"]["height"]["error"])
+        self.assertEqual(backend.targets.height_mm, 64.0)
 
     def test_background_height_home_never_software_zeros_unconfirmed_physical_home(self) -> None:
         class RecoveringRtpaBackend(dashboard_server.RtpaMotionBackend):
@@ -1215,6 +2748,9 @@ class DashboardServerMotionTest(unittest.TestCase):
                             "homing": False,
                             "fault": False,
                             "zero_valid": self.zero_valid,
+                            "last_result": 0,
+                            "last_error": 0,
+                            "command_ack": 8,
                             "position_tolerance": 0.1,
                         }
                     }
@@ -1234,6 +2770,8 @@ class DashboardServerMotionTest(unittest.TestCase):
                     "ok": True,
                     "state": "pending",
                     "home_confirm": "pending",
+                    "command_ack_before": 7,
+                    "rollback_actual": 12.0,
                 }
             },
         }
@@ -1254,7 +2792,7 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertEqual(backend.sync_attempts, 0)
-        self.assertIn("zero_valid=0", result["results"]["height"]["error"])
+        self.assertIn("zero_valid", result["results"]["height"]["error"])
 
     def test_background_height_home_ignores_transient_incomplete_fault_snapshot(self) -> None:
         class TransientRtpaBackend(dashboard_server.RtpaMotionBackend):
@@ -1275,6 +2813,9 @@ class DashboardServerMotionTest(unittest.TestCase):
                             "homing": False,
                             "fault": False,
                             "zero_valid": True,
+                            "last_result": 0,
+                            "last_error": 0,
+                            "command_ack": 8,
                             "position_tolerance": 0.1,
                         }
                     }
@@ -1282,7 +2823,17 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         backend = TransientRtpaBackend()
         dashboard_server.motion_backend = backend
-        response = {"ok": True, "results": {"height": {"ok": True, "state": "pending"}}}
+        response = {
+            "ok": True,
+            "results": {
+                "height": {
+                    "ok": True,
+                    "state": "pending",
+                    "command_ack_before": 7,
+                    "rollback_actual": 0.0,
+                }
+            },
+        }
 
         result = dashboard_server._wait_background_home_completion(response)
 
@@ -1437,6 +2988,37 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(low["ok"])
         self.assertEqual(backend.applied[0]["pan"], dashboard_server.PAN_MAX_DEG)
         self.assertEqual(backend.applied[1]["pan"], dashboard_server.PAN_MIN_DEG)
+        self.assertEqual(
+            high["clamped_axes"]["pan"],
+            {"requested": 240.0, "applied": 78.0, "min": -78.0, "max": 78.0},
+        )
+        self.assertEqual(
+            low["clamped_axes"]["pan"],
+            {"requested": -240.0, "applied": -78.0, "min": -78.0, "max": 78.0},
+        )
+        self.assertTrue(any("pan" in warning and "78" in warning for warning in high["warnings"]))
+
+    def test_pan_tilt_work_limits_and_normalize_clamp_warnings(self) -> None:
+        warnings: list[str] = []
+        clamped_axes: dict[str, dict[str, float]] = {}
+
+        normalized = dashboard_server.normalize_control_payload(
+            {"pan": 180.0, "tilt": -60.0},
+            warnings=warnings,
+            clamped_axes=clamped_axes,
+        )
+
+        self.assertEqual(dashboard_server.PAN_MIN_DEG, -78.0)
+        self.assertEqual(dashboard_server.PAN_MAX_DEG, 78.0)
+        self.assertEqual(dashboard_server.TILT_MIN_DEG, -53.0)
+        self.assertEqual(dashboard_server.TILT_MAX_DEG, 83.0)
+        self.assertEqual(normalized["pan"], 78.0)
+        self.assertEqual(normalized["tilt"], -53.0)
+        self.assertEqual(clamped_axes["pan"]["requested"], 180.0)
+        self.assertEqual(clamped_axes["tilt"]["requested"], -60.0)
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("pan" in warning and "[-78.0, 78.0]" in warning for warning in warnings))
+        self.assertTrue(any("tilt" in warning and "[-53.0, 83.0]" in warning for warning in warnings))
 
     def test_gimbal_preset_uses_relative_pan_delta_from_current_actual(self) -> None:
         dashboard_server.motion_backend = FakeMotionBackend()
@@ -1458,6 +3040,30 @@ class DashboardServerMotionTest(unittest.TestCase):
             {"pan": dashboard_server.PAN_MIN_DEG},
         )
 
+    def test_gimbal_preset_reports_clamp_at_measured_work_limit(self) -> None:
+        class NearLimitBackend(FakeMotionBackend):
+            def linkage_status(self) -> dict[str, object]:
+                return {"available": True, "busy": False, "task_state": "idle"}
+
+            def snapshot(self) -> dict[str, object]:
+                snapshot = super().snapshot()
+                snapshot["motion"]["pan"]["actual"] = 75.0
+                return snapshot
+
+        backend = NearLimitBackend()
+        dashboard_server.motion_backend = backend
+
+        accepted = dashboard_server.handle_action({"action": "gimbal-10"})
+        self.assertEqual(accepted["state"], "running")
+        self.assertTrue(dashboard_server.background_action_runner.wait_idle(timeout_s=1.0))
+        result = dashboard_server.background_action_runner.last_result("gimbal-10")
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(backend.applied, [{"pan": 78.0}])
+        self.assertEqual(result["clamped_axes"]["pan"]["requested"], 85.0)
+        self.assertTrue(any("pan" in warning and "78" in warning for warning in result["warnings"]))
+
     def test_tilt_preset_uses_relative_tilt_delta_from_current_actual(self) -> None:
         dashboard_server.motion_backend = FakeMotionBackend()
 
@@ -1474,15 +3080,15 @@ class DashboardServerMotionTest(unittest.TestCase):
             {"tilt": 0.0},
         )
 
-    def test_static_gimbal_controls_use_wide_test_limit(self) -> None:
+    def test_static_gimbal_controls_use_measured_work_limits(self) -> None:
         static_dir = dashboard_server.STATIC_DIR
         index_html = (static_dir / "index.html").read_text(encoding="utf-8")
         app_js = (static_dir / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn('id="pan-angle" type="range" min="-180" max="180"', index_html)
-        self.assertIn('id="pan-value" type="number" min="-180" max="180"', index_html)
-        self.assertIn('id="tilt-angle" type="range" min="-180" max="180"', index_html)
-        self.assertIn('id="tilt-value" type="number" min="-180" max="180"', index_html)
+        self.assertIn('id="pan-angle" type="range" min="-78" max="78"', index_html)
+        self.assertIn('id="pan-value" type="number" min="-78" max="78"', index_html)
+        self.assertIn('id="tilt-angle" type="range" min="-53" max="83"', index_html)
+        self.assertIn('id="tilt-value" type="number" min="-53" max="83"', index_html)
         self.assertIn('id="turntable-angle" type="range" min="-180" max="180"', index_html)
         self.assertIn('id="turntable-value" type="number" min="-180" max="180"', index_html)
         self.assertIn('data-action="gimbal--5"', index_html)
@@ -1493,10 +3099,10 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertIn('data-action="tilt-5"', index_html)
         self.assertNotIn('data-action="tilt--60"', index_html)
         self.assertNotIn('data-action="tilt-60"', index_html)
-        self.assertIn("const PAN_MIN_DEG = -180;", app_js)
-        self.assertIn("const PAN_MAX_DEG = 180;", app_js)
-        self.assertIn("const TILT_MIN_DEG = -180;", app_js)
-        self.assertIn("const TILT_MAX_DEG = 180;", app_js)
+        self.assertIn("const PAN_MIN_DEG = -78;", app_js)
+        self.assertIn("const PAN_MAX_DEG = 78;", app_js)
+        self.assertIn("const TILT_MIN_DEG = -53;", app_js)
+        self.assertIn("const TILT_MAX_DEG = 83;", app_js)
         self.assertIn("const TURNTABLE_MIN_DEG = -180;", app_js)
         self.assertIn("const TURNTABLE_MAX_DEG = 180;", app_js)
 
@@ -1560,6 +3166,90 @@ class DashboardServerMotionTest(unittest.TestCase):
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["command"], command)
                 self.assertFalse(result["requires_confirmation"])
+
+    def test_msh_diag_matrix_executes_without_dangerous_confirmation(self) -> None:
+        backend = FakeMotionBackend()
+        dashboard_server.motion_backend = backend
+
+        result = dashboard_server.handle_msh({"command": "mks_diag_matrix"})
+
+        self.assertIn("mks_diag_matrix", dashboard_server.MSH_READONLY_COMMANDS)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["command"], "mks_diag_matrix")
+        self.assertFalse(result["requires_confirmation"])
+        self.assertEqual(result["output"], "ran: mks_diag_matrix\n")
+
+    def test_msh_single_attempt_stall_clear_requires_server_confirmation(self) -> None:
+        dashboard_server.motion_backend = FakeMotionBackend()
+
+        first = dashboard_server.handle_msh({"command": "mks_clear_stall_once1"})
+
+        self.assertIn("mks_clear_stall_once1", dashboard_server.MSH_MUTATING_COMMANDS)
+        self.assertFalse(first["ok"])
+        self.assertTrue(first["requires_confirmation"])
+        self.assertIn("confirm_token", first)
+
+        result = dashboard_server.handle_msh(
+            {
+                "command": "mks_clear_stall_once1",
+                "confirm_token": first["confirm_token"],
+            }
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["command"], "mks_clear_stall_once1")
+        self.assertTrue(result["requires_confirmation"])
+
+    def test_msh_soft_reboot_requires_single_use_server_confirmation(self) -> None:
+        class RecordingBackend(FakeMotionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.msh_calls: list[str] = []
+
+            def msh_exec(self, command: str, timeout_ms: int = 5000) -> dict[str, object]:
+                self.msh_calls.append(command)
+                return super().msh_exec(command, timeout_ms)
+
+        backend = RecordingBackend()
+        dashboard_server.motion_backend = backend
+
+        first = dashboard_server.handle_msh({"command": "mks_reboot1"})
+        self.assertIn("mks_reboot0", dashboard_server.MSH_MUTATING_COMMANDS)
+        self.assertIn("mks_reboot1", dashboard_server.MSH_MUTATING_COMMANDS)
+        self.assertFalse(first["ok"])
+        self.assertTrue(first["requires_confirmation"])
+        self.assertEqual(backend.msh_calls, [])
+
+        confirmed = dashboard_server.handle_msh(
+            {"command": "mks_reboot1", "confirm_token": first["confirm_token"]}
+        )
+        replayed = dashboard_server.handle_msh(
+            {"command": "mks_reboot1", "confirm_token": first["confirm_token"]}
+        )
+
+        self.assertTrue(confirmed["ok"])
+        self.assertTrue(confirmed["requires_confirmation"])
+        self.assertFalse(replayed["ok"])
+        self.assertTrue(replayed["requires_confirmation"])
+        self.assertEqual(backend.msh_calls, ["mks_reboot1"])
+
+    def test_msh_single_attempt_node2_disable_requires_server_confirmation(self) -> None:
+        dashboard_server.motion_backend = FakeMotionBackend()
+
+        first = dashboard_server.handle_msh({"command": "mks_dis1"})
+
+        self.assertIn("mks_dis1", dashboard_server.MSH_MUTATING_COMMANDS)
+        self.assertFalse(first["ok"])
+        self.assertTrue(first["requires_confirmation"])
+        self.assertIn("confirm_token", first)
+
+        result = dashboard_server.handle_msh(
+            {"command": "mks_dis1", "confirm_token": first["confirm_token"]}
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["command"], "mks_dis1")
+        self.assertTrue(result["requires_confirmation"])
 
     def test_msh_scan_command_executes_without_confirmation(self) -> None:
         dashboard_server.motion_backend = FakeMotionBackend()
@@ -1626,7 +3316,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(snapshot["motion"]["turntable"]["actual"], 90.0)
         self.assertEqual(snapshot["motion"]["height"]["actual"], 125.0)
 
-    def test_rtpa_backend_reports_linux_serial_gimbal_ready_when_rtthread_gimbal_stops(self) -> None:
+    def test_rtpa_backend_does_not_treat_cached_gimbal_targets_as_actual_without_heartbeat(self) -> None:
         class StepperAndStoppedGimbalMotor:
             def status(self) -> dict[str, object]:
                 return {
@@ -1661,21 +3351,45 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         snapshot = backend._hardware_snapshot()
 
-        self.assertEqual(snapshot["rtthread"]["gimbal_abi"], "linux-serial")
-        self.assertTrue(snapshot["motion"]["pan"]["enabled"])
-        self.assertTrue(snapshot["motion"]["tilt"]["enabled"])
-        self.assertFalse(snapshot["motion"]["pan"]["fault"])
-        self.assertFalse(snapshot["motion"]["tilt"]["fault"])
-        self.assertEqual(snapshot["motion"]["pan"]["actual"], 12.5)
-        self.assertEqual(snapshot["motion"]["tilt"]["actual"], -8.0)
-        self.assertEqual(snapshot["motion"]["pan"]["backend"], "linux-serial")
-        self.assertEqual(snapshot["motion"]["tilt"]["backend"], "linux-serial")
+        self.assertEqual(snapshot["rtthread"]["gimbal_abi"], "heartbeat-stopped")
+        self.assertFalse(snapshot["motion"]["pan"]["enabled"])
+        self.assertFalse(snapshot["motion"]["tilt"]["enabled"])
+        self.assertTrue(snapshot["motion"]["pan"]["fault"])
+        self.assertTrue(snapshot["motion"]["tilt"]["fault"])
+        self.assertIsNone(snapshot["motion"]["pan"]["actual"])
+        self.assertIsNone(snapshot["motion"]["tilt"]["actual"])
+        self.assertEqual(snapshot["motion"]["pan"]["backend"], "heartbeat-stopped")
+        self.assertEqual(snapshot["motion"]["tilt"]["backend"], "heartbeat-stopped")
         self.assertEqual(snapshot["motion"]["pan"]["servo_id"], 1)
         self.assertEqual(snapshot["motion"]["tilt"]["servo_id"], 2)
         self.assertEqual(snapshot["motion"]["pan"]["serial_error_count"], 3)
         self.assertEqual(snapshot["motion"]["tilt"]["serial_error_count"], 3)
         self.assertEqual(snapshot["motion"]["pan"]["serial_last_error"], 0)
         self.assertEqual(snapshot["motion"]["tilt"]["serial_last_error"], 0)
+
+    def test_refresh_targets_preserves_gimbal_targets_when_actual_feedback_is_unavailable(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend.targets = dashboard_server.MotionTargets(
+            turntable_deg=10.0,
+            height_mm=20.0,
+            pan_deg=12.5,
+            tilt_deg=-8.0,
+        )
+        backend._hardware_snapshot = lambda: {
+            "motion": {
+                "turntable": {"actual": 90.0},
+                "height": {"actual": 125.0},
+                "pan": {"actual": None, "backend": "heartbeat-stopped"},
+                "tilt": {"actual": None, "backend": "heartbeat-stopped"},
+            }
+        }
+
+        backend._refresh_targets_from_hardware()
+
+        self.assertEqual(backend.targets.turntable_deg, 90.0)
+        self.assertEqual(backend.targets.height_mm, 125.0)
+        self.assertEqual(backend.targets.pan_deg, 12.5)
+        self.assertEqual(backend.targets.tilt_deg, -8.0)
 
     def test_rtpa_backend_only_dispatches_axes_present_in_control(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -1707,11 +3421,17 @@ class DashboardServerMotionTest(unittest.TestCase):
                 "tilt": {"actual": 0.0, "enabled": True, "fault": False, "serial_last_error": 0, "serial_error_count": 0},
             }
         }
+        confirm_timeouts: list[int] = []
+        backend._wait_axis_target_reached = lambda axis, target, tolerance, timeout_ms: (
+            confirm_timeouts.append(timeout_ms)
+            or {"actual": target, "target_confirm_pending": False}
+        )
 
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"turntable": 90.0})
 
         self.assertTrue(result["ok"])
         self.assertEqual(calls, [("stepper", 0, "deg")])
+        self.assertEqual(confirm_timeouts, [dashboard_server.MOTION_DISPATCH_GRACE_MS])
 
     def test_linux_fsus_serial_request_checksum_matches_rtthread(self) -> None:
         frame = dashboard_server.LinuxFsusGimbalSerialBackend.build_request_frame(1, bytes([1]))
@@ -1814,7 +3534,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "live",
-                "gimbal_abi": "heartbeat-stopped",
+                "gimbal_abi": "live",
             },
             "motion": {
                 "turntable": {"actual": 0.0, "fault": False},
@@ -1834,7 +3554,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["pan"]["backend"], "linux-serial")
         self.assertEqual(result["results"]["tilt"]["backend"], "linux-serial")
 
-    def test_rtpa_backend_does_not_repeat_gimbal_axis_outside_tolerance(self) -> None:
+    def test_rtpa_backend_repeats_idle_gimbal_axis_until_within_tolerance(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets(height_mm=80.0)
@@ -1891,10 +3611,10 @@ class DashboardServerMotionTest(unittest.TestCase):
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"pan": 5.0})
 
         self.assertTrue(result["ok"])
-        self.assertEqual(calls, [(0, -5000)])
-        self.assertEqual(result["results"]["pan"]["trim_count"], 0)
-        self.assertGreater(result["results"]["pan"]["error"], dashboard_server.GIMBAL_POSITION_WARNING_DEG)
-        self.assertEqual(result["results"]["pan"]["state"], "pending")
+        self.assertEqual(calls, [(0, -5000), (0, -5000)])
+        self.assertEqual(result["results"]["pan"]["trim_count"], 1)
+        self.assertLessEqual(result["results"]["pan"]["error"], dashboard_server.GIMBAL_POSITION_WARNING_DEG)
+        self.assertEqual(result["results"]["pan"]["state"], "reached")
 
     def test_rtpa_backend_never_repeats_gimbal_axis_while_pending(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -1930,7 +3650,7 @@ class DashboardServerMotionTest(unittest.TestCase):
                     "pan": {
                         "target": 5.0,
                         "actual": pan_actual,
-                        "moving": False,
+                        "moving": len(calls) > 0,
                         "enabled": True,
                         "fault": False,
                         "serial_last_error": 0,
@@ -1958,7 +3678,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertGreater(result["results"]["pan"]["error"], dashboard_server.GIMBAL_POSITION_WARNING_DEG)
         self.assertEqual(result["results"]["pan"]["state"], "pending")
 
-    def test_rtpa_backend_allows_linux_serial_gimbal_when_stepper_heartbeat_stopped(self) -> None:
+    def test_rtpa_backend_rejects_linux_serial_gimbal_without_rt_position_feedback(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -1979,6 +3699,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         backend._motor = object()
         backend._gimbal_serial = FakeSerialGimbal()
         backend._probe_stepper_heartbeat_live = lambda: False
+        backend._probe_gimbal_heartbeat_live = lambda: False
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "heartbeat-stopped",
@@ -1994,11 +3715,11 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"pan": 30.0})
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(calls, [("linux-serial", 0, -28000)])
-        self.assertEqual(result["results"]["pan"]["backend"], "linux-serial")
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("trusted position feedback", result["results"]["pan"]["error"])
 
-    def test_rtpa_backend_marks_mixed_stepper_failure_and_gimbal_success_partial(self) -> None:
+    def test_rtpa_backend_marks_stepper_and_untrusted_gimbal_failures(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -2019,6 +3740,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         backend._motor = object()
         backend._gimbal_serial = FakeSerialGimbal()
         backend._probe_stepper_heartbeat_live = lambda: False
+        backend._probe_gimbal_heartbeat_live = lambda: False
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "heartbeat-stopped",
@@ -2041,14 +3763,13 @@ class DashboardServerMotionTest(unittest.TestCase):
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"height": 50.0, "pan": 30.0})
 
         self.assertFalse(result["ok"])
-        self.assertTrue(result["partial_ok"])
-        self.assertEqual(result["successful_axes"], ["pan"])
-        self.assertEqual(result["failed_axes"], ["height"])
+        self.assertFalse(result.get("partial_ok", False))
+        self.assertEqual(result.get("successful_axes", []), [])
+        self.assertEqual(result["failed_axes"], ["height", "pan"])
         self.assertIn("RT-Thread heartbeat stopped", result["results"]["height"]["error"])
-        self.assertEqual(calls, [("linux-serial", 0, -30000)])
-        self.assertEqual(dashboard_server.event_log[-1]["level"], "warn")
-        self.assertIn("成功=云台 Pan", dashboard_server.event_log[-1]["message"])
-        self.assertIn("失败=高度轴", dashboard_server.event_log[-1]["message"])
+        self.assertIn("trusted position feedback", result["results"]["pan"]["error"])
+        self.assertEqual(calls, [])
+        self.assertEqual(dashboard_server.event_log[-1]["level"], "error")
 
     def test_rtpa_backend_falls_back_to_rtthread_when_linux_serial_fails(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -2174,7 +3895,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(snapshot["rtthread"]["gimbal_abi"], "heartbeat-stopped")
         self.assertTrue(snapshot["motion"]["tilt"]["fault"])
 
-    def test_rtpa_gimbal_move_does_not_repeat_when_feedback_is_outside_tolerance(self) -> None:
+    def test_rtpa_gimbal_move_retries_idle_axis_when_feedback_is_outside_tolerance(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets(height_mm=50.0, pan_deg=0.0, tilt_deg=13.0)
@@ -2233,9 +3954,9 @@ class DashboardServerMotionTest(unittest.TestCase):
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"tilt": 18.0})
 
         self.assertTrue(result["ok"])
-        self.assertEqual(calls, [(1, 18000)])
-        self.assertEqual(result["results"]["tilt"]["state"], "pending")
-        self.assertEqual(result["results"]["tilt"]["trim_count"], 0)
+        self.assertEqual(calls, [(1, 18000), (1, 18000)])
+        self.assertEqual(result["results"]["tilt"]["state"], "reached")
+        self.assertEqual(result["results"]["tilt"]["trim_count"], 1)
 
     def test_linux_serial_gimbal_auto_mode_stays_disabled_even_when_tty_exists(self) -> None:
         old_candidate_ttys = dashboard_server.LinuxFsusGimbalSerialBackend._candidate_ttys
@@ -2263,7 +3984,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             else:
                 os.environ["RTPA_GIMBAL_MAINTENANCE_MODE"] = old_maintenance
 
-    def test_rtpa_backend_fail_closed_projects_tilt_negative_when_height_untrusted(self) -> None:
+    def test_rtpa_backend_fail_closed_blocks_tilt_negative_when_height_untrusted(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets(height_mm=120.0, pan_deg=0.0, tilt_deg=0.0)
@@ -2290,9 +4011,10 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"tilt": -10.0})
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(calls, [(1, 0)])
-        self.assertEqual(result["results"]["tilt"]["target"], 0.0)
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertFalse(result["results"]["tilt"]["ok"])
+        self.assertEqual(result["results"]["tilt"]["state"], "blocked")
 
     def test_rtpa_backend_projects_low_height_pan_to_safe_limit(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -2361,6 +4083,72 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(calls, [])
         self.assertIn("高 Tilt", result["results"]["pan"]["error"])
+
+    def test_gimbal_axis_trust_recovers_after_historical_serial_errors(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend.targets = dashboard_server.MotionTargets(height_mm=100.0, pan_deg=0.0, tilt_deg=70.0)
+        recovered_tilt = {
+            "backend": "live",
+            "target": 70.0,
+            "actual": 70.0,
+            "enabled": True,
+            "fault": False,
+            "flags": 0,
+            "serial_last_error": 0,
+            "serial_error_count": 3,
+        }
+
+        trusted = backend._gimbal_axis_trusted(recovered_tilt)
+        reasons = backend._low_height_manual_block_reasons(
+            dashboard_server.MotionTargets(height_mm=100.0, pan_deg=0.5, tilt_deg=70.0),
+            {
+                "height": {"actual": 100.0, "fault": False, "zero_valid": True},
+                "pan": {"backend": "live", "target": 0.0, "actual": 0.0, "enabled": True, "fault": False, "flags": 0},
+                "tilt": recovered_tilt,
+            },
+            {"turntable": False, "height": False, "pan": True, "tilt": False},
+        )
+
+        self.assertTrue(trusted)
+        self.assertNotIn("pan", reasons)
+
+    def test_gimbal_axis_current_errors_still_block_safety_motion(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend.targets = dashboard_server.MotionTargets(height_mm=100.0, pan_deg=0.0, tilt_deg=70.0)
+        healthy = {
+            "backend": "live",
+            "target": 70.0,
+            "actual": 70.0,
+            "enabled": True,
+            "fault": False,
+            "flags": 0,
+            "serial_last_error": 0,
+            "serial_error_count": 3,
+        }
+        current_failures = (
+            {"backend": "heartbeat-stopped"},
+            {"serial_last_error": 5},
+            {"flags": dashboard_server.RTPA_GIMBAL_AXIS_FLAG_FAULT},
+            {"flags": dashboard_server.RTPA_GIMBAL_AXIS_FLAG_ESTOP},
+            {"actual": None},
+        )
+
+        for failure in current_failures:
+            with self.subTest(failure=failure):
+                failed_tilt = {**healthy, **failure}
+                reasons = backend._low_height_manual_block_reasons(
+                    dashboard_server.MotionTargets(height_mm=100.0, pan_deg=0.5, tilt_deg=70.0),
+                    {
+                        "height": {"actual": 100.0, "fault": False, "zero_valid": True},
+                        "pan": {"backend": "live", "target": 0.0, "actual": 0.0, "enabled": True, "fault": False, "flags": 0},
+                        "tilt": failed_tilt,
+                    },
+                    {"turntable": False, "height": False, "pan": True, "tilt": False},
+                )
+
+                self.assertFalse(backend._gimbal_axis_trusted(failed_tilt))
+                self.assertIn("pan", reasons)
+                self.assertIn("离线或故障", reasons["pan"])
 
     def test_rtpa_backend_blocks_high_tilt_until_pan_is_centered(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -2463,6 +4251,145 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(backend.targets.pan_deg, 3.0)
         self.assertEqual(reconciled["motion"]["pan"]["target"], 3.0)
 
+    def test_rtpa_stale_hardware_busy_releases_inflight_as_timeout_fault(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend.targets = dashboard_server.MotionTargets(height_mm=25.0)
+        backend._stepper_io_lock = threading.Lock()
+        stop_calls: list[int] = []
+
+        class FakeMotor:
+            def stop(self, motor: int) -> None:
+                stop_calls.append(motor)
+
+        backend._motor = FakeMotor()
+        backend._axis_inflight = {
+            "height": {
+                "target": 100.0,
+                "started_ms": dashboard_server.monotonic_ms()
+                - dashboard_server.MOTION_INFLIGHT_MAX_AGE_MS
+                - 1,
+                "last_progress_ms": dashboard_server.monotonic_ms()
+                - dashboard_server.MOTION_INFLIGHT_STALL_MS
+                - 1,
+                "last_actual": 50.0,
+                "phase": "awaiting-confirmation",
+            }
+        }
+        snapshot = {
+            "motion": {
+                "height": {
+                    "actual": 50.0,
+                    "target": 100.0,
+                    "moving": True,
+                    "is_moving": True,
+                    "fault": False,
+                    "zero_valid": True,
+                    "last_result": 1,
+                    "last_error": 0,
+                    "mks_status": 0,
+                }
+            }
+        }
+
+        stopping = backend._reconcile_inflight_snapshot(snapshot)
+
+        self.assertEqual(stop_calls, [1])
+        self.assertIn("height", backend._axis_inflight)
+        self.assertTrue(stopping["motion"]["height"]["moving"])
+        self.assertEqual(
+            backend._axis_inflight["height"]["phase"],
+            "motion-timeout-stop-requested",
+        )
+
+        stopped_snapshot = copy.deepcopy(snapshot)
+        stopped_snapshot["motion"]["height"].update(
+            {"moving": False, "is_moving": False, "last_result": 0}
+        )
+        reconciled = backend._reconcile_inflight_snapshot(stopped_snapshot)
+        axis = reconciled["motion"]["height"]
+
+        self.assertEqual(stop_calls, [1])
+        self.assertNotIn("height", backend._axis_inflight)
+        self.assertEqual(backend.targets.height_mm, 50.0)
+        self.assertTrue(axis["fault"])
+        self.assertEqual(axis["target_confirm_reason"], "motion-timeout")
+
+    def test_rtpa_home_uses_the_control_lock_for_command_serialization(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend._home_lock = threading.Lock()
+
+        self.assertIs(
+            dashboard_server.RtpaMotionBackend._home_command_lock(backend),
+            backend._lock,
+        )
+
+    def test_rtpa_home_timeout_after_stop_request_releases_still_busy_inflight(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend.targets = dashboard_server.MotionTargets(height_mm=25.0)
+        backend._stepper_io_lock = threading.Lock()
+        now_ms = dashboard_server.monotonic_ms()
+        backend._axis_inflight = {
+            "height": {
+                "target": 100.0,
+                "started_ms": now_ms - dashboard_server.MOTION_INFLIGHT_MAX_AGE_MS - 1,
+                "last_progress_ms": now_ms - dashboard_server.MOTION_INFLIGHT_STALL_MS - 1,
+                "last_actual": 50.0,
+                "phase": "motion-timeout-stop-requested",
+                "stop_requested_ms": now_ms - dashboard_server.MOTION_STOPPED_CONFIRM_MS - 1,
+            }
+        }
+        snapshot = {
+            "motion": {
+                "height": {
+                    "actual": 50.0,
+                    "target": 100.0,
+                    "moving": True,
+                    "is_moving": True,
+                    "fault": False,
+                    "zero_valid": True,
+                    "last_result": 1,
+                    "last_error": 0,
+                    "mks_status": 0,
+                }
+            }
+        }
+
+        reconciled = dashboard_server.RtpaMotionBackend._reconcile_inflight_snapshot(backend, snapshot)
+
+        self.assertNotIn("height", backend._axis_inflight)
+        axis = reconciled["motion"]["height"]
+        self.assertTrue(axis["fault"])
+        self.assertTrue(axis["fault_latched"])
+        self.assertFalse(axis["target_confirm_pending"])
+        self.assertEqual(axis["target_confirm_reason"], "motion-timeout-stop-timeout")
+
+    def test_rtpa_home_unavailable_skip_is_not_top_level_success(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets()
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "moving": False, "fault": False},
+                "height": {"actual": 0.0, "moving": False, "fault": False},
+                "pan": {"actual": 0.0, "moving": False, "fault": False},
+                "tilt": {"actual": 0.0, "moving": False, "fault": False},
+            },
+        }
+        backend._turntable_power_on_zero = lambda axis_state: {
+            "ok": True,
+            "skipped": "turntable axis unavailable",
+        }
+
+        result = dashboard_server.RtpaMotionBackend.home_axes(backend, ("turntable",))
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["results"]["turntable"]["ok"])
+        self.assertIn("unavailable", result["results"]["turntable"]["error"])
+        self.assertIn("errors", result)
+
     def test_rtpa_backend_does_not_clear_gimbal_for_bad_param_latch(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
@@ -2499,7 +4426,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(calls, [("move", 0, -28000)])
         self.assertEqual(result["results"]["pan"]["target"], 28.0)
 
-    def test_rtpa_backend_projects_low_height_tilt_to_non_negative(self) -> None:
+    def test_rtpa_backend_blocks_low_height_negative_tilt_without_dispatch(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets(height_mm=10.0, pan_deg=0.0, tilt_deg=0.0)
@@ -2527,11 +4454,12 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         result = dashboard_server.RtpaMotionBackend.apply_control(backend, {"tilt": -10.0})
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(calls, [(1, 0)])
-        self.assertEqual(result["results"]["tilt"]["target"], 0.0)
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertFalse(result["results"]["tilt"]["ok"])
+        self.assertEqual(result["results"]["tilt"]["state"], "blocked")
+        self.assertIn("Tilt", result["results"]["tilt"]["error"])
         self.assertEqual(backend.targets.tilt_deg, 0.0)
-        self.assertIn("低位防撞", result["warnings"][0])
 
     def test_rtpa_backend_blocks_low_height_pan_when_tilt_axis_untrusted(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -2707,6 +4635,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             "target_confirm_reason": "feedback pending",
         }
 
+        dashboard_server.event_log.clear()
         result = dashboard_server.RtpaMotionBackend.move_height_relative(backend, 10.0)
 
         self.assertTrue(result["ok"])
@@ -2715,7 +4644,10 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["height"]["target"], 130.0)
         self.assertEqual(result["results"]["height"]["actual"], 120.0)
         self.assertIn("height", result["pending_axes"])
-        self.assertIn("feedback pending", result["warnings"][0])
+        self.assertNotIn("warnings", result)
+        self.assertIn("feedback pending", result["notes"][0])
+        self.assertEqual(dashboard_server.event_log[-1]["level"], "info")
+        self.assertIn("pending", dashboard_server.event_log[-1]["message"])
         self.assertEqual(backend.targets.height_mm, 120.0)
 
     def test_rtpa_height_relative_down_below_zero_clamps_to_zero(self) -> None:
@@ -2882,12 +4814,28 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         backend._motor = FakeMotor()
         backend._clear_stepper_fault = lambda axis, motor: backend._motor.clear_error_axis(motor)
-        backend._wait_height_home_confirm = lambda timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
+            "actual": 0.0,
+            "moving": False,
+            "homing": False,
+            "fault": False,
+            "zero_valid": True,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 11,
+        }
         backend.snapshot = lambda: {
             "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
             "motion": {
                 "turntable": {"actual": 0.0, "moving": False, "fault": False},
-                "height": {"actual": 25.0, "moving": False, "homing": False, "fault": False, "zero_valid": True},
+                "height": {
+                    "actual": 25.0,
+                    "moving": False,
+                    "homing": False,
+                    "fault": False,
+                    "zero_valid": True,
+                    "command_ack": 10,
+                },
                 "pan": {"actual": 0.0, "fault": False},
                 "tilt": {"actual": 0.0, "enabled": False, "fault": True, "serial_last_error": 5},
             },
@@ -2903,6 +4851,129 @@ class DashboardServerMotionTest(unittest.TestCase):
             ],
         )
         self.assertEqual(result["results"]["height"]["mode"], "home")
+
+    def test_rtpa_group_home_waits_for_both_gimbal_axes_before_height_home(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=25.0, pan_deg=-0.1, tilt_deg=-0.4)
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._linux_gimbal_enabled = lambda: False
+        calls: list[tuple[object, ...]] = []
+
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "moving": False, "fault": False},
+                "height": {"actual": 25.0, "moving": False, "fault": False, "zero_valid": False},
+                "pan": {"actual": -0.1, "target": 0.0, "moving": False, "enabled": True, "fault": False},
+                "tilt": {"actual": -0.4, "target": 0.0, "moving": False, "enabled": True, "fault": False},
+            },
+        }
+        backend._dispatch_gimbal_axis = lambda axis, target, rtthread, faulted=False: (
+            calls.append(("gimbal", axis, target)) or {"ok": True, "target": target}
+        )
+
+        def wait_gimbal(axis, target, timeout_ms=0):
+            calls.append(("wait", axis, target, timeout_ms))
+            return {
+                "actual": 0.0,
+                "target": target,
+                "moving": False,
+                "enabled": True,
+                "fault": False,
+                "target_confirm_target_matched": True,
+            }
+
+        backend._wait_gimbal_axis_target_reached = wait_gimbal
+        backend._prepare_height_home_gimbal = lambda rtthread, motion: (
+            calls.append(("prepare-height",)) or None
+        )
+        backend._home_stepper_axis = lambda axis, motor, state=None: (
+            calls.append(("home", axis, motor)) or {"ok": True, "target": 0.0, "mode": "home"}
+        )
+        backend._turntable_power_on_zero = lambda state=None: (
+            calls.append(("zero", "turntable"))
+            or {"ok": True, "target": 0.0, "mode": "set-zero"}
+        )
+        backend._probe_stepper_axis_available = lambda axis, motor, state: (True, "")
+
+        result = dashboard_server.RtpaMotionBackend.home_axes(
+            backend,
+            ("turntable", "height", "pan", "tilt"),
+            emit_events=False,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            calls,
+            [
+                ("gimbal", 0, 0.0),
+                ("gimbal", 1, 0.0),
+                ("wait", "pan", 0.0, dashboard_server.HEIGHT_HOME_GIMBAL_CONFIRM_TIMEOUT_MS),
+                ("wait", "tilt", 0.0, dashboard_server.HEIGHT_HOME_GIMBAL_CONFIRM_TIMEOUT_MS),
+                ("prepare-height",),
+                ("home", "height", 1),
+                ("zero", "turntable"),
+            ],
+        )
+
+    def test_rtpa_group_home_blocks_height_when_gimbal_home_does_not_settle(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=25.0, pan_deg=-0.1, tilt_deg=-0.4)
+        backend._probe_stepper_heartbeat_live = lambda: True
+        backend._linux_gimbal_enabled = lambda: False
+        calls: list[tuple[object, ...]] = []
+
+        backend.snapshot = lambda: {
+            "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
+            "motion": {
+                "turntable": {"actual": 0.0, "moving": False, "fault": False},
+                "height": {"actual": 25.0, "moving": False, "fault": False, "zero_valid": False},
+                "pan": {"actual": -0.1, "target": 0.0, "moving": True, "enabled": True, "fault": False},
+                "tilt": {"actual": -0.4, "target": 0.0, "moving": False, "enabled": True, "fault": False},
+            },
+        }
+        backend._dispatch_gimbal_axis = lambda axis, target, rtthread, faulted=False: (
+            calls.append(("gimbal", axis, target)) or {"ok": True, "target": target}
+        )
+
+        def wait_gimbal(axis, target, timeout_ms=0):
+            calls.append(("wait", axis, target, timeout_ms))
+            return {
+                "actual": -0.1 if axis == "pan" else 0.0,
+                "target": target,
+                "moving": axis == "pan",
+                "enabled": True,
+                "fault": False,
+                "target_confirm_target_matched": axis != "pan",
+            }
+
+        backend._wait_gimbal_axis_target_reached = wait_gimbal
+        backend._prepare_height_home_gimbal = lambda rtthread, motion: (
+            calls.append(("prepare-height",)) or None
+        )
+        backend._home_stepper_axis = lambda axis, motor, state=None: (
+            calls.append(("home", axis, motor)) or {"ok": True, "target": 0.0, "mode": "home"}
+        )
+        backend._turntable_power_on_zero = lambda state=None: {
+            "ok": True,
+            "target": 0.0,
+            "mode": "set-zero",
+        }
+        backend._probe_stepper_axis_available = lambda axis, motor, state: (True, "")
+
+        result = dashboard_server.RtpaMotionBackend.home_axes(
+            backend,
+            ("turntable", "height", "pan", "tilt"),
+            emit_events=False,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("height", result["results"])
+        self.assertIn("gimbal home did not settle", result["results"]["height"]["error"])
+        self.assertNotIn(("prepare-height",), calls)
+        self.assertNotIn(("home", "height", 1), calls)
 
     def test_rtpa_height_home_corrects_negative_tilt_before_hardware_home(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -2928,17 +4999,22 @@ class DashboardServerMotionTest(unittest.TestCase):
             "moving": False,
             "fault": False,
         }
-        backend._wait_height_home_confirm = lambda timeout_ms: {
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
             "actual": 0.0,
             "zero_valid": True,
             "moving": False,
+            "homing": False,
+            "fault": False,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 11,
         }
 
         snapshots = [
             {
                 "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
                 "motion": {
-                    "height": {"actual": 125.0, "moving": False, "fault": False, "zero_valid": True},
+                    "height": {"actual": 125.0, "moving": False, "fault": False, "zero_valid": True, "command_ack": 10},
                     "pan": {"actual": 0.0, "target": 0.0, "enabled": True, "fault": False},
                     "tilt": {"actual": -0.4, "target": 0.0, "enabled": True, "fault": False},
                 },
@@ -2946,7 +5022,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             {
                 "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
                 "motion": {
-                    "height": {"actual": 125.0, "moving": False, "fault": False, "zero_valid": True},
+                    "height": {"actual": 125.0, "moving": False, "fault": False, "zero_valid": True, "command_ack": 10},
                     "pan": {"actual": 0.0, "target": 0.0, "enabled": True, "fault": False},
                     "tilt": {"actual": 0.9, "target": 1.0, "enabled": True, "fault": False},
                 },
@@ -2954,7 +5030,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             {
                 "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
                 "motion": {
-                    "height": {"actual": 0.0, "moving": False, "fault": False, "zero_valid": True},
+                    "height": {"actual": 0.0, "moving": False, "fault": False, "zero_valid": True, "command_ack": 11},
                     "pan": {"actual": 0.0, "target": 0.0, "enabled": True, "fault": False},
                     "tilt": {"actual": 0.9, "target": 1.0, "enabled": True, "fault": False},
                 },
@@ -2995,10 +5071,15 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         backend._motor = FakeMotor()
         backend._clear_stepper_fault = lambda axis, motor: None
-        backend._wait_height_home_confirm = lambda timeout_ms: {
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
             "actual": 0.0,
             "zero_valid": False,
             "moving": False,
+            "homing": False,
+            "fault": False,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 10,
             "zero_sync_pending": True,
         }
         backend._linux_gimbal_enabled = lambda: False
@@ -3006,7 +5087,14 @@ class DashboardServerMotionTest(unittest.TestCase):
             "rtthread": {"stepper_abi": "live", "gimbal_abi": "heartbeat-stopped"},
             "motion": {
                 "turntable": {"actual": 0.0, "moving": False, "fault": False},
-                "height": {"actual": 0.0, "moving": False, "homing": False, "fault": False, "zero_valid": False},
+                "height": {
+                    "actual": 0.0,
+                    "moving": False,
+                    "homing": False,
+                    "fault": False,
+                    "zero_valid": False,
+                    "command_ack": 10,
+                },
                 "pan": {"actual": 0.0, "fault": True},
                 "tilt": {"actual": 0.0, "fault": True},
             },
@@ -3018,7 +5106,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["height"].get("state"), "pending")
         self.assertEqual(result["results"]["height"].get("zero_sync"), "pending")
         self.assertNotIn("failed_axes", result)
-        self.assertEqual(backend.targets.height_mm, 0.0)
+        self.assertEqual(backend.targets.height_mm, 12.0)
         self.assertEqual(calls, [("home", 1, 800, 512)])
 
     def test_rtpa_height_home_returns_pending_while_home_is_still_running(self) -> None:
@@ -3042,13 +5130,18 @@ class DashboardServerMotionTest(unittest.TestCase):
         backend._motor = FakeMotor()
         backend._clear_stepper_fault = lambda axis, motor: backend._motor.clear_error_axis(motor)
 
-        def wait_height_home_confirm(timeout_ms: int) -> dict[str, object]:
+        def wait_height_home_confirm(command_ack_before: int, timeout_ms: int) -> dict[str, object]:
+            self.assertEqual(command_ack_before, 10)
             confirm_timeouts.append(timeout_ms)
             return {
                 "actual": 25.0,
                 "zero_valid": False,
                 "moving": True,
                 "homing": True,
+                "fault": False,
+                "last_result": 1,
+                "last_error": 0,
+                "command_ack": 11,
                 "home_confirm_pending": True,
             }
 
@@ -3058,7 +5151,14 @@ class DashboardServerMotionTest(unittest.TestCase):
             "rtthread": {"stepper_abi": "live", "gimbal_abi": "heartbeat-stopped"},
             "motion": {
                 "turntable": {"actual": 0.0, "moving": False, "fault": False},
-                "height": {"actual": 25.0, "moving": False, "homing": False, "fault": False, "zero_valid": True},
+                "height": {
+                    "actual": 25.0,
+                    "moving": False,
+                    "homing": False,
+                    "fault": False,
+                    "zero_valid": True,
+                    "command_ack": 10,
+                },
                 "pan": {"actual": 0.0, "fault": True},
                 "tilt": {"actual": 0.0, "fault": True},
             },
@@ -3071,6 +5171,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["height"].get("home_confirm"), "pending")
         self.assertEqual(confirm_timeouts, [dashboard_server.HEIGHT_HOME_WEB_CONFIRM_TIMEOUT_MS])
         self.assertEqual(calls, [("home", 1)])
+        self.assertEqual(backend.targets.height_mm, 25.0)
 
     def test_rtpa_height_home_uses_hardware_home_even_when_already_at_physical_zero(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -3097,13 +5198,29 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         backend._motor = FakeMotor()
         backend._clear_stepper_fault = lambda axis, motor: None
-        backend._wait_height_home_confirm = lambda timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
+            "actual": 0.0,
+            "moving": False,
+            "homing": False,
+            "fault": False,
+            "zero_valid": True,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 11,
+        }
         backend._linux_gimbal_enabled = lambda: False
         backend.snapshot = lambda: {
             "rtthread": {"stepper_abi": "live", "gimbal_abi": "live"},
             "motion": {
                 "turntable": {"actual": 0.0, "moving": False, "fault": False},
-                "height": {"actual": 0.0, "moving": False, "homing": False, "fault": False, "zero_valid": False},
+                "height": {
+                    "actual": 0.0,
+                    "moving": False,
+                    "homing": False,
+                    "fault": False,
+                    "zero_valid": False,
+                    "command_ack": 10,
+                },
                 "pan": {"actual": 0.0, "fault": True},
                 "tilt": {"actual": 0.0, "enabled": False, "fault": True, "serial_last_error": 5},
             },
@@ -3192,15 +5309,17 @@ class DashboardServerMotionTest(unittest.TestCase):
             "homing": False,
             "fault": False,
             "zero_valid": False,
+            "command_ack": 7,
         }
         backend._sync_height_software_zero = (
             lambda actual, reason, timeout_ms: sync_calls.append((actual, reason, timeout_ms))
         )
 
-        with self.assertRaisesRegex(RuntimeError, "did not confirm zero_valid"):
-            dashboard_server.RtpaMotionBackend._wait_height_home_confirm(backend, 0)
+        result = dashboard_server.RtpaMotionBackend._wait_height_home_confirm(backend, 7, 0)
 
         self.assertEqual(sync_calls, [])
+        self.assertTrue(result["home_confirm_pending"])
+        self.assertFalse(result["zero_valid"])
 
     def test_height_target_reached_requires_zero_valid_to_remain_true(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -3301,6 +5420,16 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertIn("急停", text)
         self.assertNotIn("CAN 总线没有应答", text)
 
+    def test_height_home_alignment_error_is_not_reported_as_can_no_reply(self) -> None:
+        text = dashboard_server.RtpaMotionBackend._motion_error_text(
+            RuntimeError("rtpa_motor_home failed: 6"),
+            transport="can",
+        )
+
+        self.assertIn("stale following-error", text)
+        self.assertIn("alignment verification failed", text)
+        self.assertNotIn("CAN 总线没有应答", text)
+
     def test_rtpa_turntable_relative_move_uses_actual_plus_delta_absolute_target(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
@@ -3315,6 +5444,7 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("move-abs-turntable", mdeg, rpm, timeout_ms))
 
         backend._motor = FakeMotor()
+        confirm_timeouts: list[int] = []
 
         def snapshot():
             return {
@@ -3327,16 +5457,24 @@ class DashboardServerMotionTest(unittest.TestCase):
             }
 
         backend.snapshot = snapshot
-        backend._wait_axis_target_reached = lambda axis, target, tolerance, timeout_ms: {
-            "actual": target,
-            "target_confirm_pending": False,
-        }
+
+        def wait_axis(axis, target, tolerance, timeout_ms):
+            confirm_timeouts.append(timeout_ms)
+            return {
+                "actual": target - 0.2,
+                "target_confirm_pending": False,
+            }
+
+        backend._wait_axis_target_reached = wait_axis
 
         result = dashboard_server.RtpaMotionBackend.move_turntable_relative(backend, 45.0)
 
         self.assertTrue(result["ok"])
         self.assertEqual(calls, [("move-abs-turntable", 135000, 500, 30000)])
+        self.assertEqual(confirm_timeouts, [dashboard_server.MOTION_DISPATCH_GRACE_MS])
         self.assertEqual(result["results"]["turntable"]["mode"], "absolute-from-relative")
+        self.assertEqual(result["results"]["turntable"]["target"], 135.0)
+        self.assertEqual(result["results"]["turntable"]["actual"], 134.8)
         self.assertEqual(backend.targets.turntable_deg, 135.0)
 
     def test_rtpa_turntable_relative_target_keeps_signed_angle_after_negative_move(self) -> None:
@@ -3485,7 +5623,8 @@ class DashboardServerMotionTest(unittest.TestCase):
         reconciled = backend._reconcile_inflight_snapshot(snapshot)
 
         self.assertNotIn("turntable", backend._axis_inflight)
-        self.assertAlmostEqual(backend.targets.turntable_deg, 9.91)
+        self.assertAlmostEqual(backend.targets.turntable_deg, 10.0)
+        self.assertAlmostEqual(reconciled["motion"]["turntable"]["target"], 10.0)
         self.assertAlmostEqual(reconciled["motion"]["turntable"]["actual"], 9.91)
 
     def test_rtpa_turntable_timeout_with_space_reason_rolls_back_stale_target(self) -> None:
@@ -3807,7 +5946,7 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertEqual(calls, [("turntable", "height", "pan", "tilt")])
 
-    def test_rtpa_home_sets_turntable_zero_and_homes_linear_axis(self) -> None:
+    def test_rtpa_group_home_blocks_height_when_requested_gimbal_is_unavailable(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -3833,7 +5972,7 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("home", motor, current_ma, offset_counts, timeout_ms))
 
         backend._motor = FakeMotor()
-        backend._wait_height_home_confirm = lambda timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "live",
@@ -3851,9 +5990,9 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertTrue(result["partial_ok"])
-        self.assertEqual(result["successful_axes"], ["height", "turntable"])
-        self.assertEqual(result["failed_axes"], ["pan", "tilt"])
-        self.assertIn(("home", 1, 800, 512, 30000), calls)
+        self.assertEqual(result["successful_axes"], ["turntable"])
+        self.assertEqual(result["failed_axes"], ["pan", "tilt", "height"])
+        self.assertNotIn(("home", 1, 800, 512, 30000), calls)
         self.assertNotIn(("home", 0, 0, 0, 30000), calls)
         self.assertNotIn(("stop", 0, None, None, None), calls)
         self.assertIn(("set-zero", 0, None, None, None), calls)
@@ -3861,7 +6000,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["turntable"]["zero_sync"], "rt-thread")
         self.assertEqual(result["results"]["pan"]["skipped"], "gimbal ABI unavailable")
 
-    def test_rtpa_home_axes_homes_linux_serial_gimbal_when_stepper_heartbeat_stopped(self) -> None:
+    def test_rtpa_home_axes_does_not_home_linux_serial_gimbal_without_rt_feedback(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets(pan_deg=31.0, tilt_deg=-18.0)
@@ -3869,6 +6008,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         backend._gimbal_power_mw = 1000
         backend._move_timeout_ms = 30000
         backend._probe_stepper_heartbeat_live = lambda: False
+        backend._probe_gimbal_heartbeat_live = lambda: False
         calls: list[tuple[str, int, int]] = []
 
         class FakeSerialGimbal:
@@ -3899,20 +6039,15 @@ class DashboardServerMotionTest(unittest.TestCase):
         )
 
         self.assertFalse(result["ok"])
-        self.assertTrue(result["partial_ok"])
-        self.assertEqual(result["successful_axes"], ["pan", "tilt"])
-        self.assertEqual(result["failed_axes"], ["height", "turntable"])
-        self.assertEqual(calls, [("linux-serial", 0, 0), ("linux-serial", 1, 0)])
-        self.assertEqual(result["results"]["pan"]["mode"], "home")
-        self.assertEqual(result["results"]["tilt"]["mode"], "home")
-        self.assertEqual(result["results"]["pan"]["backend"], "linux-serial")
-        self.assertEqual(result["results"]["tilt"]["backend"], "linux-serial")
+        self.assertFalse(result.get("partial_ok", False))
+        self.assertEqual(result.get("successful_axes", []), [])
+        self.assertEqual(result["failed_axes"], ["pan", "tilt", "height", "turntable"])
+        self.assertEqual(calls, [])
+        self.assertIn("trusted position feedback", result["results"]["pan"]["error"])
+        self.assertIn("trusted position feedback", result["results"]["tilt"]["error"])
         self.assertIn("RT-Thread heartbeat stopped", result["results"]["height"]["error"])
         self.assertIn("RT-Thread heartbeat stopped", result["results"]["turntable"]["error"])
-        self.assertEqual(dashboard_server.event_log[-1]["level"], "warn")
-        self.assertIn("成功=云台 Pan, 云台 Tilt", dashboard_server.event_log[-1]["message"])
-        self.assertIn("失败=高度轴", dashboard_server.event_log[-1]["message"])
-        self.assertIn("转盘", dashboard_server.event_log[-1]["message"])
+        self.assertEqual(dashboard_server.event_log[-1]["level"], "error")
 
     def test_rtpa_turntable_zero_sends_rtthread_set_zero(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -3963,7 +6098,7 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("home", motor))
 
         backend._motor = FakeMotor()
-        backend._wait_height_home_confirm = lambda timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "live",
@@ -3984,7 +6119,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertEqual(result["results"]["height"]["state"], "busy")
         self.assertNotIn("errors", result)
 
-    def test_rtpa_home_clears_only_requested_stepper_axis(self) -> None:
+    def test_rtpa_height_home_does_not_preclear_fault_snapshot(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -4004,7 +6139,16 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("home", motor))
 
         backend._motor = FakeMotor()
-        backend._wait_height_home_confirm = lambda timeout_ms: {"actual": 0.0, "zero_valid": True, "moving": False}
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
+            "actual": 0.0,
+            "moving": False,
+            "homing": False,
+            "fault": False,
+            "zero_valid": True,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 11,
+        }
         backend.snapshot = lambda: {
             "rtthread": {
                 "stepper_abi": "live",
@@ -4012,7 +6156,7 @@ class DashboardServerMotionTest(unittest.TestCase):
             },
             "motion": {
                 "turntable": {"actual": 0.0, "moving": False, "fault": False},
-                "height": {"actual": 0.0, "moving": False, "fault": True},
+                "height": {"actual": 0.0, "moving": False, "fault": True, "command_ack": 10},
                 "pan": {"actual": 0.0, "fault": True},
                 "tilt": {"actual": 0.0, "fault": True},
             },
@@ -4021,7 +6165,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         result = dashboard_server.RtpaMotionBackend.home_axes(backend, ("height",))
 
         self.assertTrue(result["ok"])
-        self.assertEqual(calls, [("clear-axis", 1), ("home", 1)])
+        self.assertEqual(calls, [("home", 1)])
 
     def test_rtpa_height_home_skips_clear_error_when_axis_is_healthy(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -4041,11 +6185,15 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("home", motor))
 
         backend._motor = FakeMotor()
-        backend._wait_height_home_confirm = lambda timeout_ms: {
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
             "actual": 25.0,
             "zero_valid": False,
             "moving": True,
             "homing": True,
+            "fault": False,
+            "last_result": 1,
+            "last_error": 0,
+            "command_ack": 11,
             "home_confirm_pending": True,
         }
         backend.snapshot = lambda: {
@@ -4064,6 +6212,7 @@ class DashboardServerMotionTest(unittest.TestCase):
                     "last_error": 0,
                     "mks_status": 0,
                     "zero_valid": True,
+                    "command_ack": 10,
                 },
                 "pan": {"actual": 0.0, "fault": True},
                 "tilt": {"actual": 0.0, "fault": True},
@@ -4129,7 +6278,7 @@ class DashboardServerMotionTest(unittest.TestCase):
         self.assertTrue(snapshot["motion"]["height"]["fault"])
         self.assertFalse(snapshot["motion"]["turntable"]["fault"])
 
-    def test_rtpa_snapshot_does_not_display_moving_stepper_axis_as_fault(self) -> None:
+    def test_rtpa_snapshot_keeps_moving_stepper_fault_visible(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -4172,8 +6321,67 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         self.assertEqual(clear_calls, [])
         self.assertTrue(snapshot["motion"]["height"]["moving"])
-        self.assertFalse(snapshot["motion"]["height"]["fault"])
+        self.assertTrue(snapshot["motion"]["height"]["fault"])
         self.assertTrue(snapshot["motion"]["height"]["fault_latched"])
+
+    def test_rtpa_snapshot_new_clean_ack_releases_historical_stepper_result_fault(self) -> None:
+        backend = object.__new__(dashboard_server.RtpaMotionBackend)
+        backend._lock = threading.RLock()
+        backend.targets = dashboard_server.MotionTargets(height_mm=20.0)
+        backend._last_stepper_heartbeat = None
+        backend._last_stepper_heartbeat_ms = dashboard_server.monotonic_ms()
+        backend._stepper_stale = False
+        backend._gimbal_available = True
+        backend._gimbal_serial = None
+
+        class FakeMotor:
+            def __init__(self) -> None:
+                self.reads = 0
+
+            def status(self) -> dict[str, object]:
+                self.reads += 1
+                clean = self.reads > 1
+                return {
+                    "heartbeat": 10 + self.reads,
+                    "last_seq": 20 + self.reads,
+                    "last_ack": 20 + self.reads,
+                    "last_result": 0 if clean else 5,
+                    "last_error": 0 if clean else 5,
+                    "motors": [
+                        {
+                            "actual_mdeg": 0,
+                            "enabled": 1,
+                            "is_moving": 0,
+                            "homing": 0,
+                            "zero_valid": 1,
+                            "last_result": 0,
+                            "last_error": 0,
+                            "mks_status": 0,
+                        },
+                        {
+                            "actual_linear_um": 20000,
+                            "enabled": 1,
+                            "is_moving": 0,
+                            "homing": 0,
+                            "zero_valid": 1,
+                            "last_result": 5,
+                            "last_error": 5,
+                            "mks_status": 0,
+                        },
+                    ],
+                }
+
+            def gimbal_status(self) -> dict[str, object]:
+                return {"available": False, "heartbeat": 0, "axes": []}
+
+        backend._motor = FakeMotor()
+
+        failed = dashboard_server.RtpaMotionBackend._hardware_snapshot(backend)
+        recovered = dashboard_server.RtpaMotionBackend._hardware_snapshot(backend)
+
+        self.assertTrue(failed["motion"]["height"]["fault"])
+        self.assertFalse(recovered["motion"]["height"]["fault"])
+        self.assertTrue(recovered["motion"]["height"]["result_historical"])
 
     def test_rtpa_snapshot_does_not_treat_cumulative_can_error_count_as_live_fault(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -4457,13 +6665,18 @@ class DashboardServerMotionTest(unittest.TestCase):
 
         result = dashboard_server.RtpaMotionBackend.home_axes(backend, ("turntable", "height"))
 
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"])
         self.assertIn(("read-pos", 1), calls)
         self.assertNotIn(("set-zero", 1), calls)
+        self.assertNotIn(("clear-error-axis", 1), calls)
         self.assertIn(("home", 1), calls)
-        self.assertIn("height", result["failed_axes"])
+        self.assertEqual(result["results"]["height"]["state"], "pending")
+        self.assertTrue(result["results"]["height"]["accepted"])
+        self.assertTrue(result["results"]["height"]["dispatched"])
+        self.assertIn("height", result["pending_axes"])
+        self.assertNotIn("failed_axes", result)
 
-    def test_rtpa_home_stepper_axis_stops_after_clear_fault_failure(self) -> None:
+    def test_rtpa_height_home_bypasses_failing_clear_and_dispatches_home(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
         backend._lock = threading.RLock()
         backend.targets = dashboard_server.MotionTargets()
@@ -4483,14 +6696,30 @@ class DashboardServerMotionTest(unittest.TestCase):
                 calls.append(("home", motor, offset_counts))
 
         backend._motor = FakeMotor()
+        backend._wait_height_home_confirm = lambda _command_ack_before, timeout_ms: {
+            "actual": 0.0,
+            "moving": False,
+            "homing": False,
+            "fault": False,
+            "zero_valid": True,
+            "last_result": 0,
+            "last_error": 0,
+            "command_ack": 11,
+        }
 
         try:
-            with self.assertRaisesRegex(RuntimeError, "home fault clear failed"):
-                dashboard_server.RtpaMotionBackend._home_stepper_axis(backend, "height", 1)
+            result = dashboard_server.RtpaMotionBackend._home_stepper_axis(
+                backend,
+                "height",
+                1,
+                {"actual": 120.0, "fault": True, "zero_valid": False, "command_ack": 10},
+            )
         finally:
             dashboard_server.event_log[:] = old_event_log
 
-        self.assertEqual(calls, [("clear-error-axis", 1)])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(calls, [("home", 1, 512)])
 
     def test_stepper_heartbeat_probe_accepts_recent_unchanged_heartbeat(self) -> None:
         backend = object.__new__(dashboard_server.RtpaMotionBackend)
@@ -4795,10 +7024,11 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
         self.assertIn("warnings.append", skip_fn)
         self.assertNotIn("errors.append", skip_fn)
 
-    def test_low_height_descent_rejects_any_negative_tilt(self) -> None:
+    def test_low_height_descent_uses_servo_feedback_tolerance(self) -> None:
         dashboard_source = (DASHBOARD_ROOT / "dashboard_server.py").read_text(encoding="utf-8")
         stepper_source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
 
+        self.assertIn("GIMBAL_SAFE_TILT_MIN_DEG = -0.5", dashboard_source)
         self.assertIn("tilt_actual < GIMBAL_SAFE_TILT_MIN_DEG", dashboard_source)
         self.assertIn("tilt->actual_mdeg < RTPA_MKS_SAFE_TILT_MIN_MDEG", stepper_source)
         self.assertNotIn("RTPA_MKS_SAFE_TILT_TOL_MDEG", stepper_source)
@@ -4869,18 +7099,20 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
         send_fn = source[send_start:send_end]
 
         self.assertIn("uint32_t timeout_ms = ctx->timeout_ms;", send_fn)
+        self.assertIn("uint32_t ack_timeout_ms;", send_fn)
         self.assertIn("if (src->timeout_ms != 0U)", send_fn)
         self.assertIn("timeout_ms = src->timeout_ms;", send_fn)
-        self.assertIn("wait_ack(block, seq, timeout_ms)", send_fn)
+        self.assertIn("ack_timeout_ms = rtpa_cmd_timeout_remaining(&lock);", send_fn)
+        self.assertIn("wait_ack(block, seq, ack_timeout_ms)", send_fn)
 
     def test_linear_home_completion_rearms_driver_before_success(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
 
         self.assertIn("static rt_bool_t rtpa_stepper_complete_linear_home_locked", source)
-        blind_wait = source.index("blind wait done, verify driver before success")
-        complete_call = source.index("rtpa_stepper_complete_linear_home_locked(motor_id)", blind_wait)
-        finish_call = source.index("rtpa_stepper_finish_home_locked(motor_id)", blind_wait)
-        fail_call = source.index("rtpa_stepper_fail_motion_locked(motor_id", blind_wait)
+        stopped_transition = source.index("home protocol complete and F1 stopped")
+        complete_call = source.index("rtpa_stepper_complete_linear_home_locked(motor_id)", stopped_transition)
+        finish_call = source.index("rtpa_stepper_finish_home_locked(motor_id)", stopped_transition)
+        fail_call = source.index("rtpa_stepper_fail_motion_locked(motor_id", stopped_transition)
 
         self.assertLess(complete_call, finish_call)
         self.assertLess(complete_call, fail_call)
@@ -4905,17 +7137,20 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
         self.assertIn("was_homing", fail_fn)
         self.assertIn("motor->zero_valid = RT_FALSE;", fail_fn)
 
-    def test_mks_recovery_uses_soft_reboot_after_no_response(self) -> None:
+    def test_mks_recovery_never_soft_reboots_after_no_response(self) -> None:
         stepper_source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
         can_source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_mks_servo_can.c").read_text(encoding="utf-8")
 
-        recover_start = stepper_source.index("static rt_bool_t rtpa_stepper_recover_driver_locked")
+        recover_start = stepper_source.index(
+            "static rt_bool_t rtpa_stepper_recover_driver_locked(rt_uint32_t motor_id, const char *reason)\n{"
+        )
         recover_end = stepper_source.index("static rt_uint32_t rtpa_stepper_probe_driver_error_locked", recover_start)
         recover_fn = stepper_source[recover_start:recover_end]
 
         self.assertIn("#define RTPA_MKS_CMD_REBOOT          0x41U", can_source)
         self.assertIn("int rtpa_mks_servo_can_reboot", can_source)
-        self.assertIn("rtpa_stepper_reboot_driver_locked(motor_id", recover_fn)
+        self.assertNotIn("rtpa_mks_servo_can_reboot", recover_fn)
+        self.assertNotIn("rtpa_stepper_reboot_driver_locked", recover_fn)
 
     def test_linear_home_does_not_reboot_driver_before_gohome(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
@@ -4930,17 +7165,17 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
         self.assertNotIn("rtpa_mks_servo_can_reboot", home_fn)
         self.assertLess(params_call, home_call)
 
-    def test_reboot_driver_clears_stall_before_soft_reboot(self) -> None:
+    def test_soft_reboot_is_only_exported_as_explicit_msh_maintenance(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
 
-        helper_start = source.index("static rt_bool_t rtpa_stepper_reboot_driver_locked(rt_uint32_t motor_id, const char *reason)\n{")
-        helper_end = source.index("static rt_bool_t rtpa_stepper_confirm_linear_zero_locked", helper_start)
+        helper_start = source.index("static int mks_reboot_axis(rt_uint32_t motor)\n{")
+        helper_end = source.index("static int mks_reboot0", helper_start)
         helper_fn = source[helper_start:helper_end]
 
-        self.assertIn("rtpa_mks_servo_can_clear_stall(&motor->cfg)", helper_fn)
-        clear_call = helper_fn.index("rtpa_mks_servo_can_clear_stall(&motor->cfg)")
-        reboot_call = helper_fn.index("rtpa_mks_servo_can_reboot(&motor->cfg)")
-        self.assertLess(clear_call, reboot_call)
+        self.assertEqual(source.count("rtpa_mks_servo_can_reboot(&cfg)"), 1)
+        self.assertIn("rtpa_mks_servo_can_reboot(&cfg)", helper_fn)
+        self.assertIn("MSH_CMD_EXPORT(mks_reboot0", source)
+        self.assertIn("MSH_CMD_EXPORT(mks_reboot1", source)
 
     def test_linear_home_has_no_unconditional_soft_reboot_path(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
@@ -4961,7 +7196,7 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
 
         prepare_start = stepper_source.index("static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex")
         probe_call = stepper_source.index("rtpa_stepper_probe_driver_error_locked", prepare_start)
-        reply_call = stepper_source.index("rtpa_mks_servo_can_set_reply_mode", prepare_start)
+        reply_call = stepper_source.index("rtpa_mks_servo_can_restore_home_reply_mode_once", prepare_start)
 
         self.assertIn("#define RTPA_MKS_CMD_REPLY_MODE      0x8CU", can_source)
         self.assertIn("int rtpa_mks_servo_can_set_reply_mode", can_source)
@@ -4969,11 +7204,18 @@ class RtThreadStepperFirmwareConfigTest(unittest.TestCase):
 
     def test_turntable_home_short_circuits_before_can_prepare(self) -> None:
         source = (ROOT / "bsp" / "rockchip" / "rk3588-64" / "applications" / "rtpa_stepper.c").read_text(encoding="utf-8")
-        home_start = source.index("static rt_uint32_t rtpa_stepper_home_locked")
-        turntable_guard = source.index("cmd->motor == RTPA_STEPPER_MOTOR_TURNTABLE", home_start)
-        prepare_call = source.index("rtpa_stepper_prepare_motor_locked_ex(cmd->motor", home_start)
+        home_start = source.index(
+            "static rt_uint32_t rtpa_stepper_home_locked(const struct rtpa_stepper_cmd *cmd)\n{"
+        )
+        home_end = source.index("static rt_uint32_t rtpa_stepper_set_zero_locked", home_start)
+        home_fn = source[home_start:home_end]
+        turntable_guard = home_fn.index("motor_id == RTPA_STEPPER_MOTOR_TURNTABLE")
+        turntable_return = home_fn.index("return motor->last_result;", turntable_guard)
+        linear_prepare = home_fn.index("rtpa_stepper_hw_init_locked", turntable_return)
 
-        self.assertLess(turntable_guard, prepare_call)
+        self.assertNotIn("rtpa_stepper_prepare_motor_locked_ex", home_fn)
+        self.assertLess(turntable_guard, turntable_return)
+        self.assertLess(turntable_return, linear_prepare)
 
 
 class CameraStatusMonitorTest(unittest.TestCase):
@@ -4985,6 +7227,180 @@ class CameraStatusMonitorTest(unittest.TestCase):
     def tearDown(self) -> None:
         dashboard_server.read_xtion_stream_status = self._old_stream_status
         dashboard_server.event_log[:] = self._old_event_log
+
+    def test_restart_command_uses_phase_specific_usb_mode_and_90_second_budget(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        def fake_run(command, **kwargs):
+            calls.append({"command": command, **kwargs})
+            return dashboard_server.subprocess.CompletedProcess(command, 0, "started", "")
+
+        with TemporaryDirectory() as tempdir:
+            old_xtion_dir = dashboard_server.XTion_DIR
+            dashboard_server.XTion_DIR = Path(tempdir)
+            start_script = dashboard_server.XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
+            start_script.parent.mkdir(parents=True)
+            start_script.write_text("#!/bin/sh\n", encoding="ascii")
+            try:
+                with mock.patch.object(
+                    dashboard_server,
+                    "_run_camera_restart_command",
+                    side_effect=fake_run,
+                ):
+                    process_result = dashboard_server._restart_camera_stream_unlocked(
+                        "status unavailable",
+                        {"recovery_stage": "process-restart"},
+                    )
+                    usb_result = dashboard_server._restart_camera_stream_unlocked(
+                        "OpenNI no devices found",
+                        {"recovery_stage": "device-authorized-reset"},
+                    )
+            finally:
+                dashboard_server.XTion_DIR = old_xtion_dir
+
+        self.assertTrue(process_result["ok"])
+        self.assertTrue(usb_result["ok"])
+        self.assertEqual([call["env"]["XTION_RESET_USB"] for call in calls], ["0", "1"])
+        self.assertTrue(all(float(call["timeout"]) >= 90.0 for call in calls))
+        self.assertTrue(all(call["command"][:2] != ["bash", "-lc"] for call in calls))
+
+    def test_restart_exit_42_preserves_real_vbus_failure_code_and_boundary(self) -> None:
+        stderr = (
+            "state=VBUS_POWER_CYCLE_REQUIRED device=3-1 "
+            "reason=descriptor-timeout--110-and-unable-to-enumerate; "
+            "safe software logic reset failed; authorized/disable is not a physical 5V power cut"
+        )
+
+        with TemporaryDirectory() as tempdir:
+            old_xtion_dir = dashboard_server.XTion_DIR
+            dashboard_server.XTion_DIR = Path(tempdir)
+            start_script = dashboard_server.XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
+            start_script.parent.mkdir(parents=True)
+            start_script.write_text("#!/bin/sh\n", encoding="ascii")
+            try:
+                completed = dashboard_server.subprocess.CompletedProcess(
+                    [str(start_script)], 42, "", stderr
+                )
+                with mock.patch.object(
+                    dashboard_server,
+                    "_run_camera_restart_command",
+                    return_value=completed,
+                ):
+                    result = dashboard_server._restart_camera_stream_unlocked(
+                        "OpenNI no devices found",
+                        {"recovery_stage": "device-authorized-reset"},
+                    )
+            finally:
+                dashboard_server.XTion_DIR = old_xtion_dir
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], dashboard_server.VBUS_POWER_CYCLE_REQUIRED)
+        self.assertEqual(result["exit_code"], 42)
+        self.assertIn("device=3-1", result["message"])
+        self.assertIn("not a physical 5V power cut", result["message"])
+
+    def test_restart_exit_43_preserves_dmesg_window_unavailable_code(self) -> None:
+        stderr = (
+            "state=DMESG_WINDOW_UNAVAILABLE device=3-1 dmesg_window=unavailable; "
+            "refusing to infer VBUS state from unbounded kernel history"
+        )
+
+        with TemporaryDirectory() as tempdir:
+            old_xtion_dir = dashboard_server.XTion_DIR
+            dashboard_server.XTion_DIR = Path(tempdir)
+            start_script = dashboard_server.XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
+            start_script.parent.mkdir(parents=True)
+            start_script.write_text("#!/bin/sh\n", encoding="ascii")
+            try:
+                completed = dashboard_server.subprocess.CompletedProcess(
+                    [str(start_script)], 43, "", stderr
+                )
+                with mock.patch.object(
+                    dashboard_server,
+                    "_run_camera_restart_command",
+                    return_value=completed,
+                ):
+                    result = dashboard_server._restart_camera_stream_unlocked(
+                        "OpenNI no devices found",
+                        {"recovery_stage": "device-authorized-reset"},
+                    )
+            finally:
+                dashboard_server.XTion_DIR = old_xtion_dir
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], dashboard_server.DMESG_WINDOW_UNAVAILABLE)
+        self.assertEqual(result["exit_code"], 43)
+        self.assertIn("dmesg_window=unavailable", result["message"])
+        self.assertNotEqual(result["code"], dashboard_server.VBUS_POWER_CYCLE_REQUIRED)
+
+    def test_restart_timeout_terminates_gracefully_before_kill(self) -> None:
+        class FakeProcess:
+            pid = None
+            returncode = None
+
+            def __init__(self) -> None:
+                self.communicate_calls = 0
+                self.terminated = False
+                self.killed = False
+
+            def communicate(self, timeout):
+                self.communicate_calls += 1
+                if self.communicate_calls == 1:
+                    raise dashboard_server.subprocess.TimeoutExpired("camera", timeout)
+                self.returncode = 143
+                return "", "cleanup=authorized-1"
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+
+        process = FakeProcess()
+        with TemporaryDirectory() as tempdir:
+            old_xtion_dir = dashboard_server.XTion_DIR
+            dashboard_server.XTion_DIR = Path(tempdir)
+            start_script = dashboard_server.XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
+            start_script.parent.mkdir(parents=True)
+            start_script.write_text("#!/bin/sh\n", encoding="ascii")
+            try:
+                with mock.patch.object(dashboard_server.subprocess, "Popen", return_value=process):
+                    result = dashboard_server._restart_camera_stream_unlocked(
+                        "OpenNI no devices found",
+                        {"recovery_stage": "device-authorized-reset"},
+                    )
+            finally:
+                dashboard_server.XTion_DIR = old_xtion_dir
+
+        self.assertTrue(process.terminated)
+        self.assertFalse(process.killed)
+        self.assertEqual(result["exit_code"], 124)
+        self.assertIn("cleanup=authorized-1", result["message"])
+
+    def test_persistent_failure_escalates_once_then_stops_automatic_resets(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        stages: list[str | None] = []
+
+        def restart(reason, status):
+            del reason
+            stages.append(status.get("recovery_stage"))
+            return {"ok": False, "message": "OpenNI no devices found"}
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            restart_backoff_max_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=restart,
+        )
+
+        samples = [monitor.poll() for _ in range(4)]
+
+        self.assertEqual(stages, ["process-restart", "device-authorized-reset"])
+        self.assertEqual(samples[-1]["recovery"]["cycle_attempts"], 2)
+        self.assertEqual(samples[-1]["recovery"]["attempt_limit"], 2)
+        self.assertTrue(samples[-1]["recovery"]["attempts_exhausted"])
+        self.assertTrue(samples[-1]["recovery"]["device_reset_attempted"])
 
     def test_restarts_stream_after_repeated_offline_checks_and_respects_cooldown(self) -> None:
         dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
@@ -5012,6 +7428,339 @@ class CameraStatusMonitorTest(unittest.TestCase):
         self.assertEqual(fourth["recovery"]["restart_attempts"], 1)
         self.assertEqual(fourth["recovery"]["failure_count"], 1)
         self.assertEqual(restarts, ["8080 status.json unavailable"])
+
+    def test_vbus_required_latch_stops_restart_attempts_and_failure_growth(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restarts: list[str] = []
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=lambda reason, status: restarts.append(reason) or {"ok": True},
+            recovery_status_fn=lambda: "VBUS_POWER_CYCLE_REQUIRED",
+            usb_device_present_fn=lambda: False,
+        )
+
+        samples = [monitor.poll() for _ in range(5)]
+
+        self.assertTrue(all(item["state"] == "vbus_power_cycle_required" for item in samples))
+        self.assertTrue(all(item["recovery"]["failure_count"] == 0 for item in samples))
+        self.assertTrue(all(item["recovery"]["restart_attempts"] == 0 for item in samples))
+        self.assertIn("device=3-1", samples[-1]["reason"])
+        self.assertIn("descriptor timeout (-110)", samples[-1]["reason"])
+        self.assertIn("not a physical 5V power cut", samples[-1]["reason"])
+        self.assertIn("physically disconnect camera power", samples[-1]["reason"])
+        self.assertEqual(restarts, [])
+
+    def test_dmesg_window_latch_stops_automatic_retries_and_emits_explicit_event(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restarts: list[str] = []
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=lambda reason, status: restarts.append(reason) or {"ok": True},
+            recovery_status_fn=lambda: dashboard_server.DMESG_WINDOW_UNAVAILABLE,
+        )
+
+        samples = [monitor.poll() for _ in range(5)]
+
+        self.assertTrue(all(item["state"] == "dmesg_window_unavailable" for item in samples))
+        self.assertTrue(all(item["recovery"]["blocked"] for item in samples))
+        self.assertTrue(
+            all(
+                item["recovery"]["blocked_code"] == dashboard_server.DMESG_WINDOW_UNAVAILABLE
+                for item in samples
+            )
+        )
+        self.assertTrue(all(item["recovery"]["failure_count"] == 0 for item in samples))
+        self.assertTrue(all(item["recovery"]["restart_attempts"] == 0 for item in samples))
+        self.assertIn("无法建立 dmesg 判定窗口", samples[-1]["reason"])
+        self.assertIn("不能可靠判断 USB 恢复", samples[-1]["reason"])
+        self.assertTrue(
+            any("不能可靠判断 USB 恢复" in item["message"] for item in dashboard_server.event_log)
+        )
+        self.assertEqual(restarts, [])
+
+    def test_exit_43_result_immediately_blocks_followup_automatic_retries(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        marker = [""]
+        restart_calls: list[str] = []
+
+        def fail_without_dmesg_window(reason, status):
+            del status
+            restart_calls.append(reason)
+            marker[0] = dashboard_server.DMESG_WINDOW_UNAVAILABLE
+            return {
+                "ok": False,
+                "code": dashboard_server.DMESG_WINDOW_UNAVAILABLE,
+                "exit_code": 43,
+                "message": "dmesg_window=unavailable",
+            }
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=fail_without_dmesg_window,
+            recovery_status_fn=lambda: marker[0],
+        )
+
+        first = monitor.poll()
+        repeated = [monitor.poll() for _ in range(3)]
+
+        self.assertEqual(first["state"], "dmesg_window_unavailable")
+        self.assertEqual(first["reason"], dashboard_server.DMESG_WINDOW_UNAVAILABLE_REASON)
+        self.assertTrue(first["recovery"]["blocked"])
+        self.assertEqual(
+            first["recovery"]["blocked_code"], dashboard_server.DMESG_WINDOW_UNAVAILABLE
+        )
+        self.assertTrue(all(item["recovery"]["restart_attempts"] == 1 for item in repeated))
+        self.assertEqual(restart_calls, ["8080 status.json unavailable"])
+
+    def test_reenumerated_usb_clears_vbus_latch_and_restarts_immediately(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        marker = ["VBUS_POWER_CYCLE_REQUIRED"]
+        clears: list[bool] = []
+        restarts: list[str] = []
+
+        def clear_marker() -> None:
+            marker[0] = ""
+            clears.append(True)
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=9,
+            restart_cooldown_ms=300000,
+            process_running_fn=lambda: False,
+            restart_fn=lambda reason, status: restarts.append(reason)
+            or {"ok": True, "message": "started"},
+            recovery_status_fn=lambda: marker[0],
+            usb_device_present_fn=lambda: True,
+            clear_recovery_status_fn=clear_marker,
+        )
+
+        status = monitor.poll()
+
+        self.assertEqual(marker[0], "")
+        self.assertEqual(clears, [True])
+        self.assertEqual(status["state"], "recovering")
+        self.assertEqual(status["recovery"]["restart_attempts"], 1)
+        self.assertEqual(restarts, ["Xtion USB 设备已重新枚举，正在恢复相机流"])
+
+    def test_restart_cooldown_starts_after_blocking_restart_command_finishes(self) -> None:
+        now_ms = [1000]
+        old_monotonic_ms = dashboard_server.monotonic_ms
+        dashboard_server.monotonic_ms = lambda: now_ms[0]
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restarts: list[int] = []
+
+        def slow_restart(reason, status):
+            del reason, status
+            restarts.append(now_ms[0])
+            now_ms[0] += 30000
+            return {"ok": False, "message": "USB enumeration timed out"}
+
+        try:
+            monitor = dashboard_server.CameraStatusMonitor(
+                failure_limit=1,
+                restart_cooldown_ms=60000,
+                process_running_fn=lambda: False,
+                restart_fn=slow_restart,
+            )
+            first = monitor.poll()
+            now_ms[0] = 61000
+            during_cooldown = monitor.poll()
+            now_ms[0] = 91001
+            after_cooldown = monitor.poll()
+        finally:
+            dashboard_server.monotonic_ms = old_monotonic_ms
+
+        self.assertEqual(first["recovery"]["restart_attempts"], 1)
+        self.assertEqual(during_cooldown["recovery"]["restart_attempts"], 1)
+        self.assertEqual(during_cooldown["recovery"]["cooldown_s"], 30.0)
+        self.assertEqual(after_cooldown["recovery"]["restart_attempts"], 2)
+        self.assertEqual(restarts, [1000, 91001])
+
+    def test_second_poll_returns_while_restart_executes_outside_status_lock(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restart_started = threading.Event()
+        release_restart = threading.Event()
+        second_poll_done = threading.Event()
+        second_status: list[dict[str, object]] = []
+
+        def blocking_restart(reason, status):
+            del reason, status
+            restart_started.set()
+            self.assertTrue(release_restart.wait(1.0), "test did not release restart")
+            return {"ok": True, "message": "process started"}
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=blocking_restart,
+        )
+        first_poll = threading.Thread(target=monitor.poll)
+        second_poll = threading.Thread(
+            target=lambda: (second_status.append(monitor.poll()), second_poll_done.set()),
+        )
+        first_poll.start()
+        try:
+            self.assertTrue(restart_started.wait(1.0), "restart did not begin")
+            second_poll.start()
+            self.assertTrue(second_poll_done.wait(0.25), "second poll was blocked by restart execution")
+            self.assertTrue(second_status[0]["recovery"]["restart_in_progress"])
+        finally:
+            release_restart.set()
+            first_poll.join(timeout=1.0)
+            second_poll.join(timeout=1.0)
+
+        self.assertFalse(first_poll.is_alive())
+        self.assertFalse(second_poll.is_alive())
+
+    def test_concurrent_polls_do_not_schedule_duplicate_restart(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restart_started = threading.Event()
+        release_restart = threading.Event()
+        second_poll_done = threading.Event()
+        restart_calls: list[str] = []
+
+        def blocking_restart(reason, status):
+            del status
+            restart_calls.append(reason)
+            restart_started.set()
+            self.assertTrue(release_restart.wait(1.0), "test did not release restart")
+            return {"ok": True, "message": "process started"}
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=blocking_restart,
+        )
+        first_poll = threading.Thread(target=monitor.poll)
+        second_poll = threading.Thread(target=lambda: (monitor.poll(), second_poll_done.set()))
+        first_poll.start()
+        try:
+            self.assertTrue(restart_started.wait(1.0), "restart did not begin")
+            second_poll.start()
+            self.assertTrue(second_poll_done.wait(0.25), "second poll did not complete during restart")
+            self.assertEqual(restart_calls, ["8080 status.json unavailable"])
+        finally:
+            release_restart.set()
+            first_poll.join(timeout=1.0)
+            second_poll.join(timeout=1.0)
+
+        self.assertFalse(first_poll.is_alive())
+        self.assertFalse(second_poll.is_alive())
+        self.assertEqual(restart_calls, ["8080 status.json unavailable"])
+
+    def test_stop_marks_inflight_restart_cancelled_after_timeout(self) -> None:
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restart_started = threading.Event()
+        release_restart = threading.Event()
+
+        def blocking_restart(reason, status):
+            del reason, status
+            restart_started.set()
+            self.assertTrue(release_restart.wait(1.0), "test did not release restart")
+            return {"ok": True, "message": "process started"}
+
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            process_running_fn=lambda: False,
+            restart_fn=blocking_restart,
+        )
+        monitor.start(interval_s=0.01)
+        try:
+            self.assertTrue(restart_started.wait(1.0), "background restart did not begin")
+            self.assertFalse(monitor.stop(timeout_s=0.01), "stop must report an in-flight restart")
+        finally:
+            release_restart.set()
+
+        self.assertTrue(monitor.stop(timeout_s=1.0), "monitor did not stop after restart release")
+        recovery = monitor.snapshot()["recovery"]
+        self.assertFalse(recovery["restart_in_progress"])
+        self.assertTrue(recovery["last_restart_cancelled"])
+
+    def test_repeated_restart_failures_use_capped_exponential_backoff(self) -> None:
+        now_ms = [1000]
+        old_monotonic_ms = dashboard_server.monotonic_ms
+        dashboard_server.monotonic_ms = lambda: now_ms[0]
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
+        restarts: list[int] = []
+        try:
+            monitor = dashboard_server.CameraStatusMonitor(
+                failure_limit=1,
+                restart_cooldown_ms=1000,
+                restart_backoff_max_ms=4000,
+                restart_attempt_limit=4,
+                process_running_fn=lambda: False,
+                restart_fn=lambda reason, status: restarts.append(now_ms[0])
+                or {"ok": False, "message": "camera missing"},
+            )
+            first = monitor.poll()
+            now_ms[0] = 2001
+            second = monitor.poll()
+            now_ms[0] = 3002
+            still_backing_off = monitor.poll()
+            now_ms[0] = 4002
+            third = monitor.poll()
+            now_ms[0] = 8003
+            fourth = monitor.poll()
+        finally:
+            dashboard_server.monotonic_ms = old_monotonic_ms
+
+        self.assertEqual(first["recovery"]["restart_failure_streak"], 1)
+        self.assertEqual(second["recovery"]["restart_failure_streak"], 2)
+        self.assertEqual(second["recovery"]["cooldown_limit_s"], 2.0)
+        self.assertEqual(still_backing_off["recovery"]["restart_attempts"], 2)
+        self.assertEqual(third["recovery"]["restart_failure_streak"], 3)
+        self.assertEqual(third["recovery"]["cooldown_limit_s"], 4.0)
+        self.assertEqual(fourth["recovery"]["restart_failure_streak"], 4)
+        self.assertEqual(fourth["recovery"]["cooldown_limit_s"], 4.0)
+        self.assertEqual(restarts, [1000, 2001, 4002, 8003])
+
+    def test_single_online_sample_does_not_reset_restart_failure_backoff(self) -> None:
+        now_ms = [1000]
+        old_monotonic_ms = dashboard_server.monotonic_ms
+        dashboard_server.monotonic_ms = lambda: now_ms[0]
+        samples = iter(
+            [
+                {},
+                {},
+                {"frame_count": 10, "fps": 30.0, "depth_frame_count": 10, "depth_fps": 30.0},
+                {},
+            ]
+        )
+        dashboard_server.read_xtion_stream_status = lambda timeout=0.35: next(samples)
+        restarts: list[int] = []
+        try:
+            monitor = dashboard_server.CameraStatusMonitor(
+                failure_limit=1,
+                restart_cooldown_ms=1000,
+                restart_backoff_max_ms=4000,
+                process_running_fn=lambda: False,
+                restart_fn=lambda reason, status: restarts.append(now_ms[0])
+                or {"ok": False, "message": "camera missing"},
+            )
+            first = monitor.poll()
+            now_ms[0] = 2001
+            second = monitor.poll()
+            now_ms[0] = 3000
+            first_online_sample = monitor.poll()
+            now_ms[0] = 3001
+            offline_again = monitor.poll()
+        finally:
+            dashboard_server.monotonic_ms = old_monotonic_ms
+
+        self.assertEqual(first["recovery"]["restart_failure_streak"], 1)
+        self.assertEqual(second["recovery"]["restart_failure_streak"], 2)
+        self.assertEqual(first_online_sample["recovery"]["restart_failure_streak"], 2)
+        self.assertFalse(first_online_sample["recovery"]["last_restart_ok"])
+        self.assertEqual(offline_again["recovery"]["restart_attempts"], 2)
+        self.assertEqual(restarts, [1000, 2001])
 
     def test_offline_stream_does_not_restart_while_four_angle_capture_owns_camera(self) -> None:
         dashboard_server.read_xtion_stream_status = lambda timeout=0.35: {}
@@ -5069,6 +7818,12 @@ class CameraStatusMonitorTest(unittest.TestCase):
                     "depth_frame_count": 10,
                     "depth_fps": 30.0,
                 },
+                {
+                    "frame_count": 11,
+                    "fps": 30.0,
+                    "depth_frame_count": 11,
+                    "depth_fps": 30.0,
+                },
             ]
         )
         dashboard_server.read_xtion_stream_status = lambda timeout=0.35: next(samples)
@@ -5079,13 +7834,113 @@ class CameraStatusMonitorTest(unittest.TestCase):
         )
 
         restarting = monitor.poll()
+        first_live_sample = monitor.poll()
         recovered = monitor.poll()
 
         self.assertFalse(restarting["recovery"]["last_restart_ok"])
         self.assertTrue(restarting["recovery"]["last_restart_command_ok"])
+        self.assertEqual(first_live_sample["state"], "online")
+        self.assertFalse(first_live_sample["recovery"]["last_restart_ok"])
+        self.assertIn("waiting for RGB/Depth frame counters to advance", first_live_sample["recovery"]["last_restart_message"])
         self.assertEqual(recovered["state"], "online")
         self.assertTrue(recovered["recovery"]["last_restart_ok"])
-        self.assertIn("frame counters active", recovered["recovery"]["last_restart_message"])
+        self.assertIn("frame counters advanced", recovered["recovery"]["last_restart_message"])
+
+    def test_background_worker_recovers_without_api_status_polling(self) -> None:
+        restart_called = threading.Event()
+        recovered = threading.Event()
+        frame_count = [0]
+
+        def read_status(timeout=0.35):
+            del timeout
+            if not restart_called.is_set():
+                return {}
+            frame_count[0] += 1
+            return {
+                "frame_count": frame_count[0],
+                "fps": 30.0,
+                "depth_frame_count": frame_count[0],
+                "depth_fps": 30.0,
+            }
+
+        def restart(reason, status):
+            del reason, status
+            restart_called.set()
+            return {"ok": True, "message": "process started"}
+
+        dashboard_server.read_xtion_stream_status = read_status
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            restart_fn=restart,
+        )
+
+        monitor.start(interval_s=0.01)
+        try:
+            self.assertTrue(restart_called.wait(1.0), "background monitor did not request a restart")
+            deadline = time.monotonic() + 1.0
+            latest = monitor.snapshot()
+            while time.monotonic() < deadline:
+                latest = monitor.snapshot()
+                if latest.get("recovery", {}).get("last_restart_ok") is True:
+                    recovered.set()
+                    break
+                time.sleep(0.01)
+        finally:
+            monitor.stop(timeout_s=1.0)
+
+        self.assertTrue(recovered.is_set(), "background monitor did not confirm frame recovery")
+        self.assertTrue(latest["rgb_live"])
+        self.assertTrue(latest["depth_live"])
+        self.assertGreaterEqual(latest["rgb"]["frame_count"], 2)
+        self.assertGreaterEqual(latest["depth"]["frame_count"], 2)
+
+    def test_background_worker_does_not_restart_while_capture_holds_camera_lock(self) -> None:
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        enough_polls = threading.Event()
+        restart_called = threading.Event()
+        poll_count = [0]
+
+        def hold_camera_lock() -> None:
+            with dashboard_server._camera_process_lock:
+                lock_acquired.set()
+                release_lock.wait(1.0)
+
+        def read_status(timeout=0.35):
+            del timeout
+            poll_count[0] += 1
+            if poll_count[0] >= 3:
+                enough_polls.set()
+            return {}
+
+        holder = threading.Thread(target=hold_camera_lock)
+        holder.start()
+        self.assertTrue(lock_acquired.wait(1.0))
+        dashboard_server.read_xtion_stream_status = read_status
+        monitor = dashboard_server.CameraStatusMonitor(
+            failure_limit=1,
+            restart_cooldown_ms=0,
+            restart_fn=lambda reason, status: restart_called.set() or {"ok": True},
+        )
+
+        monitor.start(interval_s=0.01)
+        try:
+            self.assertTrue(enough_polls.wait(1.0), "background monitor did not poll while capture lock was held")
+            self.assertFalse(restart_called.is_set(), "camera restarted during four-angle capture ownership")
+            release_lock.set()
+            self.assertTrue(restart_called.wait(1.0), "camera did not recover after capture released the lock")
+        finally:
+            release_lock.set()
+            monitor.stop(timeout_s=1.0)
+            holder.join(timeout=1.0)
+
+    def test_dashboard_main_owns_camera_monitor_lifecycle(self) -> None:
+        source = (DASHBOARD_ROOT / "dashboard_server.py").read_text(encoding="utf-8")
+        main_source = source.split("def main() -> int:", 1)[1]
+
+        self.assertLess(main_source.index("camera_monitor.start()"), main_source.index("ThreadingHTTPServer("))
+        self.assertIn("camera_monitor.stop()", main_source)
 
     def test_rgb_only_degraded_stream_restarts_after_failure_limit(self) -> None:
         samples = iter(
@@ -5211,6 +8066,76 @@ class DashboardVisionRoiTest(unittest.TestCase):
         dashboard_server._vision_roi_cache.clear()
         dashboard_server._vision_roi_cache.update({"key": None, "roi": None})
 
+    def test_calibrated_cylinder_projection_tracks_pose_without_weakening_capture_gate(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "turntable_roi.json").write_text(
+                json.dumps({
+                    "axis": {
+                        "point_mm": [-20.6, 42.0, 527.6],
+                        "direction": [0.019, 0.624, -0.781],
+                    },
+                    "pose": {"height_mm": 375.0, "pan_deg": 0.0, "tilt_deg": 45.0},
+                    "pose_tolerance": {"height_mm": 0.5, "pan_deg": 0.5, "tilt_deg": 0.5},
+                    "roi": {"radius_mm": 125.0, "edge_margin_mm": 3.0, "max_height_mm": 400.0},
+                }),
+                encoding="utf-8",
+            )
+            roi = {
+                "visible": True,
+                "x": 168,
+                "y": 141,
+                "w": 307,
+                "h": 307,
+                "image_width": 640,
+                "image_height": 480,
+                "disk_center_x_px": 320.0,
+                "disk_center_y_px": 260.0,
+                "disk_diameter_px": 250.0,
+            }
+            motion = {
+                "height": {"actual": 375.02},
+                "pan": {"actual": -0.5},
+                "tilt": {"actual": 45.2},
+            }
+            with mock.patch.object(dashboard_server, "XTion_DIR", root):
+                projected = dashboard_server._project_turntable_cylinder_roi(roi, motion)
+                tracked = dashboard_server._project_turntable_cylinder_roi(
+                    roi,
+                    {**motion, "tilt": {"actual": 46.0}},
+                )
+
+        self.assertTrue(projected["projection"]["available"])
+        self.assertEqual(len(projected["projection"]["base_ring"]), 48)
+        self.assertEqual(len(projected["projection"]["top_ring"]), 48)
+        base_x = [point[0] for point in projected["projection"]["base_ring"]]
+        self.assertAlmostEqual(max(base_x) - min(base_x), 250.0, places=1)
+        self.assertEqual(
+            projected["projection"]["coordinate_frame"],
+            "image_pixels",
+        )
+        self.assertEqual(
+            projected["projection"]["source_coordinate_frame"],
+            "openni_depth_camera_world_mm",
+        )
+        self.assertTrue(tracked["visible"])
+        self.assertTrue(tracked["projection"]["available"])
+        self.assertFalse(tracked["projection"]["capture_pose_valid"])
+        self.assertEqual(tracked["projection"]["tracking_mode"], "live-disk-uniform-scale")
+        self.assertAlmostEqual(tracked["projection"]["base_center"][0], 320.0, places=1)
+        self.assertAlmostEqual(tracked["projection"]["base_center"][1], 260.0, places=1)
+
+    def test_live_measurement_and_projection_are_availability_gated(self) -> None:
+        app_js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("const measurementAvailable = m.measurement_available === true;", app_js)
+        self.assertIn("const warpAvailable = measurementAvailable && m.warp_available === true;", app_js)
+        self.assertIn('setText("dim-x", measurementAvailable', app_js)
+        self.assertIn('setText("warp", warpAvailable', app_js)
+        self.assertIn("const finitePoint = (point) =>", app_js)
+        self.assertIn("const baseCenter = finitePoint(projection.base_center);", app_js)
+        self.assertIn("const topCenter = finitePoint(projection.top_center);", app_js)
+
     def test_roi_calibration_applies_offset_and_expansion_within_image_bounds(self) -> None:
         old_offset_x = getattr(dashboard_server, "VISION_ROI_OFFSET_X_PX", 0)
         old_offset_y = getattr(dashboard_server, "VISION_ROI_OFFSET_Y_PX", 0)
@@ -5259,13 +8184,13 @@ class DashboardVisionRoiTest(unittest.TestCase):
                     put_pixel(x, y, color)
 
         fill_rect(430, 0, 639, 360, (26, 25, 25))
-        fill_rect(0, 280, 175, 479, (54, 54, 54))
+        fill_rect(0, 280, 175, 479, (90, 90, 90))
         cx, cy, radius = 275, 305, 130
         for y in range(cy - radius, cy + radius + 1):
             for x in range(cx - radius, cx + radius + 1):
                 if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= radius * radius:
-                    put_pixel(x, y, (18, 20, 19))
-        fill_rect(230, 380, 320, 479, (18, 20, 19))
+                    put_pixel(x, y, (50, 50, 50))
+        fill_rect(230, 380, 320, 479, (50, 50, 50))
         fill_rect(260, 160, 285, 190, (150, 150, 150))
 
         class FakeRgbImage:
@@ -5286,6 +8211,9 @@ class DashboardVisionRoiTest(unittest.TestCase):
         self.assertGreaterEqual(roi["y"] + roi["h"], 435)
         self.assertLess(roi["x"], 220)
         self.assertLess(roi["w"], 360)
+        self.assertAlmostEqual(roi["disk_center_x_px"], cx, delta=4)
+        self.assertAlmostEqual(roi["disk_center_y_px"], cy, delta=8)
+        self.assertAlmostEqual(roi["disk_diameter_px"], radius * 2, delta=12)
 
     def test_live_rgb_roi_reuses_recent_cache_across_frame_counter_changes(self) -> None:
         cached_roi = {
@@ -5323,8 +8251,595 @@ class DashboardVisionRoiTest(unittest.TestCase):
 
         self.assertEqual(roi, cached_roi)
 
+    def test_live_disk_roi_smooths_frame_jitter_without_hiding_detection(self) -> None:
+        first = {
+            "visible": True,
+            "source": "live-rgb-turntable",
+            "x": 100,
+            "y": 120,
+            "w": 220,
+            "h": 220,
+            "image_width": 640,
+            "image_height": 480,
+            "confidence": 0.8,
+            "disk_center_x_px": 210.0,
+            "disk_center_y_px": 230.0,
+            "disk_diameter_px": 190.0,
+        }
+        second = {
+            **first,
+            "y": 134,
+            "disk_center_y_px": 244.0,
+        }
+
+        dashboard_server._cache_vision_roi(("live-rgb-turntable", 1), first, "live-rgb-turntable")
+        smoothed = dashboard_server._cache_vision_roi(
+            ("live-rgb-turntable", 2), second, "live-rgb-turntable"
+        )
+
+        self.assertTrue(smoothed["visible"])
+        self.assertGreater(smoothed["disk_center_y_px"], 230.0)
+        self.assertLess(smoothed["disk_center_y_px"], 244.0)
+
+
+class DashboardResultSemanticsTest(unittest.TestCase):
+    @staticmethod
+    def _write_session(session_dir: Path, payload: dict[str, object]) -> None:
+        session_dir.mkdir(parents=True)
+        (session_dir / "session.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_results_distinguish_final_merged_debug_and_raw_capture_ply(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            final_dir = results_dir / "final"
+            debug_dir = results_dir / "debug"
+            raw_dir = results_dir / "raw"
+            self._write_session(
+                final_dir,
+                {
+                    "session_id": "final",
+                    "final_result_available": True,
+                    "result_state": "ready",
+                    "merged_ply": str(final_dir / "merged_turntable.ply"),
+                    "measurement": ready_measurement_payload(),
+                },
+            )
+            (final_dir / "merged_turntable.ply").write_text("ply\n", encoding="utf-8")
+            self._write_session(
+                debug_dir,
+                {
+                    "session_id": "debug",
+                    "final_result_available": False,
+                    "result_state": "diagnostic_only",
+                    "debug_ply": str(debug_dir / "merged_turntable_geometry_debug.ply"),
+                    "measurement": ready_measurement_payload(),
+                },
+            )
+            (debug_dir / "merged_turntable_geometry_debug.ply").write_text("ply\n", encoding="utf-8")
+            self._write_session(
+                raw_dir,
+                {
+                    "session_id": "raw",
+                    "error": "four-angle capture stopped before frame 4",
+                    "captures": [{"ply_path": str(raw_dir / "capture_000.ply")}],
+                    "measurement": ready_measurement_payload(),
+                },
+            )
+            (raw_dir / "capture_000.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                payload = dashboard_server.list_capture_results()
+
+        by_id = {item["session_id"]: item for item in payload["results"]}
+        self.assertEqual(by_id["final"]["ply_kind"], "final_merged")
+        self.assertTrue(by_id["final"]["measurement_available"])
+        self.assertEqual(by_id["debug"]["ply_kind"], "debug_merged")
+        self.assertFalse(by_id["debug"]["measurement_available"])
+        self.assertEqual(by_id["raw"]["ply_kind"], "raw_capture")
+        self.assertFalse(by_id["raw"]["measurement_available"])
+
+    def test_results_only_count_valid_measurements_and_map_xyz_axes(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            valid_dir = results_dir / "valid"
+            invalid_dir = results_dir / "invalid"
+            self._write_session(
+                valid_dir,
+                {
+                    "session_id": "valid",
+                    "measurement": ready_measurement_payload(warp_mm=3.5),
+                },
+            )
+            (valid_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+            self._write_session(
+                invalid_dir,
+                {
+                    "session_id": "invalid",
+                    "measurement": {
+                        **ready_measurement_payload(),
+                        "size_mm": [120.0, None, 80.0],
+                    },
+                },
+            )
+            (invalid_dir / "capture_000.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                payload = dashboard_server.list_capture_results()
+
+        by_id = {item["session_id"]: item for item in payload["results"]}
+        self.assertEqual(payload["ready_count"], 1)
+        self.assertEqual(by_id["valid"]["status"], "ready")
+        self.assertEqual(by_id["valid"]["length_mm"], 120.0)
+        self.assertEqual(by_id["valid"]["width_mm"], 80.0)
+        self.assertEqual(by_id["valid"]["height_mm"], 45.0)
+        self.assertEqual(by_id["valid"]["warp_mm"], 3.5)
+        self.assertTrue(by_id["valid"]["ply_available"])
+        self.assertTrue(by_id["valid"]["measurement_available"])
+        self.assertTrue(by_id["valid"]["warp_available"])
+        self.assertEqual(by_id["valid"]["ply_reason"], "")
+        self.assertEqual(by_id["valid"]["measurement_reason"], "")
+        self.assertEqual(by_id["valid"]["warp_reason"], "")
+        self.assertEqual(by_id["invalid"]["status"], "captured")
+        self.assertIsNone(by_id["invalid"]["length_mm"])
+        self.assertIsNone(by_id["invalid"]["width_mm"])
+        self.assertIsNone(by_id["invalid"]["height_mm"])
+        self.assertTrue(by_id["invalid"]["ply_available"])
+        self.assertFalse(by_id["invalid"]["measurement_available"])
+        self.assertIn("size_mm", by_id["invalid"]["measurement_reason"])
+        self.assertFalse(by_id["invalid"]["warp_available"])
+        self.assertIn("warp_mm", by_id["invalid"]["warp_reason"])
+
+    def test_conflicting_session_and_file_measurements_fail_closed_but_keep_ply(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "measurement-conflict"
+            session_measurement = ready_measurement_payload((120.0, 45.0, 80.0), warp_mm=1.25)
+            file_measurement = ready_measurement_payload((121.0, 45.0, 80.0), warp_mm=1.25)
+            self._write_session(
+                session_dir,
+                {
+                    "session_id": "measurement-conflict",
+                    "measurement": session_measurement,
+                },
+            )
+            (session_dir / "measurement.json").write_text(
+                json.dumps(file_measurement),
+                encoding="utf-8",
+            )
+            (session_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertTrue(result["ply_available"])
+        self.assertEqual(result["status"], "captured")
+        self.assertFalse(result["measurement_available"])
+        self.assertEqual(result["measurement_reason"], "measurement_source_conflict")
+        self.assertEqual(
+            result["measurement_sources_checked"],
+            ["session.json:measurement", "measurement.json"],
+        )
+        self.assertIsNone(result["length_mm"])
+        self.assertIsNone(result["width_mm"])
+        self.assertIsNone(result["height_mm"])
+        self.assertFalse(result["warp_available"])
+        self.assertIsNone(result["warp_mm"])
+        self.assertEqual(result["warp_reason"], "measurement_source_conflict")
+
+    def test_matching_session_and_file_measurements_are_ready_and_record_both_sources(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "measurement-match"
+            measurement = ready_measurement_payload(warp_mm=1.25)
+            self._write_session(
+                session_dir,
+                {
+                    "session_id": "measurement-match",
+                    "measurement": measurement,
+                },
+            )
+            (session_dir / "measurement.json").write_text(
+                json.dumps(measurement),
+                encoding="utf-8",
+            )
+            (session_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertEqual(result["status"], "ready")
+        self.assertTrue(result["measurement_available"])
+        self.assertTrue(result["warp_available"])
+        self.assertEqual(
+            result["measurement_sources_checked"],
+            ["session.json:measurement", "measurement.json"],
+        )
+
+    def test_legacy_result_without_measurement_keeps_nulls_and_explicit_reasons(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "legacy-no-measurement"
+            self._write_session(
+                session_dir,
+                {
+                    "session_id": "legacy-no-measurement",
+                    "captures": [{"angle_deg": angle} for angle in (0, 90, 180, 270)],
+                },
+            )
+            (session_dir / "capture_000.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertTrue(result["ply_available"])
+        self.assertEqual(result["ply_reason"], "")
+        self.assertFalse(result["measurement_available"])
+        self.assertFalse(result["warp_available"])
+        self.assertIsNone(result["length_mm"])
+        self.assertIsNone(result["width_mm"])
+        self.assertIsNone(result["height_mm"])
+        self.assertIsNone(result["warp_mm"])
+        self.assertIn("measurement", result["measurement_reason"])
+        self.assertIn("warp_mm", result["warp_reason"])
+
+    def test_result_angles_use_actual_hardware_evidence_without_rounding_to_commands(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "actual-angles"
+            self._write_session(
+                session_dir,
+                {
+                    "schema_version": 1,
+                    "session_id": "actual-angles",
+                    "captures": [
+                        {"angle_deg": commanded, "actual_angle_deg": actual}
+                        for commanded, actual in zip(
+                            (0.0, 90.0, 180.0, 270.0),
+                            (0.2, 89.7, 180.1, 269.8),
+                        )
+                    ],
+                },
+            )
+            (session_dir / "capture_000.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertEqual(result["angles_deg"], [0.2, 89.7, 180.1, 269.8])
+        self.assertTrue(result["angles_available"])
+        self.assertEqual(result["angle_source"], "actual_angle_deg")
+        self.assertEqual(result["angles_reason"], "")
+
+    def test_result_angles_accept_registration_and_motion_after_actual_evidence(self) -> None:
+        cases = (
+            (
+                "registration_angle_deg",
+                lambda actual: {"registration_angle_deg": actual},
+            ),
+            (
+                "motion_after.actual_turntable_mdeg",
+                lambda actual: {"motion_after": {"actual_turntable_mdeg": actual * 1000.0}},
+            ),
+            (
+                "motion_after.actual_turntable_deg",
+                lambda actual: {"motion_after": {"actual_turntable_deg": actual}},
+            ),
+        )
+        for expected_source, evidence in cases:
+            with self.subTest(source=expected_source):
+                summary = dashboard_server._capture_angle_summary(
+                    {
+                        "schema_version": 1,
+                        "captures": [
+                            {"angle_deg": commanded, **evidence(actual)}
+                            for commanded, actual in zip(
+                                (0.0, 90.0, 180.0, 270.0),
+                                (0.2, 89.7, 180.1, 269.8),
+                            )
+                        ],
+                    }
+                )
+
+                self.assertEqual(summary["angles_deg"], [0.2, 89.7, 180.1, 269.8])
+                self.assertTrue(summary["angles_available"])
+                self.assertEqual(summary["angle_source"], expected_source)
+                self.assertEqual(summary["angles_reason"], "")
+
+    def test_result_angles_reject_actual_evidence_outside_point_three_degree_tolerance(self) -> None:
+        summary = dashboard_server._capture_angle_summary(
+            {
+                "schema_version": 1,
+                "captures": [
+                    {"angle_deg": 90.0, "actual_angle_deg": 90.301},
+                ],
+            }
+        )
+
+        self.assertEqual(summary["angles_deg"], [])
+        self.assertFalse(summary["angles_available"])
+        self.assertEqual(summary["angle_source"], "actual_angle_deg")
+        self.assertIn("out_of_tolerance", summary["angles_reason"])
+
+    def test_result_angles_do_not_publish_commanded_angles_without_actual_evidence(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "commanded-only"
+            self._write_session(
+                session_dir,
+                {
+                    "schema_version": 1,
+                    "session_id": "commanded-only",
+                    "captures": [
+                        {"angle_deg": angle, "commanded_angle_deg": angle}
+                        for angle in (0.0, 90.0, 180.0, 270.0)
+                    ],
+                },
+            )
+            (session_dir / "capture_000.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertEqual(result["angles_deg"], [])
+        self.assertFalse(result["angles_available"])
+        self.assertEqual(result["angle_source"], "commanded_only")
+        self.assertIn("actual_angle_evidence_missing", result["angles_reason"])
+
+    def test_valid_dimensions_with_missing_warp_report_independent_warp_reason(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "no-warp"
+            self._write_session(
+                session_dir,
+                {
+                    "session_id": "no-warp",
+                    "measurement": ready_measurement_payload((100.0, 40.0, 60.0)),
+                },
+            )
+            (session_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.list_capture_results()["results"][0]
+
+        self.assertTrue(result["measurement_available"])
+        self.assertFalse(result["warp_available"])
+        self.assertIsNone(result["warp_mm"])
+        self.assertIn("warp_mm", result["warp_reason"])
+
+    def test_remeasure_unavailable_reason_is_preserved_in_results(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "import_remeasure_legacy"
+            self._write_session(session_dir, {"session_id": "import_remeasure_legacy"})
+            (session_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+
+            class FakeCaptureService:
+                def merge_session(self, session_id: str) -> dict[str, object]:
+                    if session_id != "import_remeasure_legacy":
+                        raise AssertionError(f"unexpected session: {session_id}")
+                    self._write_session(
+                        session_dir,
+                        {
+                            "session_id": session_id,
+                            "measurement": {
+                                "state": "unavailable",
+                                "unavailable_reason": "legacy_session_missing_calibration_snapshot",
+                                "warp_mm": 0.0,
+                            },
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "measurement": {
+                            "state": "unavailable",
+                            "unavailable_reason": "legacy_session_missing_calibration_snapshot",
+                        },
+                    }
+
+                def _write_session(self, path: Path, payload: dict[str, object]) -> None:
+                    (path / "session.json").write_text(json.dumps(payload), encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir), mock.patch.object(
+                dashboard_server, "capture_service", FakeCaptureService()
+            ):
+                response = dashboard_server.remeasure_capture_result("import_remeasure_legacy")
+
+        item = response["results"]["results"][0]
+        self.assertEqual(response["measurement"]["state"], "unavailable")
+        self.assertFalse(item["measurement_available"])
+        self.assertEqual(item["measurement_reason"], "legacy_session_missing_calibration_snapshot")
+        self.assertFalse(item["warp_available"])
+        self.assertIsNone(item["warp_mm"])
+
+    def test_unavailable_measurements_do_not_treat_legacy_zero_warp_as_evidence(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            state_unavailable = results_dir / "import_state_unavailable"
+            explicit_unavailable = results_dir / "import_measurement_unavailable"
+            valid_zero_warp = results_dir / "structured_zero_warp"
+            self._write_session(
+                state_unavailable,
+                {
+                    "session_id": "import_state_unavailable",
+                    "measurement": {
+                        "state": "unavailable",
+                        "unavailable_reason": "legacy_session_missing_calibration_snapshot",
+                        "size_mm": [120.0, 45.0, 80.0],
+                        "warp_mm": 0.0,
+                    },
+                },
+            )
+            self._write_session(
+                explicit_unavailable,
+                {
+                    "session_id": "import_measurement_unavailable",
+                    "measurement": {
+                        "measurement_available": False,
+                        "unavailable_reason": "imported_session_has_no_warp_evidence",
+                        "size_mm": [120.0, 45.0, 80.0],
+                        "warp_mm": 0.0,
+                    },
+                },
+            )
+            self._write_session(
+                valid_zero_warp,
+                {
+                    "session_id": "structured_zero_warp",
+                    "measurement": ready_measurement_payload(warp_mm=0.0),
+                },
+            )
+            for session_dir in (state_unavailable, explicit_unavailable, valid_zero_warp):
+                (session_dir / "merged.ply").write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                payload = dashboard_server.list_capture_results()
+
+        by_id = {item["session_id"]: item for item in payload["results"]}
+        for session_id in ("import_state_unavailable", "import_measurement_unavailable"):
+            item = by_id[session_id]
+            self.assertFalse(item["measurement_available"])
+            self.assertFalse(item["warp_available"])
+            self.assertIsNone(item["warp_mm"])
+        self.assertEqual(
+            by_id["import_state_unavailable"]["measurement_reason"],
+            "legacy_session_missing_calibration_snapshot",
+        )
+        self.assertTrue(by_id["structured_zero_warp"]["measurement_available"])
+        self.assertTrue(by_id["structured_zero_warp"]["warp_available"])
+        self.assertEqual(by_id["structured_zero_warp"]["warp_mm"], 0.0)
+
+    def test_results_reject_legacy_session_owned_measurement_without_json_contract(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "legacy"
+            self._write_session(session_dir, {"session_id": "legacy"})
+            (session_dir / "merged_turntable.ply").write_text("ply\n", encoding="utf-8")
+            (session_dir / "measurement.json").write_text(
+                json.dumps({"size_mm": [100.0, 40.0, 60.0], "warp_mm": 1.25}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                payload = dashboard_server.list_capture_results()
+
+        result = payload["results"][0]
+        self.assertEqual(result["status"], "captured")
+        self.assertTrue(result["ply_available"])
+        self.assertFalse(result["measurement_available"])
+        self.assertFalse(result["warp_available"])
+        self.assertIsNone(result["length_mm"])
+        self.assertIsNone(result["width_mm"])
+        self.assertIsNone(result["height_mm"])
+        self.assertIsNone(result["warp_mm"])
+        self.assertIn("schema_version", result["measurement_reason"])
+
+    def test_remeasure_capture_result_routes_selected_session_to_capture_service(self) -> None:
+        class FakeCaptureService:
+            def __init__(self) -> None:
+                self.sessions: list[str] = []
+
+            def merge_session(self, session_id: str) -> dict[str, object]:
+                self.sessions.append(session_id)
+                return {"ok": True, "session_id": session_id}
+
+        service = FakeCaptureService()
+        with mock.patch.object(dashboard_server, "capture_service", service), mock.patch.object(
+            dashboard_server, "list_capture_results", return_value={"ok": True, "results": []}
+        ):
+            result = dashboard_server.remeasure_capture_result("session-a")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(service.sessions, ["session-a"])
+        self.assertIn("results", result)
+
+    def test_result_ply_rejects_shared_ply_outside_selected_session(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            results_dir = root / "sessions"
+            shared_dir = root / "xtion"
+            session_dir = results_dir / "selected"
+            shared_dir.mkdir(parents=True)
+            shared_ply = shared_dir / "merged_turntable.ply"
+            shared_ply.write_text("ply\n", encoding="utf-8")
+            self._write_session(
+                session_dir,
+                {"session_id": "selected", "merged_ply": str(shared_ply)},
+            )
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                with mock.patch.object(dashboard_server, "XTion_DIR", shared_dir):
+                    with self.assertRaises(FileNotFoundError):
+                        dashboard_server.result_ply_path("selected")
+
+    def test_result_ply_returns_file_owned_by_selected_session(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            results_dir = Path(temp_dir) / "sessions"
+            session_dir = results_dir / "selected"
+            self._write_session(
+                session_dir,
+                {"session_id": "selected", "merged_ply": "selected.ply"},
+            )
+            selected_ply = session_dir / "selected.ply"
+            selected_ply.write_text("ply\n", encoding="utf-8")
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                result = dashboard_server.result_ply_path("selected")
+
+        self.assertEqual(result, selected_ply.resolve())
+
+    def test_result_ply_rejects_symlink_to_shared_ply(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            results_dir = root / "sessions"
+            session_dir = results_dir / "selected"
+            shared_ply = root / "shared.ply"
+            shared_ply.write_text("ply\n", encoding="utf-8")
+            self._write_session(session_dir, {"session_id": "selected"})
+            (session_dir / "linked.ply").symlink_to(shared_ply)
+
+            with mock.patch.object(dashboard_server, "RESULTS_DIR", results_dir):
+                with self.assertRaises(FileNotFoundError):
+                    dashboard_server.result_ply_path("selected")
+
 
 class DashboardStaticShellTest(unittest.TestCase):
+    def test_captured_result_has_remeasure_action_and_endpoint(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("data-result-remeasure", js)
+        self.assertIn("/api/results/remeasure", js)
+        self.assertIn("remeasureCaptureResult", js)
+
+    def test_result_cards_render_independent_capability_states_and_reasons(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        ply_presentation_start = js.index("function resultPlyPresentation(kind)")
+        render_start = js.index("function renderResults(payload")
+        render_end = js.index("async function deleteCaptureResult", render_start)
+        ply_presentation = js[ply_presentation_start:render_start]
+        render_results = js[render_start:render_end]
+
+        self.assertIn("结果点云", ply_presentation)
+        self.assertIn("原始帧点云", ply_presentation)
+        self.assertIn("诊断点云", ply_presentation)
+        self.assertIn("resultPlyPresentation(item.ply_kind)", render_results)
+        self.assertIn("plyPresentation.capabilityLabel", render_results)
+        self.assertIn("尺寸", render_results)
+        self.assertIn("翘曲度", render_results)
+        self.assertIn("item.ply_reason", render_results)
+        self.assertIn("item.measurement_reason", render_results)
+        self.assertIn("item.warp_reason", render_results)
+        self.assertIn("Boolean(item.ply_available)", render_results)
+        self.assertNotIn('["ready", "captured"].includes(status)', render_results)
+
+    def test_result_actions_use_ply_and_frame_capabilities_not_status_label(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        render_start = js.index("function renderResults(payload")
+        render_end = js.index("async function deleteCaptureResult", render_start)
+        render_results = js[render_start:render_end]
+
+        self.assertIn("const canViewPly = Boolean(item.ply_available);", render_results)
+        self.assertIn("const canRemeasure = Boolean(item.ply_available) && Number(item.captures || 0) >= 4;", render_results)
+        self.assertIn("const remeasureButton = canRemeasure", render_results)
     def test_busy_action_is_not_rendered_as_a_new_accepted_command(self) -> None:
         js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
         message_start = js.index("function actionResultMessage(action, result)")
@@ -5354,6 +8869,47 @@ class DashboardStaticShellTest(unittest.TestCase):
             state_fn.index("result.ok === false"),
         )
 
+    def test_background_terminal_feedback_only_consumes_matching_operation_id(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("let pendingBackgroundAction = null;", js)
+        self.assertIn("function updateBackgroundActionStatus(status)", js)
+        update_start = js.index("function updateBackgroundActionStatus(status)")
+        update_end = js.index("function axisIsFaulted(axis)", update_start)
+        update_fn = js[update_start:update_end]
+        post_start = js.index("async function postAction(action)")
+        post_end = js.index("async function postControl()", post_start)
+        post_fn = js[post_start:post_end]
+        render_start = js.index("function renderShell(data)")
+        render_end = js.index("async function refresh()", render_start)
+        render_fn = js[render_start:render_end]
+
+        self.assertIn("status?.operation_id", update_fn)
+        self.assertIn("pendingBackgroundAction.operationId", update_fn)
+        self.assertIn('["completed", "failed"].includes(state)', update_fn)
+        self.assertIn("\\u6267\\u884c\\u5b8c\\u6210", update_fn)
+        self.assertIn("\\u6267\\u884c\\u5931\\u8d25", update_fn)
+        self.assertIn("pendingBackgroundAction = null;", update_fn)
+        self.assertIn("operationId: String(result.operation_id)", post_fn)
+        self.assertIn("result.accepted === true", post_fn)
+        self.assertIn("result.dispatched === true", post_fn)
+        self.assertIn("updateBackgroundActionStatus(data?.background_action);", render_fn)
+
+    def test_unfinished_or_skipped_control_results_do_not_mark_control_clean(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        helper_start = js.index("function controlResultIsFinished(result)")
+        helper_end = js.index("function markSuccessfulControlAxesClean", helper_start)
+        helper = js[helper_start:helper_end]
+        post_start = js.index("async function postControl()")
+        post_end = js.index("function resetDraft()", post_start)
+        post_control = js[post_start:post_end]
+
+        for unfinished in ('"busy"', '"pending"', '"skipped"'):
+            self.assertIn(unfinished, helper)
+        self.assertIn("item?.skipped", helper)
+        self.assertIn("controlResultIsFinished(result)", post_control)
+        self.assertNotIn("if (result.ok !== false) {\n      markControlClean();", post_control)
+
     def test_action_feedback_separates_acceptance_from_arrival(self) -> None:
         js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
         message_start = js.index("function actionResultMessage(action, result)")
@@ -5379,6 +8935,61 @@ class DashboardStaticShellTest(unittest.TestCase):
 
         self.assertIn('if (value == null || value === "") return "--";', fmt_fn)
         self.assertIn('if (value == null || value === "") return "--";', result_fn)
+        empty_start = js.index('if (!items.length) {', js.index("function renderResults"))
+        empty_end = js.index("return;", empty_start)
+        empty_result = js[empty_start:empty_end]
+        self.assertNotIn("<strong>0.0</strong>", empty_result)
+        self.assertNotIn("<strong>0.000</strong>", empty_result)
+        angles_start = js.index("function resultAnglesText(item)")
+        angles_end = js.index("function resultCapabilityText", angles_start)
+        angles_fn = js[angles_start:angles_end]
+        self.assertIn("角度不可用", angles_fn)
+        self.assertIn("item?.angles_available", angles_fn)
+        self.assertNotIn("0° / 90° / 180° / 270°", angles_fn)
+
+    def test_dimension_axes_follow_x_length_z_width_y_height(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        start = js.index("function renderStatus(data)")
+        end = js.index("function renderControl(data)", start)
+        render_status = js[start:end]
+
+        self.assertIn('fmt(m.length_mm ?? size[0], 1)', render_status)
+        self.assertIn('fmt(m.width_mm ?? size[2], 1)', render_status)
+        self.assertIn('fmt(m.height_mm ?? size[1], 2)', render_status)
+        self.assertIn('const measurementAvailable = m.measurement_available === true;', render_status)
+
+    def test_warpage_renders_value_or_explicit_unavailable_state_without_fake_zero(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        status_start = js.index("function renderStatus(data)")
+        status_end = js.index("function renderControl(data)", status_start)
+        render_status = js[status_start:status_end]
+        results_start = js.index("function renderResults(payload")
+        results_end = js.index("async function deleteCaptureResult", results_start)
+        render_results = js[results_start:results_end]
+
+        self.assertIn('warpAvailable ? fmt(m.warp_mm, 3) : "--"', render_status)
+        self.assertIn('const warpAvailable = item.measurement_available === true && item.warp_available === true;', render_results)
+        self.assertIn('const warpUnavailable = !warpAvailable && Boolean(String(item.warp_reason || "").trim());', render_results)
+        self.assertIn('const warpDisplay = warpAvailable ? fmtResult(item.warp_mm, 3) : (warpUnavailable ? "不可用" : "--");', render_results)
+        self.assertIn('const warpUnit = warpAvailable ? "mm" : "";', render_results)
+        self.assertIn('<strong>${warpDisplay}</strong><small>${warpUnit}</small>', render_results)
+        self.assertIn('if (available === false) return "--";', js)
+        self.assertIn('if (value == null || value === "") return "--";', js)
+
+    def test_capture_completion_or_error_refreshes_results_after_busy(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        helper_start = js.index("function captureResultsNeedRefresh(previousCapture, nextCapture)")
+        helper_end = js.index("\n}", helper_start)
+        helper = js[helper_start:helper_end]
+        shell_start = js.index("function renderShell(data)")
+        shell_end = js.index("async function refresh()", shell_start)
+        render_shell = js[shell_start:shell_end]
+
+        self.assertIn("Boolean(previousCapture?.busy)", helper)
+        self.assertIn("!Boolean(nextCapture?.busy)", helper)
+        self.assertIn('["complete", "error"].includes', helper)
+        self.assertIn("captureResultsNeedRefresh(previousCapture, nextCapture)", render_shell)
+        self.assertIn("refreshResults(false)", render_shell)
 
     def test_msh_linkage_busy_is_rendered_as_warning_not_error(self) -> None:
         js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -5432,7 +9043,7 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn('class="scale-option"', html)
         self.assertIn('id="scale-slider"', html)
         self.assertIn('min="100"', html)
-        self.assertIn('max="1000"', html)
+        self.assertIn('max="200"', html)
         self.assertIn('step="1"', html)
         self.assertIn('id="scale-slider-bubble"', html)
         self.assertIn('class="scale-slider-bubble"', html)
@@ -5440,6 +9051,18 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn('id="active-background-label"', html)
         for quick_scale in ("100%", "125%", "150%", "175%", "200%"):
             self.assertIn(f">{quick_scale}</button>", html)
+        self.assertIn("const MAX_SCALE = 2;", js)
+        self.assertIn("ui-scale-micro", js)
+        self.assertIn(".console-vision-stack", css)
+        self.assertIn("vision-console-card", html)
+        self.assertLess(
+            html.index('class="panel console-card vision-console-card'),
+            html.index('class="panel console-card msh-note'),
+        )
+        self.assertLess(html.index('id="crop-rule"'), html.index('class="panel console-card msh-note'))
+        msh_note = html.split('class="panel console-card msh-note"', 1)[1].split("</article>", 1)[0]
+        self.assertIn("<h3>MSH 链路</h3>", msh_note)
+        self.assertIn("<span>共享内存 ABI / uart3</span>", msh_note)
         for control_id in (
             "realtime-follow",
             "apply-control",
@@ -5573,8 +9196,8 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn("appendHighlightedTerminalText", js)
         self.assertIn("highlightTerminalToken", js)
         self.assertIn("msh_console", js)
-        self.assertIn('app.js?v=20260709-gimbal-pending', html)
-        self.assertIn('style.css?v=20260709-pending-roi', html)
+        self.assertRegex(html, r'app\.js\?v=[0-9a-f]{12}')
+        self.assertRegex(html, r'style\.css\?v=[0-9a-f]{12}')
         self.assertIn("openPlyViewer", js)
         self.assertIn("data-result-delete", js)
         self.assertIn('data-msh-command="help"', html)
@@ -5644,8 +9267,10 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn("actionHasPartialResult", js)
         self.assertIn("successfulAxesFromResult", js)
         self.assertIn("部分执行", js)
-        self.assertIn("if (result.ok !== false) {\n      markControlClean();", js)
-        self.assertIn("markSuccessfulControlAxesClean(result);", js)
+        self.assertIn("controlResultIsFinished(result)", js)
+        self.assertIn("markSuccessfulControlAxesClean(result, requestRevisions);", js)
+        self.assertIn("revisions: { pan: 0, tilt: 0, turntable: 0, height: 0 }", js)
+        self.assertIn("controlResendQueued && controlAxesChangedSince(requestRevisions)", js)
         self.assertIn("串口ID", js)
         self.assertIn("串口ID", js)
         self.assertIn("串口ID", js)
@@ -5680,8 +9305,8 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn(".motion-head-actions", css)
         self.assertIn(".action-feedback", css)
         self.assertIn(".motion-flow-bar", css)
-        self.assertIn("grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr) minmax(0, 1fr)", css)
-        self.assertIn("grid-template-rows: minmax(0, 1fr)", css)
+        self.assertIn("grid-template-columns: minmax(0, 1fr) minmax(0, .95fr) minmax(0, 1.12fr)", css)
+        self.assertIn("grid-template-rows: auto;", css)
         self.assertIn("min-height: 62px", css)
         self.assertIn("align-content: end", css)
         self.assertIn("aspect-ratio: 4 / 3", css)
@@ -5696,7 +9321,7 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn(".scale-slider-bubble", css)
         self.assertIn("left: var(--scale-slider-left)", css)
         self.assertIn(".settings-actions", css)
-        self.assertIn("height: 300px", css)
+        self.assertIn("min-height: 300px", css)
         self.assertIn("grid-template-columns: repeat(5, minmax(0, 1fr))", css)
         self.assertIn("conic-gradient", css)
         self.assertIn("aspect-ratio: 4 / 3", css)
@@ -5723,6 +9348,433 @@ class DashboardStaticShellTest(unittest.TestCase):
         self.assertIn("function mshConsoleDeltaText", js)
         self.assertNotIn("writeSeq - lastMshConsoleSeq", js)
 
+    def test_motion_action_rows_expand_without_hidden_clipping(self) -> None:
+        html = (DASHBOARD_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        def css_block(selector: str) -> str:
+            return css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        focus_control = css_block(".focus-motion-control")
+        motion_grid = css_block(".motion-control-grid")
+        motion_card = css_block(".motion-control-card")
+        turntable_actions = css_block(".focus-motion-control .motion-control-grid .preset-grid")
+        height_actions = css_block(".focus-motion-control .motion-control-grid .height-actions")
+        preset_stack = css_block(".focus-motion-control .motion-control-grid .preset-stack")
+        shared_action_buttons = css_block(
+            ".focus-motion-control .motion-control-grid .control-actions button,\n"
+            ".focus-motion-control .motion-control-grid .preset"
+        )
+
+        self.assertIn("height: auto;", focus_control)
+        self.assertIn("overflow: visible;", focus_control)
+        self.assertNotIn("\n  height: 300px;", focus_control)
+        self.assertIn("grid-template-rows: auto auto auto;", focus_control)
+        self.assertIn("grid-template-rows: auto;", motion_grid)
+        self.assertIn("overflow: visible;", motion_grid)
+        self.assertIn("min-height: auto;", motion_card)
+        self.assertIn("height: auto;", motion_card)
+        self.assertIn("overflow: visible;", motion_card)
+        self.assertIn("grid-template-columns: repeat(3, minmax(0, 1fr));", turntable_actions)
+        self.assertIn("grid-template-rows: repeat(3, var(--motion-action-row-h));", turntable_actions)
+        self.assertNotIn("height: var(--motion-action-stack-h);", turntable_actions)
+        self.assertIn(
+            ".focus-motion-control .motion-control-grid .preset-grid button {\n  min-width: 0;",
+            css,
+        )
+        self.assertIn(
+            "html.ui-scale-compact .focus-motion-control .motion-control-grid .preset-grid button {\n"
+            "  padding-inline: 1px;\n"
+            "  font-size: 10px;",
+            css,
+        )
+        self.assertIn("grid-template-rows: repeat(3, var(--motion-action-row-h));", height_actions)
+        self.assertNotIn("height: var(--motion-action-stack-h);", height_actions)
+        self.assertIn("grid-template-rows: repeat(2, var(--motion-action-row-h));", preset_stack)
+        self.assertIn("height: var(--motion-action-row-h);", shared_action_buttons)
+        self.assertIn("min-height: var(--motion-action-row-h);", shared_action_buttons)
+
+        medium = css.split("@media (max-width: 1800px) {", 1)[1].split("@media (max-width: 1360px) {", 1)[0]
+        self.assertIn(
+            ".focus-motion-control .motion-control-grid .height-action-row button {\n"
+            "    padding: 0 2px;\n"
+            "    font-size: 11px;\n"
+            "    white-space: nowrap;",
+            medium,
+        )
+
+        turntable = html.split('<section class="motion-control-card turntable-card">', 1)[1].split("</section>", 1)[0]
+        height = html.split('<section class="motion-control-card height-card">', 1)[1].split("</section>", 1)[0]
+        pan = html.split('aria-label="Pan presets"', 1)[1].split("</div>", 1)[0]
+        tilt = html.split('aria-label="Tilt presets"', 1)[1].split("</div>", 1)[0]
+        self.assertEqual(turntable.count("<button "), 7)
+        self.assertEqual(height.count("<button "), 9)
+        self.assertEqual(pan.count("<button "), 5)
+        self.assertEqual(tilt.count("<button "), 5)
+        self.assertEqual(turntable.count('<button class="preset'), 7)
+        turntable_actions = [
+            "turntable-zero",
+            "turntable-rel-10",
+            "turntable-rel-45",
+            "turntable-rel-90",
+            "turntable-rel--10",
+            "turntable-rel--45",
+            "turntable-rel--90",
+        ]
+        turntable_positions = [turntable.index(f'data-action="{action}"') for action in turntable_actions]
+        self.assertEqual(turntable_positions, sorted(turntable_positions))
+        self.assertEqual(pan.count('class="preset"'), 5)
+        self.assertEqual(tilt.count('class="preset"'), 5)
+        self.assertIn('class="control-actions height-actions"', height)
+
+        narrow = css.split("@media (max-width: 620px) {", 1)[1].split("@media (max-width: 420px) {", 1)[0]
+        tiny = css.split("@media (max-width: 420px) {", 1)[1]
+        self.assertIn(".motion-control-head {\n    display: grid;", narrow)
+        self.assertIn(".motion-head-actions {\n    display: grid;", narrow)
+        self.assertIn(
+            ".focus-motion-control .control-toolbar-actions {\n"
+            "    display: grid;\n"
+            "    grid-template-columns: repeat(2, minmax(0, 1fr));",
+            narrow,
+        )
+        self.assertIn(".motion-flow-bar {\n    grid-template-columns: repeat(2, minmax(0, 1fr));", narrow)
+        self.assertIn(
+            ".height-action-row-up,\n"
+            "  .height-action-row-down {\n"
+            "    grid-template-columns: repeat(2, minmax(0, 1fr));",
+            tiny,
+        )
+
+    def test_focus_grid_reflows_before_fixed_tracks_can_clip(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        def css_block(source: str, selector: str) -> str:
+            return source.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        focus_panel = css_block(css, ".focus-panel")
+        focus_grid = css_block(css, ".focus-grid")
+        self.assertIn("overflow: visible;", focus_panel)
+        self.assertIn("grid-template-areas:", focus_grid)
+        self.assertIn('"capture quick metrics runtime msh"', focus_grid)
+        self.assertIn('"motion motion motion motion msh"', focus_grid)
+        self.assertNotIn(
+            "minmax(520px, 560px) minmax(340px, 380px) 270px "
+            "minmax(280px, 340px) minmax(520px, 1fr)",
+            focus_grid,
+        )
+
+        medium_marker = "@media (max-width: 1800px) {"
+        self.assertIn(medium_marker, css)
+        medium = css.split(medium_marker, 1)[1].split("@media (max-width: 1100px) {", 1)[0]
+        self.assertIn('"capture quick"', medium)
+        self.assertIn('"metrics runtime"', medium)
+        self.assertIn('"motion motion"', medium)
+        self.assertIn('"msh msh"', medium)
+
+    def test_msh_panel_uses_non_overlapping_output_and_command_tracks(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        def css_block(selector: str) -> str:
+            return css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        panel = css_block(".msh-side-panel")
+        card = css_block(".msh-side-panel .msh-card")
+        terminal = css_block(".msh-side-panel .msh-terminal")
+        terminal_wrap = css_block(".msh-side-panel .msh-terminal-wrap")
+        self.assertIn("grid-area: msh;", panel)
+        self.assertIn("height: auto;", panel)
+        self.assertIn("min-height: 0;", panel)
+        self.assertIn("max-height: none;", panel)
+        self.assertIn("overflow: visible;", panel)
+        self.assertNotIn("730px", panel)
+        self.assertIn("display: grid;", card)
+        self.assertIn("grid-template-rows: auto clamp(300px, 44vh, 520px) auto auto;", card)
+        self.assertIn("display: grid;", terminal_wrap)
+        self.assertIn("height: 100%;", terminal_wrap)
+        self.assertIn("min-height: 0;", terminal_wrap)
+        self.assertIn("height: 100%;", terminal)
+        self.assertIn("max-height: 100%;", terminal)
+        self.assertIn("overflow: auto;", terminal)
+
+        narrow = css.split("@media (max-width: 620px) {", 1)[1].split("@media (max-width: 420px) {", 1)[0]
+        self.assertIn(
+            ".msh-side-panel .msh-command-row {\n"
+            "    grid-template-columns: repeat(2, minmax(0, 1fr));",
+            narrow,
+        )
+        self.assertIn(".msh-side-panel .msh-command-row input {\n    grid-column: 1 / -1;", narrow)
+
+    def test_mobile_sidebar_is_a_reopenable_drawer_above_the_topbar(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        mobile = css.split("@media (max-width: 820px) {", 1)[1].split("@media (max-width: 620px) {", 1)[0]
+
+        def css_block(selector: str) -> str:
+            return mobile.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        drawer = css_block(".sidebar")
+        collapsed = css_block("body.sidebar-collapsed .sidebar")
+        self.assertIn("body.sidebar-collapsed .sidebar-head {", mobile)
+        launcher = css_block("body.sidebar-collapsed .sidebar-head")
+        self.assertIn("top: 0;", drawer)
+        self.assertIn("height: 100dvh;", drawer)
+        self.assertIn("z-index: 60;", drawer)
+        self.assertIn("transform: translateX(-100%);", collapsed)
+        self.assertIn("overflow: visible;", collapsed)
+        self.assertIn("position: absolute;", launcher)
+        self.assertIn("left: 100%;", launcher)
+        self.assertIn("pointer-events: auto;", launcher)
+        self.assertIn("top: auto;", launcher)
+        self.assertIn("bottom: max(12px, env(safe-area-inset-bottom));", launcher)
+        self.assertNotIn("top: 12px;", launcher)
+
+    def test_event_log_has_natural_panel_height_and_responsive_timestamps(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        def css_block(selector: str) -> str:
+            return css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        events = css_block(".events")
+        event_row = css_block(".events li")
+        self.assertIn("#status-shell {\n  grid-template-rows: auto auto auto;\n}", css)
+        self.assertIn(".log-panel {\n  min-height: 288px;\n}", css)
+        self.assertIn("overflow: auto;", events)
+        self.assertIn("max-height: 340px;", events)
+        self.assertIn(
+            "grid-template-columns: 48px minmax(145px, 152px) minmax(0, 1fr);",
+            event_row,
+        )
+
+        narrow = css.split("@media (max-width: 620px) {", 1)[1].split("@media (max-width: 420px) {", 1)[0]
+        self.assertIn(".events li {\n    grid-template-columns: 48px minmax(0, 1fr);", narrow)
+        self.assertIn(".event-message {\n    grid-column: 1 / -1;", narrow)
+
+    def test_dynamic_action_feedback_is_a_polite_atomic_status(self) -> None:
+        html = (DASHBOARD_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        marker = (
+            'class="action-feedback" id="action-feedback" data-state="idle" '
+            'role="status" aria-live="polite" aria-atomic="true"'
+        )
+
+        self.assertIn(marker, html)
+
+    def test_control_history_escapes_server_supplied_event_fields(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        start = js.index("function renderControl(data)")
+        end = js.index("function renderShell(data)", start)
+        render_control = js[start:end]
+
+        self.assertIn('escapeHtml(e.time || "--")', render_control)
+        self.assertIn('escapeHtml(e.message || "")', render_control)
+        self.assertNotIn("<li>${e.time}", render_control)
+
+    def test_msh_output_has_a_character_and_dom_node_limit(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        start = js.index('function appendMshOutput(text, kind = "info")')
+        end = js.index("function appendMshPrompt()", start)
+        append_output = js[start:end]
+
+        self.assertIn("const MSH_OUTPUT_MAX_CHARS = 120000;", js)
+        self.assertIn("const MSH_OUTPUT_MAX_NODES", js)
+        self.assertIn("const MSH_TRUNCATION_NOTICE", js)
+        self.assertIn("function trimMshOutput(output)", js)
+        self.assertIn("trimMshOutput(output);", append_output)
+
+    def test_modal_traps_focus_and_restores_the_opening_control(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        ensure_start = js.index("function ensureAppModal()")
+        ensure_end = js.index("function disposeActivePlyViewer()", ensure_start)
+        ensure_modal = js[ensure_start:ensure_end]
+        close_start = js.index("function closeAppModal(")
+        close_end = js.index("function openAppModal(", close_start)
+        close_modal = js[close_start:close_end]
+        open_start = js.index("function openAppModal(")
+        open_end = js.index("function confirmInPage(", open_start)
+        open_modal = js[open_start:open_end]
+
+        self.assertIn("let activeModalTrigger = null;", js)
+        self.assertIn('"Tab"', ensure_modal)
+        self.assertIn("modalFocusableElements(modal)", ensure_modal)
+        self.assertIn("event.shiftKey", ensure_modal)
+        self.assertIn("activeModalTrigger", close_modal)
+        self.assertIn("restoreFocus", close_modal)
+        self.assertIn("trigger.focus", close_modal)
+        self.assertIn("document.activeElement", open_modal)
+        self.assertIn('tabindex="-1"', open_modal)
+
+    def test_control_and_msh_routes_preserve_hash_and_focus_the_target_panel(self) -> None:
+        html = (DASHBOARD_ROOT / "static" / "control.html").read_text(encoding="utf-8")
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        set_start = js.index("function setMode(nextMode)")
+        set_end = js.index("function initialMode()", set_start)
+        set_mode = js[set_start:set_end]
+        initial_start = set_end
+        initial_end = js.index("function scrollModePanelToTop", initial_start)
+        initial_mode = js[initial_start:initial_end]
+
+        self.assertIn("index.html#control", html)
+        self.assertIn('"control"', set_mode)
+        self.assertIn('"msh"', set_mode)
+        self.assertIn("focusMotionControlPanel()", set_mode)
+        self.assertIn("focusMshPanel()", set_mode)
+        self.assertIn("window.location.hash", initial_mode)
+        self.assertIn("window.location.pathname", initial_mode)
+        self.assertIn('"control"', initial_mode)
+        self.assertIn('"msh"', initial_mode)
+
+    def test_mobile_drawer_traps_focus_and_makes_the_background_inert(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        sidebar_start = js.index("function sidebarIsDrawer()")
+        sidebar_end = js.index("function initControlPage()", sidebar_start)
+        sidebar = js[sidebar_start:sidebar_end]
+
+        self.assertIn("let activeSidebarTrigger = null;", js)
+        self.assertIn("function sidebarFocusableElements", sidebar)
+        self.assertIn("event.key !== \"Tab\"", sidebar)
+        self.assertIn('event.key === "Escape"', sidebar)
+        self.assertIn("workspace.inert", sidebar)
+        self.assertIn("topbar.inert", sidebar)
+        self.assertIn("sidebar-drawer-open", sidebar)
+        self.assertIn("activeSidebarTrigger", sidebar)
+        self.assertIn("body.sidebar-drawer-open", css)
+
+    def test_ply_viewer_exposes_keyboard_controls_and_text_alternative(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        viewer_start = js.index("function createPointCloudViewer(")
+        viewer_end = js.index("async function openPlyViewer(", viewer_start)
+        viewer = js[viewer_start:viewer_end]
+        open_start = viewer_end
+        open_end = js.index("function updateResultsPagination", open_start)
+        open_viewer = js[open_start:open_end]
+
+        self.assertIn("function onKeyDown(event)", viewer)
+        self.assertIn('"ArrowLeft"', viewer)
+        self.assertIn('"ArrowRight"', viewer)
+        self.assertIn('"ArrowUp"', viewer)
+        self.assertIn('"ArrowDown"', viewer)
+        self.assertIn('"Home"', viewer)
+        self.assertIn('canvas.addEventListener("keydown", onKeyDown)', viewer)
+        self.assertIn('canvas.removeEventListener("keydown", onKeyDown)', viewer)
+        self.assertIn('tabindex="0"', open_viewer)
+        self.assertIn('role="img"', open_viewer)
+        self.assertIn("aria-describedby", open_viewer)
+
+    def test_event_buffers_are_bounded_and_dangerous_confirm_defaults_to_cancel(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        server = (DASHBOARD_ROOT / "dashboard_server.py").read_text(encoding="utf-8")
+        remember_start = js.index("function rememberUiEvent(")
+        remember_end = js.index("function fmt(", remember_start)
+        remember = js[remember_start:remember_end]
+        render_start = js.index("function renderEvents(")
+        render_end = js.index("function fmtResult(", render_start)
+        render = js[render_start:render_end]
+        confirm_start = js.index("function confirmInPage(")
+        confirm_end = js.index("function readPlyScalar(", confirm_start)
+        confirm = js[confirm_start:confirm_end]
+
+        self.assertIn("const UI_EVENT_LIMIT", js)
+        self.assertIn("const RENDERED_EVENT_LIMIT", js)
+        self.assertIn("uiEvents.splice(UI_EVENT_LIMIT)", remember)
+        self.assertIn(".slice(0, RENDERED_EVENT_LIMIT)", render)
+        self.assertIn("EVENT_LOG_LIMIT", server)
+        self.assertIn("del event_log[:-EVENT_LOG_LIMIT]", server)
+        self.assertIn('querySelector("[data-modal-cancel]")?.focus', confirm)
+
+    def test_result_remeasure_uses_the_shared_action_button_dimensions(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        selector = ".result-view-ply,\n.result-remeasure,\n.result-delete"
+        self.assertIn(f"{selector} {{", css)
+        shared_actions = css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+        self.assertIn("height: 28px;", shared_actions)
+        self.assertIn("min-height: 28px;", shared_actions)
+
+    def test_mode_switch_resets_independent_pages_below_sticky_topbar(self) -> None:
+        js = (DASHBOARD_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        self.assertTrue("function scrollModePanelToTop(panel)" in js, "missing mode scroll helper")
+        self.assertIn('document.querySelector(".topbar")', js)
+        self.assertIn("window.scrollTo({", js)
+        self.assertIn("scrollModePanelToTop(statusShell);", js)
+
+        settings_focus = js.split("function focusSettingsPanel() {", 1)[1].split("\n}", 1)[0]
+        results_focus = js.split("function focusResultsPanel() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("scrollModePanelToTop(panel);", settings_focus)
+        self.assertIn("scrollModePanelToTop(panel);", results_focus)
+        self.assertNotIn("scrollIntoView", settings_focus)
+        self.assertNotIn("scrollIntoView", results_focus)
+
+        self.assertIn("--mode-scroll-offset:", css)
+        self.assertIn("html {\n  scroll-padding-top: var(--mode-scroll-offset);\n}", css)
+        self.assertIn(".shell-panel {\n  scroll-margin-top: var(--mode-scroll-offset);\n}", css)
+
+    def test_result_timeline_contains_unbroken_session_names(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        def css_block(selector: str) -> str:
+            return css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+
+        for selector in (".results-board", ".results-timeline", ".result-item", ".result-card-head"):
+            self.assertIn("min-width: 0;", css_block(selector), selector)
+
+        title = css_block(".result-card-head > :first-child")
+        self.assertIn("min-width: 0;", title)
+        self.assertIn("flex: 1 1 auto;", title)
+        self.assertIn("overflow-wrap: anywhere;", css_block(".result-card-head strong"))
+
+        actions = css_block(".result-card-actions")
+        self.assertIn("min-width: 0;", actions)
+        self.assertIn("max-width: 100%;", actions)
+        self.assertIn("flex: 0 0 auto;", actions)
+
+    def test_mobile_motion_actions_have_44px_targets_and_8px_gaps(self) -> None:
+        css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        mobile = css.split("@media (max-width: 820px) {", 1)[1].split("@media (max-width: 620px) {", 1)[0]
+
+        def css_block(selector: str) -> str:
+            marker = f"{selector} {{"
+            if marker not in mobile:
+                self.fail(f"missing mobile rule: {selector}")
+            return mobile.split(marker, 1)[1].split("}", 1)[0]
+
+        motion_grid = css_block(".motion-control-grid")
+        self.assertIn("--motion-action-row-h: 44px;", motion_grid)
+        self.assertIn("--motion-action-row-gap: 8px;", motion_grid)
+
+        toolbar = css_block(".focus-motion-control .control-toolbar-actions")
+        self.assertIn("gap: 8px;", toolbar)
+        toolbar_buttons = css_block(".focus-motion-control .control-toolbar-actions button")
+        self.assertIn("height: 44px;", toolbar_buttons)
+        self.assertIn("min-height: 44px;", toolbar_buttons)
+
+        flow = css_block(".motion-flow-bar")
+        self.assertIn("gap: 8px;", flow)
+        flow_buttons = css_block(".motion-flow-bar button")
+        self.assertIn("height: 44px;", flow_buttons)
+        self.assertIn("min-height: 44px;", flow_buttons)
+
+        for selector in (
+            ".focus-motion-control .motion-control-grid .control-actions",
+            ".focus-motion-control .motion-control-grid .preset-stack",
+            ".focus-motion-control .motion-control-grid .preset-group",
+        ):
+            self.assertIn("gap: 8px;", css_block(selector), selector)
+
+    def test_static_assets_have_valid_cache_strategy(self) -> None:
+        html = (DASHBOARD_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        server_source = (DASHBOARD_ROOT / "dashboard_server.py").read_text(encoding="utf-8")
+
+        self.assertRegex(html, r'\./style\.css\?v=[0-9a-f]{12}')
+        self.assertRegex(html, r'\./app\.js\?v=[0-9a-f]{12}')
+        self.assertIn('cache_control: str = "no-cache"', server_source)
+
+    def test_static_asset_versions_match_their_content_hashes(self) -> None:
+        html = (DASHBOARD_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for filename in ("style.css", "app.js"):
+            content = (DASHBOARD_ROOT / "static" / filename).read_bytes()
+            version = hashlib.sha256(content).hexdigest()[:12]
+            self.assertIn(f"./{filename}?v={version}", html)
+
     def test_static_height_axis_buttons_use_home_up_down_rows(self) -> None:
         css = (DASHBOARD_ROOT / "static" / "style.css").read_text(encoding="utf-8")
 
@@ -5730,14 +9782,13 @@ class DashboardStaticShellTest(unittest.TestCase):
         turntable_actions = css.split(".focus-motion-control .motion-control-grid .preset-grid {", 1)[1].split("}", 1)[0]
 
         self.assertIn("grid-template-columns: minmax(0, 1fr);", height_actions)
-        self.assertIn("grid-template-rows: repeat(3, minmax(var(--motion-action-row-h), 1fr));", height_actions)
-        self.assertIn("height: var(--motion-action-stack-h);", height_actions)
-        self.assertIn("min-height: var(--motion-action-stack-h);", height_actions)
+        self.assertIn("grid-template-rows: repeat(3, var(--motion-action-row-h));", height_actions)
+        self.assertNotIn("height: var(--motion-action-stack-h);", height_actions)
         self.assertIn("padding-top: 0;", height_actions)
         self.assertIn("gap: var(--motion-action-row-gap);", height_actions)
-        self.assertIn("grid-template-rows: repeat(3, minmax(var(--motion-action-row-h), 1fr));", turntable_actions)
-        self.assertIn("height: var(--motion-action-stack-h);", turntable_actions)
-        self.assertIn("min-height: var(--motion-action-stack-h);", turntable_actions)
+        self.assertIn("grid-template-columns: repeat(3, minmax(0, 1fr));", turntable_actions)
+        self.assertIn("grid-template-rows: repeat(3, var(--motion-action-row-h));", turntable_actions)
+        self.assertNotIn("height: var(--motion-action-stack-h);", turntable_actions)
         self.assertIn("gap: var(--motion-action-row-gap);", turntable_actions)
         self.assertIn(".height-action-row {\n  display: grid;", css)
         self.assertIn("min-height: var(--motion-action-row-h);", css)

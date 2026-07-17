@@ -1,9 +1,11 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
-$dashboardPath = Join-Path $root 'linux_vision\dashboard\dashboard_server.py'
-$appPath = Join-Path $root 'linux_vision\dashboard\static\app.js'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$repoRoot = Resolve-RtpaRepositoryRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
+$dashboardPath = Join-Path $repoRoot 'linux_dashboard\dashboard_server.py'
+$appPath = Join-Path $repoRoot 'linux_dashboard\static\app.js'
 
 $stepper = Get-Content $stepperPath -Raw
 $dashboard = Get-Content $dashboardPath -Raw
@@ -76,7 +78,7 @@ if ($linearHome -match 'accept software zero[\s\S]{0,260}return\s+RT_TRUE') {
     throw 'Linear home completion must not report success when set-zero/read-position failed.'
 }
 
-$mksPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_mks_servo_can.c'
+$mksPath = Join-Path $bspDir 'applications\rtpa_mks_servo_can.c'
 $mks = Get-Content $mksPath -Raw
 $isPositionMove = Get-Block $mks `
     'static\s+rt_bool_t\s+rtpa_mks_is_position_move_cmd' `

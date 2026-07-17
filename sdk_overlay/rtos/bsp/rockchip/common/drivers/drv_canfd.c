@@ -509,6 +509,8 @@ static rt_err_t rockchip_canfd_control(struct rt_can_device *can, int cmd, void 
         break;
     case RT_DEVICE_CTRL_CLR_INT:
         rt_hw_interrupt_mask(rkcan->dev->irqNum);
+        (void)HAL_CANFD_GetInterrupt(rkcan->dev->pReg);
+        (void)HAL_GIC_ClearPending(rkcan->dev->irqNum);
         break;
     case RT_CAN_CMD_SET_MODE:
         argval = (rt_uint32_t)(uintptr_t)arg;

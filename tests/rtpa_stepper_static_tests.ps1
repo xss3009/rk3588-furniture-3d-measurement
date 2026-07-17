@@ -1,10 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$bspDir = Join-Path $root 'bsp\rockchip\rk3588-64'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$rtosRoot = Resolve-RtpaRtosRoot -StartPath $PSScriptRoot -RequiredPath @(
+    'bsp\rockchip\common\hal\lib\CMSIS\Device\RK3588\Include\rk3588.h',
+    'bsp\rockchip\common\hal\lib\CMSIS\Device\RK3588\Include\soc.h',
+    'bsp\rockchip\common\hal\lib\bsp\RK3588\hal_bsp.c',
+    'bsp\rockchip\common\hal\lib\bsp\RK3588\hal_bsp.h',
+    'bsp\rockchip\common\hal\lib\hal\src\hal_canfd.c',
+    'bsp\rockchip\common\drivers\drv_canfd.c'
+)
 $appDir = Join-Path $bspDir 'applications'
 $toolsDir = Join-Path $bspDir 'tools'
-$commonDir = Join-Path $root 'bsp\rockchip\common'
+$commonDir = Join-Path $rtosRoot 'bsp\rockchip\common'
 
 $abiPath = Join-Path $appDir 'rtpa_abi.h'
 $shmPath = Join-Path $appDir 'rtpa_shm.c'
@@ -96,10 +104,12 @@ $heartbeatEntry = Get-TextBetween $app 'static\s+void\s+rtpa_heartbeat_thread_en
 $readPositionEntry = Get-TextBetween $mks 'int\s+rtpa_mks_servo_can_read_position' 'int\s+rtpa_mks_servo_can_probe_crc' 'MKS read-position path'
 $autoHomeEntry = Get-TextBetween $stepper 'static\s+void\s+mks_auto_home_thread_entry\(void \*parameter\)\s*\{' 'static\s+rt_uint32_t\s+mks_dual_estimate_wait_for_counts_ex' 'MKS auto-home thread'
 $recoverDriverEntry = Get-TextBetween $stepper 'static\s+rt_bool_t\s+rtpa_stepper_recover_driver_locked\(rt_uint32_t motor_id, const char \*reason\)' 'static\s+rt_uint32_t\s+rtpa_stepper_probe_driver_error_locked' 'MKS driver recovery path'
+$positionCommitEntry = Get-TextBetween $stepper 'static\s+rt_bool_t\s+rtpa_stepper_commit_hardware_position_locked[^\{]*\{' 'static\s+rt_uint8_t\s+rtpa_stepper_linear_f5_checksum' 'Hardware position commit path'
 $statusWriteEntry = Get-TextBetween $stepper 'static\s+void\s+rtpa_stepper_status_write\(rt_uint32_t motor_id\)' 'static\s+void\s+rtpa_stepper_status_write_all' 'Stepper status publish path'
 $linearSafetyEntry = Get-TextBetween $stepper 'static\s+rt_uint32_t\s+rtpa_stepper_low_height_gimbal_guard_locked[\s\S]*?\)\s*\{' 'static\s+void\s+rtpa_stepper_status_write' 'Linear low-height gimbal safety path'
 $stepperRetryEntry = Get-TextBetween $stepper 'static\s+rt_bool_t\s+rtpa_stepper_retry_absolute_move_locked\s*\(\s*rt_uint32_t\s+motor_id\s*,\s*rt_tick_t\s+now\s*\)\s*\{' 'static\s+void\s+rtpa_stepper_finish_move_locked' 'Stepper absolute move retry path'
 $stepperProgressEntry = Get-TextBetween $stepper 'static\s+void\s+rtpa_stepper_update_progress_locked[\s\S]*?\)\s*\{' 'static\s+rt_uint32_t\s+rtpa_stepper_stop_locked' 'Stepper progress path'
+$linearPreflightEntry = Get-TextBetween $stepper 'static\s+rt_uint32_t\s+rtpa_stepper_linear_motion_preflight_locked' 'static\s+int\s+rtpa_stepper_enable_checked_locked' 'Linear motion preflight path'
 $stepperMoveCountsEntry = Get-TextBetween $stepper 'static\s+rt_uint32_t\s+rtpa_stepper_move_counts_locked' 'static\s+rt_uint32_t\s+rtpa_stepper_home_locked' 'Stepper move dispatch path'
 $stepperHomeEntry = Get-TextBetween $stepper 'static\s+rt_uint32_t\s+rtpa_stepper_home_locked\s*\([^\)]*\)\s*\{' 'static\s+rt_uint32_t\s+rtpa_stepper_set_zero_locked\s*\(' 'Stepper home dispatch path'
 $dualMoveEntry = Get-TextBetween $stepper 'static\s+rt_uint32_t\s+mks_dual_move_counts_checked_locked' 'static\s+rt_uint32_t\s+mks_dual_estimate_axis_wait_ms' 'MKS dual move dispatch path'
@@ -222,7 +232,8 @@ Reject-Text $stepperProgressEntry 'turntable_blind_move[\s\S]*rtpa_mks_servo_can
 Require-Text $stepperProgressEntry 'turntable_blind_move[\s\S]*rtpa_stepper_feedback_update_locked\(motor_id,\s*now,\s*RT_FALSE\)[\s\S]*delta\s*<=\s*tolerance[\s\S]*rtpa_stepper_finish_move_locked' 'Turntable completion must require verified position feedback within tolerance after the protected wait.'
 Require-Text $stepperRetryEntry '!motor->move_dispatch_absolute[\s\S]*motor->move_dispatch_pulse_rel' 'Automatic retry must be limited to idempotent absolute moves and reject the disabled pulse-relative path.'
 Require-Text $motionReadPoseEntry 'target_height_um\s*=\s*[\s\S]{0,120}rtpa_mks_linear_counts_to_um\(height->target_position_counts\)' 'Linkage safety must use the height target, not the actual height, so upward escape moves are not stopped in the 0-20mm zone.'
-Require-Text $motionSafetyEntry 'height_moving_up_out[\s\S]*target_height_um\s*>\s*RTPA_MOTION_SAFE_HEIGHT_UM[\s\S]*target_height_um\s*>\s*pose->height_um' 'Linkage safety must allow the height axis to move upward out of the low-height zone.'
+Require-Text $motionSafetyEntry 'height_moving_up_out[\s\S]*target_height_um\s*>\s*pose->height_um' 'Linkage safety must allow every positive height move away from the lower stop.'
+Reject-Text $motionSafetyEntry 'height_moving_up_out[\s\S]{0,260}target_height_um\s*>\s*RTPA_MOTION_SAFE_HEIGHT_UM' 'Upward escape must not require one command to jump directly above 20mm.'
 Require-Text $motionSafetyEntry 'pose->tilt_mdeg\s*<\s*RTPA_MOTION_SAFE_TILT_MIN_MDEG' 'Linkage safety must treat every negative actual Tilt as unsafe at low height.'
 Require-Text $motionSafetyEntry 'pose->target_tilt_mdeg\s*<\s*RTPA_MOTION_SAFE_TILT_MIN_MDEG' 'Linkage safety must treat every negative target Tilt as unsafe at low height.'
 Reject-Text $motionSafetyEntry 'SAFE_TILT_MIN_MDEG\s*-\s*RTPA_MOTION_GIMBAL_TOL_MDEG' 'Linkage collision boundaries must not subtract the positioning tolerance.'
@@ -258,10 +269,15 @@ Require-Text $stepper 'RTPA_MKS_LINEAR_SAFE_RECOVER_ERROR_LIMIT[\s\S]{0,220}RTPA
 Reject-Text $stepper 'RTPA_MKS_LINEAR_DRIVER_ERROR_LIMIT|rtpa_stepper_linear_driver_error_exceeded_locked' 'The old fail-open 4096-count guard must not coexist with the shared preflight.'
 Require-Text $stepper 'rtpa_stepper_retry_absolute_move_locked[\s\S]*rtpa_stepper_linear_motion_preflight_locked' 'Linear absolute retry must repeat the full fail-closed preflight.'
 Require-Text $stepper 'rtpa_stepper_move_counts_locked[\s\S]*rtpa_stepper_linear_motion_preflight_locked' 'Linear command dispatch must reject a pre-existing excessive following error before prepare traffic.'
+Require-Text $stepper 'RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT\s+3U' 'Linear preflight must retry transient CAN read timeouts three times.'
+Require-Text $linearPreflightEntry 'for\s*\(attempt\s*=\s*0U;[\s\S]*attempt\s*<\s*RTPA_MKS_LINEAR_PREFLIGHT_RETRY_LIMIT' 'Linear preflight must use a bounded retry loop.'
+Require-Text $linearPreflightEntry 'rtpa_mks_servo_can_reset\(motor->cfg\.can_bitrate\)' 'Linear preflight must reopen CAN between transient read failures.'
+Require-Text $linearPreflightEntry 'run_status\s*!=\s*RTPA_MKS_RUN_STATUS_STOPPED[\s\S]{0,160}break;' 'A real moving state must still fail closed instead of being retried as a transport error.'
 Require-Text $stepper 'mks_diag1[\s\S]*rtpa_stepper_print_i32_line_value\(" error_raw"' 'MKS diagnostics must print signed position error explicitly.'
 Require-Text $stepper 'mks_diag1[\s\S]*rtpa_stepper_print_i32_line_value\(" um"' 'MKS diagnostics must print signed logical height explicitly.'
 Require-Text $stepper 'RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_1\s+0x88U' 'Linear F5 guard must retain the proven 0x88 forbidden checksum.'
 Require-Text $stepper 'RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_2\s+0xCFU' 'Linear F5 guard must avoid the repeated hardware-rejected 0xCF checksum.'
+Require-Text $stepper 'RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_5\s+0x90U' 'Linear F5 guard must avoid the live-tested 25 mm checksum 0x90.'
 Require-Text $stepper 'rtpa_stepper_linear_f5_checksum_forbidden' 'Linear F5 target sanitization must use a shared forbidden-checksum predicate.'
 Require-Text $mks 'static\s+int\s+rtpa_mks_to_can_baud\(rt_uint32_t\s+bitrate,\s+rt_uint32_t\s+\*baud\)' 'MKS backend must return an error for unsupported CAN bitrates.'
 Require-Text $mks 'bitrate\s*==\s*RTPA_MKS_DEFAULT_BITRATE' 'MKS backend must explicitly accept only the default 500 kbit/s bitrate.'
@@ -295,7 +311,8 @@ Require-Text $stepper 'rtpa_stepper_probe_driver_error_locked[\s\S]*next_stall_w
 Require-Text $stepper 'rtpa_stepper_probe_driver_error_locked[\s\S]*RTPA_STEPPER_MOTOR_LINEAR[\s\S]*zero_valid[\s\S]*probe read-stall keep software position[\s\S]*target_position_counts' 'Linear idle watchdog read-stall must keep the software position instead of overwriting actual from unreliable fallback reads.'
 Require-Text $stepper 'rtpa_stepper_finish_home_locked[\s\S]*motor->initialized\s*=\s*RT_TRUE[\s\S]*motor->zero_valid\s*=\s*RT_TRUE' 'Linear home completion must publish a consistent initialized+zero_valid state so later watchdog probes preserve software zero.'
 Require-Text $stepper 'rtpa_stepper_linear_feedback_in_range[\s\S]*RTPA_MKS_LINEAR_LIMIT_MIN_UM[\s\S]*RTPA_MKS_LINEAR_LIMIT_MAX_UM' 'Linear position feedback must be range-checked against the 0-399mm soft envelope before updating actual position.'
-Require-Text $stepper 'rtpa_stepper_position_probe_fallback_locked[\s\S]*rtpa_stepper_linear_feedback_guard_locked[\s\S]*position fallback keep software position' 'Linear fallback position reads must not overwrite software position with out-of-range feedback.'
+Require-Text $stepper 'rtpa_stepper_position_probe_fallback_locked[\s\S]*rtpa_stepper_commit_hardware_position_locked' 'Fallback position reads must use the guarded hardware-evidence commit path.'
+Require-Text $positionCommitEntry 'rtpa_stepper_linear_feedback_guard_locked[\s\S]*rtpa_stepper_invalidate_position_evidence_locked' 'Out-of-range linear 0x31 feedback must invalidate evidence without overwriting retained software position.'
 Require-Text $stepper 'RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS\s+RTPA_MKS_LINEAR_LIMIT_TOLERANCE_COUNTS' 'Linear near-zero targets must use an explicit snap band tied to the limit tolerance.'
 Require-Text $stepper 'linear soft-limit near zero snap[\s\S]{0,260}\*target\s*=\s*min_counts' 'Small positive linear targets near 0 must snap to exact zero so the MKS driver does not receive fragile near-zero F5 targets.'
 Require-Text $stepper 'rtpa_stepper_prepare_motor_locked_ex[\s\S]*motor->initialized\s*&&\s*!\s*motor->enabled[\s\S]*rtpa_stepper_enable_checked_locked\(motor_id,\s*"prepare-enable"\)' 'MKS prepare must re-enable an initialized-but-disabled axis through the fail-closed preflight wrapper.'
@@ -318,9 +335,9 @@ Require-Text $stepper 'RTPA_MKS_FEEDBACK_FAIL_LIMIT\s+3U' 'Stepper control must 
 Require-Text $stepper 'feedback_fail_count' 'Stepper control must track consecutive MKS feedback failures.'
 Require-Text $stepper 'rtpa_stepper_fail_motion_locked' 'Stepper control must share emergency-stop failure handling for timeout and feedback watchdog.'
 Require-Text $mks 'RTPA_MKS_CAN_MOVE_WRITE_RETRIES\s+1U' 'Position commands must use one transport write attempt so non-idempotent F4 moves cannot be duplicated; idempotent F5 recovery belongs to the feedback watchdog.'
-Require-Text $mksStatusSendEntry 'payload\[0\]\s*==\s*RTPA_MKS_CMD_MOVE_ABS[\s\S]*\*status_out\s*=\s*1U[\s\S]*return\s+RT_EOK' 'A missing F5 ACK must remain pending status=1 and continue into feedback verification.'
+Reject-Text $mksStatusSendEntry 'payload\[0\]\s*==\s*RTPA_MKS_CMD_MOVE_ABS[\s\S]{0,900}\*status_out\s*=\s*1U' 'A missing F5 ACK must not be converted into accepted status=1.'
 Reject-Text $mksStatusSendEntry 'payload\[0\]\s*==\s*RTPA_MKS_CMD_MOVE_ABS[\s\S]{0,360}\*status_out\s*=\s*2U' 'A missing F5 ACK must never synthesize completed status=2.'
-Reject-Text $mksStatusSendEntry 'payload\[0\]\s*==\s*RTPA_MKS_CMD_MOVE_REL[\s\S]{0,220}return\s+RT_EOK' 'Non-idempotent F4 relative motion must not inherit the F5 uncertain-dispatch recovery path.'
+Reject-Text $mksStatusSendEntry 'F5 dispatch uncertain[\s\S]{0,200}return\s+RT_EOK' 'A missing F5 ACK must return failure instead of synthetic success.'
 Require-Text $stepper 'RTPA_MKS_MOVE_RESEND_LIMIT\s+3U' 'Motion progress watchdog must resend a no-progress command at most three times.'
 Require-Text $stepper 'RTPA_MKS_MOVE_PROGRESS_MIN_DELTA_COUNTS\s+1LL' 'Motion progress watchdog must treat any encoder-count movement as progress.'
 Require-Text $stepper 'move_dispatch_absolute' 'Stepper control must remember the exact dispatched motion mode for safe resends.'
@@ -342,8 +359,8 @@ Require-Text $pulseCliEntry '0xFD pulse-relative command is not used in the stab
 Reject-Text $pulseCliEntry 'rtpa_stepper_prepare_motor_locked|rtpa_mks_servo_can_move_pulse_rel_start|rtpa_stepper_read_pos_locked' 'The disabled mks_pulse0 diagnostic must not touch motor state or the CAN bus.'
 Require-Text $stepperMoveCountsEntry 'dispatch_pulse_rel\s*=\s*RT_FALSE' 'Normal turntable and linear motion must explicitly keep pulse-relative dispatch disabled.'
 Require-Text $stepperMoveCountsEntry 'RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]*turntable_blind_move\s*=\s*RT_TRUE' 'Turntable motion must arm a protected wait before position feedback verification.'
-Require-Text $stepper 'rtpa_stepper_position_probe_fallback_locked[\s\S]*!rtpa_stepper_axis_is_turntable\(motor_id\)[\s\S]*actual_position_counts' 'Turntable software angle must not be overwritten by raw encoder position fallback.'
-Require-Text $stepper 'rtpa_stepper_recover_driver_locked[\s\S]*!rtpa_stepper_axis_is_turntable\(motor_id\)[\s\S]*actual_position_counts' 'Turntable software angle must not be overwritten by raw encoder position during driver recovery.'
+Require-Text $positionCommitEntry 'rtpa_stepper_axis_is_turntable\(motor_id\)[\s\S]*rtpa_stepper_unwrap_turntable_feedback_locked[\s\S]*actual_position_counts\s*=\s*logical_counts' 'Turntable 0x31 feedback must be unwrapped before replacing the retained logical position.'
+Require-Text $recoverDriverEntry 'rtpa_stepper_commit_hardware_position_locked[\s\S]*!motor->position_valid' 'Driver recovery must commit fresh 0x31 feedback and preserve errors when hardware position remains invalid.'
 Require-Text $stepper 'motor->next_feedback_tick\s*=\s*motor->start_tick\s*\+\s*rt_tick_from_millisecond\(\(rt_int32_t\)RTPA_MKS_MOVE_POLL_MS\)' 'Motion progress detection must wait 200ms after dispatch before the first position probe.'
 Require-Text $stepper 'rtpa_stepper_linear_blind_wait_ms' 'Linear rail moves must estimate a blind completion window instead of probing during MKS motion.'
 Require-Text $stepper 'rtpa_stepper_move_counts_locked[\s\S]*motor_id\s*==\s*RTPA_STEPPER_MOTOR_LINEAR[\s\S]*linear_blind_wait_ms\s*=\s*rtpa_stepper_linear_blind_wait_ms[\s\S]*linear_blind_move\s*=\s*RT_TRUE' 'Linear rail dispatch must arm blind completion to prevent position probes/resends from disturbing MKS motion.'

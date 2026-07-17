@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$gimbalPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_gimbal.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$gimbalPath = Join-Path $bspDir 'applications\rtpa_gimbal.c'
 $gimbal = Get-Content $gimbalPath -Raw
 
 function Get-FunctionSlice(

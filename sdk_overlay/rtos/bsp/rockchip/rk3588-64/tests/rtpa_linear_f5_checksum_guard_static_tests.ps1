@@ -1,8 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
+$forbiddenChecksums = @(0x88, 0xA0, 0xCF, 0xF3, 0x90)
 
 function Get-F5Checksum(
     [int64]$Counts,
@@ -29,8 +31,7 @@ function Get-SanitizedCounts(
     [int64]$MinCounts,
     [int64]$MaxCounts
 ) {
-    $forbidden = @(0x88, 0xA0, 0xCF, 0xF3)
-    if ((Get-F5Checksum -Counts $Counts) -notin $forbidden) {
+    if ((Get-F5Checksum -Counts $Counts) -notin $forbiddenChecksums) {
         return $Counts
     }
     if ($Counts -lt $MaxCounts) {
@@ -42,12 +43,18 @@ function Get-SanitizedCounts(
     throw 'No bounded one-count checksum escape is available.'
 }
 
+$linear25mmCounts = [int64]40960
+if ($linear25mmCounts -ne 0x00A000) {
+    throw 'The 25 mm checksum regression vector must remain 40960 / 0x00A000 counts.'
+}
+
 $knownBadTargets = @(
     @{ Counts = 0x00CCCC; Checksum = 0x88 },
     @{ Counts = 0x00E1B7; Checksum = 0x88 },
     @{ Counts = 0x03218C; Checksum = 0xA0 },
     @{ Counts = -0x2000; Checksum = 0xCF },
-    @{ Counts = 0x000003; Checksum = 0xF3 }
+    @{ Counts = 0x000003; Checksum = 0xF3 },
+    @{ Counts = $linear25mmCounts; Checksum = 0x90 }
 )
 foreach ($vector in $knownBadTargets) {
     $target = [int64]$vector.Counts
@@ -60,7 +67,7 @@ foreach ($vector in $knownBadTargets) {
     if ([math]::Abs($sanitized - $target) -gt 1) {
         throw ('Target 0x{0:X6} was adjusted by more than one count.' -f $target)
     }
-    if ((Get-F5Checksum -Counts $sanitized) -in @(0x88, 0xA0, 0xCF, 0xF3)) {
+    if ((Get-F5Checksum -Counts $sanitized) -in $forbiddenChecksums) {
         throw ('Target {0} still produces a forbidden checksum after sanitization.' -f $target)
     }
 }
@@ -83,11 +90,17 @@ if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_3\s+0xA0
 if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_4\s+0xF3U') {
     throw 'The ID2 F5 0xF3 checksum guard constant is missing.'
 }
+if ($stepper -notmatch '#define\s+RTPA_MKS_LINEAR_F5_FORBIDDEN_CHECKSUM_5\s+0x90U') {
+    throw 'The ID2 F5 0x90 checksum guard constant is missing.'
+}
 if ($stepper -notmatch 'static\s+rt_bool_t\s+rtpa_stepper_sanitize_linear_f5_target_locked') {
     throw 'The linear F5 target sanitizer is missing.'
 }
 if ($stepper -notmatch 'motor_id\s*==\s*RTPA_STEPPER_MOTOR_LINEAR[\s\S]{0,260}dispatch_absolute[\s\S]{0,260}rtpa_stepper_sanitize_linear_f5_target_locked') {
     throw 'The sanitizer must be restricted to the linear absolute-dispatch path.'
+}
+if ($stepper -notmatch 'rtpa_stepper_sanitize_linear_f5_target_locked\([\s\S]{0,320}&dispatch_counts\)\)\s*\{[\s\S]{0,800}rtpa_stepper_low_height_gimbal_guard_locked\(motor_id,\s*target,\s*"move-sanitized"\)') {
+    throw 'A checksum-adjusted F5 target must be rechecked against the low-height gimbal safety envelope.'
 }
 if ($stepper -notmatch 'motor->target_position_counts\s*=\s*target') {
     throw 'Completion must retain the sanitized logical target.'

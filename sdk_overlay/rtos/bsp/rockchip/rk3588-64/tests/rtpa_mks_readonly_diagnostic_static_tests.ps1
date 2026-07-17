@@ -62,6 +62,29 @@ if ($linearDiag -match 'error_mdeg') {
     throw 'The linear node-2 diagnostic must not label following error as an angle.'
 }
 
+$readPosition = Function-Body $stepper `
+    'static rt_uint32_t rtpa_stepper_read_pos_locked' `
+    'int rtpa_stepper_move'
+if ($readPosition -notmatch 'rtpa_stepper_hw_init_locked\(can_bitrate\)') {
+    throw 'READ_POS must initialize only the CAN transport before issuing 31H.'
+}
+if ($readPosition -notmatch 'rtpa_mks_servo_can_read_position') {
+    throw 'READ_POS must issue the 31H position query.'
+}
+foreach ($forbidden in @(
+    'rtpa_stepper_prepare_motor_locked',
+    'rtpa_stepper_linear_motion_preflight_locked',
+    'rtpa_mks_servo_can_set_reply_mode',
+    'rtpa_mks_servo_can_set_work_mode',
+    'rtpa_mks_servo_can_set_sync_enable',
+    'rtpa_mks_servo_can_enable',
+    'rtpa_mks_servo_can_read_position_error'
+)) {
+    if ($readPosition -match [regex]::Escape($forbidden)) {
+        throw "READ_POS must be non-mutating and must not call $forbidden."
+    }
+}
+
 $expectedUm = [math]::Truncate(27436L * 10000L / 51200L)
 if ($expectedUm -ne 5358) {
     throw "39H reference conversion mismatch: expected 5358 um, got $expectedUm"

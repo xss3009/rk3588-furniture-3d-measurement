@@ -48,6 +48,21 @@ def _inverted_stage(in_channels: int, out_channels: int, blocks: int, stride: in
     return nn.Sequential(*layers)
 
 
+def _exportable_adaptive_avg_pool2d(inputs: torch.Tensor, output_size: int) -> torch.Tensor:
+    input_height, input_width = inputs.shape[-2:]
+    rows = []
+    for output_y in range(output_size):
+        start_y = output_y * input_height // output_size
+        end_y = ((output_y + 1) * input_height + output_size - 1) // output_size
+        columns = []
+        for output_x in range(output_size):
+            start_x = output_x * input_width // output_size
+            end_x = ((output_x + 1) * input_width + output_size - 1) // output_size
+            columns.append(inputs[..., start_y:end_y, start_x:end_x].mean(dim=(-2, -1), keepdim=True))
+        rows.append(torch.cat(columns, dim=-1))
+    return torch.cat(rows, dim=-2)
+
+
 class PyramidPooling(nn.Module):
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
@@ -66,7 +81,10 @@ class PyramidPooling(nn.Module):
         size = inputs.shape[-2:]
         features = [inputs]
         for pool_size, branch in zip(self.pool_sizes, self.branches):
-            pooled = F.adaptive_avg_pool2d(inputs, pool_size)
+            if torch.onnx.is_in_onnx_export():
+                pooled = _exportable_adaptive_avg_pool2d(inputs, pool_size)
+            else:
+                pooled = F.adaptive_avg_pool2d(inputs, pool_size)
             features.append(F.interpolate(branch(pooled), size=size, mode="bilinear", align_corners=False))
         return self.bottleneck(torch.cat(features, dim=1))
 

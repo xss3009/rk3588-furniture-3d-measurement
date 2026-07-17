@@ -1,8 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$motionPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_motion.c'
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$root = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$motionPath = Join-Path $root 'applications\rtpa_motion.c'
+$stepperPath = Join-Path $root 'applications\rtpa_stepper.c'
 $motion = Get-Content $motionPath -Raw
 $stepper = Get-Content $stepperPath -Raw
 $failures = [System.Collections.Generic.List[string]]::new()

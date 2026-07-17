@@ -70,8 +70,11 @@ $reboot1 = Get-FunctionSlice `
 $rebootPath = $helper + $reboot0 + $reboot1
 
 Require-Text $helper `
-    'rtpa_stepper_lock\(\);[\s\S]*rtpa_mks_servo_can_reboot\(&g_motors\[motor\]\.cfg\);[\s\S]*rtpa_stepper_unlock\(\);' `
-    'The common reboot helper must lock and reboot exactly the selected axis configuration.'
+    'if\s*\(!rtpa_motion_external_motion_allowed\(\)\)\s*\{\s*return\s+-RT_EBUSY;\s*\}' `
+    'MKS reboot maintenance commands must reject while external motion ownership is held.'
+Require-Text $helper `
+    'cfg\s*=\s*axis->cfg[\s\S]*rtpa_mks_servo_can_reboot\(&cfg\)' `
+    'The common reboot helper must snapshot and reboot exactly the selected axis configuration.'
 if ([regex]::Matches($helper, 'rtpa_mks_servo_can_reboot\(').Count -ne 1) {
     throw 'The common reboot helper must send exactly one MKS reboot command.'
 }
@@ -95,8 +98,14 @@ Require-Text $stepper `
 Reject-Text $rebootPath `
     'rtpa_mks_servo_can_(?:move|move_start|home|set_zero|enable|stop)|rtpa_stepper_(?:move|home|set_zero|enable|stop)' `
     'MKS reboot maintenance commands must not send a motion, home, zero, enable or stop command.'
-Reject-Text $rebootPath `
-    'RTPA_STEPPER_CMD_|RTPA_SHM|g_rtpa|status_write|cmd\.|ack' `
-    'MKS reboot maintenance commands must not modify the Linux/AMP shared command or status interface.'
+Require-Text $helper `
+    'rtpa_mks_servo_can_read_run_status[\s\S]*rtpa_mks_servo_can_read_position' `
+    'MKS reboot must verify run state and position before reporting recovery.'
+Require-Text $helper `
+    'axis->zero_valid\s*=\s*RT_FALSE[\s\S]*axis->target_position_counts\s*=\s*0' `
+    'MKS reboot must invalidate zero and stale targets before another motion.'
+Require-Text $helper `
+    'rtpa_stepper_status_write\(motor\)' `
+    'MKS reboot must publish the invalidated coordinate state.'
 
 Write-Host 'MKS reboot maintenance command static tests passed.'

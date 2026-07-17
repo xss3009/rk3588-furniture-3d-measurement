@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
-$mksPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_mks_servo_can.c'
-$mksHeaderPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_mks_servo_can.h'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
+$mksPath = Join-Path $bspDir 'applications\rtpa_mks_servo_can.c'
+$mksHeaderPath = Join-Path $bspDir 'applications\rtpa_mks_servo_can.h'
 
 $stepper = Get-Content $stepperPath -Raw
 $mks = Get-Content $mksPath -Raw
@@ -40,8 +41,8 @@ Require-Text $stepper `
     'ID2 protocol diagnostics must read the encoder position before motion.'
 
 Require-Text $stepper `
-    'mks_linear_diag_move[\s\S]*rtpa_mks_servo_can_set_reply_mode\([^;]*RT_TRUE,\s*RT_FALSE\)' `
-    'ID2 protocol diagnostics must request immediate command replies without active completion reports.'
+    'mks_linear_diag_move[\s\S]*rtpa_stepper_set_reply_mode_locked\(RTPA_STEPPER_MOTOR_LINEAR,\s*RT_TRUE,\s*RT_FALSE,\s*RT_TRUE' `
+    'ID2 protocol diagnostics must restore the proven reply=1 active=0 baseline.'
 
 Require-Text $stepper `
     'mks_linear_diag_move[\s\S]*rtpa_mks_servo_can_set_work_mode\([^;]*RTPA_MKS_WORK_MODE_SR_VFOC\)' `

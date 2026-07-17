@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$root = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$stepperPath = Join-Path $root 'applications\rtpa_stepper.c'
 $stepper = Get-Content $stepperPath -Raw
 
 function Get-FunctionSlice(

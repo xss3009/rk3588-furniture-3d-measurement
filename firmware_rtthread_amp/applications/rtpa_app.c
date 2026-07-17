@@ -22,7 +22,7 @@
 #define RTPA_MSH_POLL_PERIOD_MS 10U
 #define RTPA_HEARTBEAT_STACK_SIZE 2048U
 #define RTPA_SYSTEM_STACK_SIZE 2048U
-#define RTPA_STEPPER_STACK_SIZE 8192U
+#define RTPA_STEPPER_STACK_SIZE 16384U
 #define RTPA_GIMBAL_STACK_SIZE 8192U
 #define RTPA_MOTION_STACK_SIZE 8192U
 #define RTPA_MSH_STACK_SIZE 8192U
@@ -55,6 +55,25 @@ ALIGN(RT_ALIGN_SIZE)
 static rt_uint8_t g_rtpa_msh_stack[RTPA_MSH_STACK_SIZE];
 static rt_bool_t g_rtpa_started = RT_FALSE;
 
+static rt_size_t rtpa_thread_stack_used(rt_thread_t thread)
+{
+    const rt_uint8_t *stack;
+    rt_size_t unused = 0U;
+
+    if ((thread == RT_NULL) || (thread->stack_addr == RT_NULL))
+    {
+        return 0U;
+    }
+
+    stack = (const rt_uint8_t *)thread->stack_addr;
+    while ((unused < thread->stack_size) && (stack[unused] == (rt_uint8_t)'#'))
+    {
+        unused++;
+    }
+
+    return thread->stack_size - unused;
+}
+
 static void rtpa_heartbeat_thread_entry(void *parameter)
 {
     struct rtpa_shm_header *hdr;
@@ -86,7 +105,27 @@ static void rtpa_system_thread_entry(void *parameter)
 
 static void rtpa_stepper_thread_entry(void *parameter)
 {
+    rt_thread_t self;
+    rt_bool_t self_matches;
+    rt_uint8_t timer_type;
+    rt_size_t stack_used;
+
     RT_UNUSED(parameter);
+
+    self = rt_thread_self();
+    self_matches = (self == &g_rtpa_stepper_thread);
+    timer_type = (self != RT_NULL) ?
+        rt_object_get_type((rt_object_t)&self->thread_timer) : RT_Object_Class_Null;
+    stack_used = rtpa_thread_stack_used(self);
+    rt_kprintf("rtpa_stp context: self=%p expected=%p match=%u timer_type=%u stack_used=%u/%u\n",
+               self,
+               &g_rtpa_stepper_thread,
+               self_matches ? 1U : 0U,
+               (unsigned)timer_type,
+               (unsigned)stack_used,
+               (unsigned)((self != RT_NULL) ? self->stack_size : 0U));
+    RT_ASSERT(self_matches);
+    RT_ASSERT(timer_type == RT_Object_Class_Timer);
 
     while (1)
     {

@@ -21,12 +21,19 @@ board_dashboard_current/
 *.log
 __pycache__/
 tests/acceptance_logs/
+board_motion_acceptance_*.jsonl
+amp_*_motion_acceptance_*.jsonl
 *.py[cod]
 .pytest_cache/
 .cache/
 
 *.ply
 *.pcd
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
 *.tiff
 *.raw
 sessions/
@@ -42,4 +49,9 @@ report_final.pdf
 .code-review-graph/
 *.tmp
 *.bak*
+*.orig
 ~$*
+
+# Local toolchains and generated UI test evidence
+rknn-toolkit2/
+linux_dashboard/tests/artifacts/

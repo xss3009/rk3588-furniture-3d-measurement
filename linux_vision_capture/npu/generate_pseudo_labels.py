@@ -18,7 +18,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", type=Path, required=True, help="NPZ containing depth_mm and world_points_mm arrays.")
     parser.add_argument("--calibration", type=Path, required=True, help="Turntable calibration JSON.")
     parser.add_argument("--output", type=Path, required=True, help="Output NPZ path.")
-    parser.add_argument("--min-height-mm", type=float, default=2.0)
+    parser.add_argument("--min-height-mm", type=float, default=5.0)
     parser.add_argument("--max-height-mm", type=float, default=400.0)
     parser.add_argument("--boundary-depth-jump-mm", type=float, default=20.0)
     parser.add_argument("--boundary-dilation-px", type=int, default=1)

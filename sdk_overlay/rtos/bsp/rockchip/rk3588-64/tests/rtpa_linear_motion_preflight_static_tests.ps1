@@ -22,10 +22,12 @@ $preflight = Function-Body `
 foreach ($required in @(
     'rtpa_mks_servo_can_read_run_status',
     'rtpa_mks_servo_can_read_position_error',
+    '39H diagnostic only',
+    'rtpa_mks_servo_can_read_position',
+    'rtpa_stepper_commit_hardware_position_locked',
     'run_ret != RT_EOK',
     'run_status != RTPA_MKS_RUN_STATUS_STOPPED',
-    'error_ret != RT_EOK',
-    'RTPA_MKS_LINEAR_SAFE_RECOVER_ERROR_LIMIT',
+    'position_ret != RT_EOK',
     'motor->initialized = RT_FALSE',
     'motor->zero_valid = RT_FALSE',
     'RTPA_STEPPER_RESULT_HW_ERROR'
@@ -33,6 +35,9 @@ foreach ($required in @(
     if (-not $preflight.Contains($required)) {
         throw "Linear motion preflight is missing required fail-closed behavior: $required"
     }
+}
+if ($preflight -match 'RTPA_MKS_LINEAR_SAFE_RECOVER_ERROR_LIMIT') {
+    throw '39H commanded-actual diagnostic data must not block ordinary motion.'
 }
 
 $checkedEnable = Function-Body `
@@ -50,6 +55,10 @@ $movePrepare = $move.IndexOf('rtpa_stepper_prepare_motor_locked')
 if (($moveGate -lt 0) -or ($movePrepare -lt 0) -or ($moveGate -gt $movePrepare)) {
     throw 'Linear move must pass hardware protection preflight before prepare/enable traffic.'
 }
+$zeroGate = $move.IndexOf('if (absolute && !motor->zero_valid)')
+if (($zeroGate -lt 0) -or ($zeroGate -gt $moveGate)) {
+    throw 'Absolute motion must reject an invalid software zero before preflight or prepare traffic.'
+}
 if ($move -match 'send move anyway') {
     throw 'Linear movement must never continue to F5 after rearm or work-mode setup fails.'
 }
@@ -66,10 +75,11 @@ if ($rearmBlock -notmatch 'if\s*\(ret\s*!=\s*RT_EOK\)[\s\S]*return\s+RTPA_STEPPE
 $homeBody = Function-Body `
     'static rt_uint32_t rtpa_stepper_home_locked' `
     'static rt_uint32_t rtpa_stepper_set_zero_locked'
-$homeGate = $homeBody.IndexOf('rtpa_stepper_linear_motion_preflight_locked')
-$homePrepare = $homeBody.IndexOf('rtpa_stepper_prepare_motor_locked_ex')
-if (($homeGate -lt 0) -or ($homePrepare -lt 0) -or ($homeGate -gt $homePrepare)) {
-    throw 'Linear HOME must pass hardware protection preflight before prepare/enable traffic.'
+if ($homeBody -match 'rtpa_stepper_linear_motion_preflight_locked|rtpa_stepper_prepare_motor_locked_ex') {
+    throw 'Origin HOME must not use the ordinary 39H motion preflight or prepare/enable path.'
+}
+if ($homeBody -notmatch 'rtpa_mks_servo_can_read_run_status[\s\S]*rtpa_mks_servo_can_disable_once[\s\S]*rtpa_mks_servo_can_home_once') {
+    throw 'Origin HOME must retain its F1 stopped, strict F3 disable, and direct 91H gates.'
 }
 
 $enable = Function-Body `
@@ -95,11 +105,11 @@ if ($stop -notmatch 'rtpa_stepper_hw_init_locked[\s\S]{0,500}rtpa_mks_servo_can_
 $retry = Function-Body `
     'static rt_bool_t rtpa_stepper_retry_absolute_move_locked' `
     'static rt_bool_t rtpa_stepper_position_probe_fallback_locked'
-if ($retry -notmatch 'rtpa_stepper_linear_motion_preflight_locked') {
-    throw 'Absolute resend must repeat the full fail-closed F1H/39H preflight.'
+if ($retry -notmatch 'motor_id\s*!=\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]{0,260}return\s+RT_FALSE') {
+    throw 'Linear motion must be rejected before the physical absolute resend path.'
 }
-if ($retry -match 'rtpa_stepper_linear_driver_error_exceeded_locked') {
-    throw 'Absolute resend must not use the old fail-open 39H-only guard.'
+if ($retry -match 'rtpa_stepper_linear_motion_preflight_locked|rtpa_stepper_linear_driver_error_exceeded_locked') {
+    throw 'Turntable-only retry must not retain any linear preflight or legacy 39H retry path.'
 }
 
 $setZero = Function-Body `

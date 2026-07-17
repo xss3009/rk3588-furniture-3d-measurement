@@ -10,10 +10,12 @@ camera data later.
 from __future__ import annotations
 
 import argparse
+import copy
 import ctypes
 import errno
 import glob
 import json
+import math
 import mmap
 import os
 import re
@@ -44,20 +46,31 @@ XTion_DIR = Path("/home/cat/xtion_demo")
 VISION_CAPTURE_DIR = APP_DIR.parent / "linux_vision_capture"
 DEFAULT_PLY = XTion_DIR / "merged_turntable.ply"
 RESULTS_DIR = XTion_DIR / "sessions"
-MEASURE_SCRIPT = XTion_DIR / "measure_aabb.py"
+
+
+def resolve_measure_script(deployed_path: Path, repository_path: Path) -> Path:
+    return deployed_path if deployed_path.is_file() else repository_path
+
+
+MEASURE_SCRIPT = resolve_measure_script(
+    XTion_DIR / "measure_aabb.py",
+    VISION_CAPTURE_DIR / "measure_aabb.py",
+)
 for _vision_module_dir in (APP_DIR.parent, VISION_CAPTURE_DIR, XTion_DIR):
     if str(_vision_module_dir) not in sys.path:
         sys.path.insert(0, str(_vision_module_dir))
 _capture_service_import_error = ""
 try:
-    from linux_vision_capture.capture_session import FourAngleCaptureService
-except Exception as package_exc:
+    # The board deployment lives in XTion_DIR. Prefer it so a stale repository
+    # copy cannot silently run an older capture/measurement contract.
+    from capture_session import FourAngleCaptureService
+except Exception as deployment_exc:
     try:
-        from capture_session import FourAngleCaptureService
-    except Exception as top_level_exc:
+        from linux_vision_capture.capture_session import FourAngleCaptureService
+    except Exception as package_exc:
         FourAngleCaptureService = None
         _capture_service_import_error = (
-            f"repository import failed: {package_exc}; deployment import failed: {top_level_exc}"
+            f"deployment import failed: {deployment_exc}; repository import failed: {package_exc}"
         )
 VISION_MEDIA = {
     "rgb": XTion_DIR / "xtion_color_1280x1024.png",
@@ -71,16 +84,32 @@ CAMERA_STREAM_STALE_MS = int(os.environ.get("RTPA_CAMERA_STREAM_STALE_MS", "3500
 VISION_STATIC_MAX_AGE_S = int(os.environ.get("RTPA_VISION_STATIC_MAX_AGE_S", "8"))
 VISION_ROI_MIN_PIXELS = int(os.environ.get("RTPA_VISION_ROI_MIN_PIXELS", "500"))
 VISION_ROI_FOREGROUND_MAX = int(os.environ.get("RTPA_VISION_ROI_FOREGROUND_MAX", "40"))
-VISION_TURNTABLE_DARK_MAX = int(os.environ.get("RTPA_VISION_TURNTABLE_DARK_MAX", "45"))
+VISION_TURNTABLE_DARK_MAX = int(os.environ.get("RTPA_VISION_TURNTABLE_DARK_MAX", "75"))
 VISION_TURNTABLE_CHROMA_MAX = int(os.environ.get("RTPA_VISION_TURNTABLE_CHROMA_MAX", "70"))
-VISION_ROI_LIVE_CACHE_MS = int(os.environ.get("RTPA_VISION_ROI_LIVE_CACHE_MS", "15000"))
+VISION_ROI_LIVE_CACHE_MS = int(os.environ.get("RTPA_VISION_ROI_LIVE_CACHE_MS", "500"))
 VISION_ROI_RGB_SCAN_MAX_WIDTH = int(os.environ.get("RTPA_VISION_ROI_RGB_SCAN_MAX_WIDTH", "240"))
 VISION_ROI_OFFSET_X_PX = int(os.environ.get("RTPA_VISION_ROI_OFFSET_X_PX", "0"))
 VISION_ROI_OFFSET_Y_PX = int(os.environ.get("RTPA_VISION_ROI_OFFSET_Y_PX", "0"))
 VISION_ROI_EXPAND_PX = max(0, int(os.environ.get("RTPA_VISION_ROI_EXPAND_PX", "0")))
 CAMERA_RESTART_FAILURE_LIMIT = int(os.environ.get("RTPA_CAMERA_RESTART_FAILURE_LIMIT", "3"))
-CAMERA_RESTART_COOLDOWN_MS = int(os.environ.get("RTPA_CAMERA_RESTART_COOLDOWN_MS", "20000"))
-CAMERA_RESTART_TIMEOUT_S = float(os.environ.get("RTPA_CAMERA_RESTART_TIMEOUT_S", "30"))
+CAMERA_RESTART_COOLDOWN_MS = int(os.environ.get("RTPA_CAMERA_RESTART_COOLDOWN_MS", "60000"))
+CAMERA_RESTART_BACKOFF_MAX_MS = int(os.environ.get("RTPA_CAMERA_RESTART_BACKOFF_MAX_MS", "300000"))
+CAMERA_RESTART_TIMEOUT_S = max(90.0, float(os.environ.get("RTPA_CAMERA_RESTART_TIMEOUT_S", "90")))
+CAMERA_RESTART_ATTEMPT_LIMIT = max(2, int(os.environ.get("RTPA_CAMERA_RESTART_ATTEMPT_LIMIT", "2")))
+CAMERA_MONITOR_INTERVAL_S = max(0.1, float(os.environ.get("RTPA_CAMERA_MONITOR_INTERVAL_S", "1.0")))
+XTION_RECOVERY_STATUS_FILE = Path(os.environ.get("XTION_RECOVERY_STATUS_FILE", "/run/xtion/recovery-status"))
+XTION_USB_DEVICE_SYSFS = Path(os.environ.get("XTION_USB_DEVICE_SYSFS", "/sys/bus/usb/devices/3-1"))
+VBUS_POWER_CYCLE_REQUIRED = "VBUS_POWER_CYCLE_REQUIRED"
+VBUS_POWER_CYCLE_REASON = (
+    "device=3-1 safe software logic reset failed after descriptor timeout (-110) and enumeration failure; "
+    "authorized/disable is not a physical 5V power cut. If hardware has no controllable VBUS, "
+    "physically disconnect camera power (VBUS_POWER_CYCLE_REQUIRED)."
+)
+DMESG_WINDOW_UNAVAILABLE = "DMESG_WINDOW_UNAVAILABLE"
+DMESG_WINDOW_UNAVAILABLE_REASON = (
+    "无法建立 dmesg 判定窗口，不能可靠判断 USB 恢复；"
+    "已停止相机自动恢复重试，请先恢复可靠的内核日志时间戳判定条件后再手动处理。"
+)
 def rtpa_tool_dir_candidates() -> list[Path]:
     candidates: list[Path] = []
     env_dir = os.environ.get("RTPA_DASHBOARD_TOOL_DIR") or os.environ.get("RTPA_TOOL_DIR")
@@ -121,16 +150,17 @@ HEIGHT_MIN_MM = 0.0
 HEIGHT_MAX_MM = 399.0
 TURNTABLE_MIN_DEG = -180.0
 TURNTABLE_MAX_DEG = 180.0
-PAN_MIN_DEG = -180.0
-PAN_MAX_DEG = 180.0
-TILT_MIN_DEG = -180.0
-TILT_MAX_DEG = 180.0
+PAN_MIN_DEG = -78.0
+PAN_MAX_DEG = 78.0
+TILT_MIN_DEG = -53.0
+TILT_MAX_DEG = 83.0
 GIMBAL_SAFE_HEIGHT_MAX_MM = 20.0
-GIMBAL_SAFE_TILT_MIN_DEG = 0.0
+GIMBAL_SAFE_TILT_MIN_DEG = -0.5
 GIMBAL_SAFE_TILT_EPS_DEG = 5.0
 GIMBAL_SAFE_PAN_LIMIT_DEG = 30.0
 GIMBAL_SAFE_PAN_WORKING_LIMIT_DEG = 28.0
 GIMBAL_HIGH_TILT_MIN_DEG = 65.0
+GIMBAL_HIGH_TILT_RELEASE_DEG = 60.0
 GIMBAL_HIGH_TILT_PAN_LIMIT_DEG = 1.0
 STEPPER_POSITION_WARNING_DEG = float(os.environ.get("RTPA_STEPPER_POSITION_WARNING_DEG", "0.3"))
 HEIGHT_POSITION_WARNING_MM = float(os.environ.get("RTPA_HEIGHT_POSITION_WARNING_MM", "0.1"))
@@ -138,6 +168,7 @@ GIMBAL_POSITION_WARNING_DEG = float(os.environ.get("RTPA_GIMBAL_POSITION_WARNING
 GIMBAL_TRIM_CONFIRM_TIMEOUT_MS = int(os.environ.get("RTPA_GIMBAL_TRIM_CONFIRM_TIMEOUT_MS", "150"))
 GIMBAL_TRIM_SETTLE_MS = int(os.environ.get("RTPA_GIMBAL_TRIM_SETTLE_MS", "80"))
 GIMBAL_TRIM_RETRY_LIMIT = int(os.environ.get("RTPA_GIMBAL_TRIM_RETRY_LIMIT", "2"))
+HEIGHT_HOME_SAFE_TILT_MIN_DEG = 0.0
 HEIGHT_HOME_SAFE_TILT_DEG = float(os.environ.get("RTPA_HEIGHT_HOME_SAFE_TILT_DEG", "1.0"))
 HEIGHT_HOME_GIMBAL_CONFIRM_TIMEOUT_MS = int(
     os.environ.get("RTPA_HEIGHT_HOME_GIMBAL_CONFIRM_TIMEOUT_MS", "5000")
@@ -154,6 +185,7 @@ HEIGHT_HOME_BACKGROUND_CONFIRM_TIMEOUT_MS = int(
 )
 HEIGHT_HOME_BACKGROUND_POLL_MS = 100
 MOTION_INFLIGHT_MAX_AGE_MS = int(os.environ.get("RTPA_MOTION_INFLIGHT_MAX_AGE_MS", "35000"))
+MOTION_INFLIGHT_STALL_MS = int(os.environ.get("RTPA_MOTION_INFLIGHT_STALL_MS", "5000"))
 HEIGHT_SEGMENT_MAX_MM = float(os.environ.get("RTPA_HEIGHT_SEGMENT_MAX_MM", "1.0"))
 HEIGHT_SEGMENT_CONFIRM_TIMEOUT_MS = int(os.environ.get("RTPA_HEIGHT_SEGMENT_CONFIRM_TIMEOUT_MS", "8000"))
 MOTION_DISPATCH_GRACE_MS = 500
@@ -161,6 +193,13 @@ MOTION_DISPATCH_POLL_MS = 50
 MOTION_STOPPED_CONFIRM_MS = int(os.environ.get("RTPA_MOTION_STOPPED_CONFIRM_MS", "2500"))
 TURNTABLE_CONFIRM_TIMEOUT_MS = int(os.environ.get("RTPA_TURNTABLE_CONFIRM_TIMEOUT_MS", "30000"))
 LINKAGE_SCAN_START_TIMEOUT_MS = int(os.environ.get("RTPA_LINKAGE_SCAN_START_TIMEOUT_MS", "120000"))
+LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS = int(
+    os.environ.get("RTPA_LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS", "500")
+)
+LINKAGE_CAPTURE_DONE_RETRY_LIMIT = int(
+    os.environ.get("RTPA_LINKAGE_CAPTURE_DONE_RETRY_LIMIT", "2")
+)
+LINKAGE_CAPTURE_DONE_POLL_MS = int(os.environ.get("RTPA_LINKAGE_CAPTURE_DONE_POLL_MS", "10"))
 SCAN_CAPTURE_POSE_TIMEOUT_MS = int(os.environ.get("RTPA_SCAN_CAPTURE_POSE_TIMEOUT_MS", "70000"))
 SCAN_CAPTURE_SAFE_PAN_TILT_DEG = float(os.environ.get("RTPA_SCAN_CAPTURE_SAFE_PAN_TILT_DEG", "60"))
 TURNTABLE_RELATIVE_MIN_DEG = -90.0
@@ -198,6 +237,7 @@ MSH_READONLY_COMMANDS = {
     "mks_version1",
     "mks_homestat1",
     "mks_diag1",
+    "mks_diag_matrix",
     "mks_probe0",
     "mks_probe1",
     "mks_probe0_250k",
@@ -220,6 +260,12 @@ MSH_READONLY_COMMANDS = {
     "gimbal_angle",
     "rtpa_shm_dump",
     "rtpa_linkage_status",
+}
+MSH_MUTATING_COMMANDS = {
+    "mks_clear_stall_once1",
+    "mks_dis1",
+    "mks_reboot0",
+    "mks_reboot1",
 }
 MSH_READONLY_PREFIXES: tuple[str, ...] = ()
 MSH_LINKAGE_STOP_ABORT_COMMANDS = {
@@ -867,29 +913,425 @@ def read_ip_addresses() -> list[str]:
     return [item for item in out.split() if item]
 
 
+MEASUREMENT_SCHEMA_VERSION = 1
+MEASUREMENT_COORDINATE_FRAME = "turntable_upright_xyz_mm"
+MEASUREMENT_AXIS_MAPPING = {"length": "X", "width": "Z", "height": "Y"}
+
+
+def _measurement_vector(raw_value: Any, *, positive: bool = False) -> list[float] | None:
+    if not isinstance(raw_value, (list, tuple)) or len(raw_value) != 3:
+        return None
+    values: list[float] = []
+    for item in raw_value:
+        if isinstance(item, bool):
+            return None
+        try:
+            value = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or (positive and value <= 0.0):
+            return None
+        values.append(value)
+    return values
+
+
+def _valid_measurement_size(raw_size: Any) -> list[float] | None:
+    return _measurement_vector(raw_size, positive=True)
+
+
+def _finite_nonnegative(raw_value: Any) -> float | None:
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0.0 else None
+
+
+def _measurement_unavailable_payload(
+    reason: str,
+    *,
+    source_format: str = "json",
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    source = payload if isinstance(payload, dict) else {}
+    return {
+        "schema_version": source.get("schema_version"),
+        "source_format": source_format,
+        "state": "unavailable",
+        "measurement_available": False,
+        "size_ready": False,
+        "unavailable_reason": str(reason or "measurement_unavailable"),
+        "points_raw": 0,
+        "points_voxel": 0,
+        "points_filtered": 0,
+        "size_mm": None,
+        "size_mm_xyz": None,
+        "length_mm": None,
+        "width_mm": None,
+        "height_mm": None,
+        "flatness_mm": None,
+        "warp_mm": None,
+        "flatness_available": False,
+        "warp_available": False,
+        "warpage": {
+            "available": False,
+            "warp_mm": None,
+            "flatness_mm": None,
+            "reason": str(reason or "measurement_unavailable"),
+        },
+    }
+
+
+def _measurement_contract_failure(
+    reason: str,
+    payload: dict[str, Any],
+    source_format: str,
+) -> dict[str, Any]:
+    return _measurement_unavailable_payload(
+        reason,
+        source_format=source_format,
+        payload=payload,
+    )
+
+
+def _normalize_measurement_contract(
+    payload: Any,
+    *,
+    source_format: str = "json",
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return _measurement_unavailable_payload(
+            "measurement_contract_not_an_object",
+            source_format=source_format,
+        )
+
+    for field in ("measurement_available", "size_ready"):
+        if field in payload and not isinstance(payload[field], bool):
+            return _measurement_contract_failure(
+                f"measurement_contract_{field}_invalid",
+                payload,
+                source_format,
+            )
+
+    state = str(payload.get("state") or "").strip().lower()
+    if state == "unavailable":
+        if payload.get("measurement_available") is True or payload.get("size_ready") is True:
+            return _measurement_contract_failure(
+                "measurement_contract_availability_conflict",
+                payload,
+                source_format,
+            )
+        reason = payload.get("unavailable_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "measurement_unavailable_reason_missing"
+        return _measurement_unavailable_payload(
+            reason.strip(),
+            source_format=str(payload.get("source_format") or source_format),
+            payload=payload,
+        )
+
+    schema_version = payload.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != MEASUREMENT_SCHEMA_VERSION:
+        return _measurement_contract_failure(
+            "measurement_contract_schema_version_mismatch",
+            payload,
+            source_format,
+        )
+    if payload.get("units") != "mm":
+        return _measurement_contract_failure(
+            "measurement_contract_units_mismatch",
+            payload,
+            source_format,
+        )
+    if payload.get("coordinate_frame") != MEASUREMENT_COORDINATE_FRAME:
+        return _measurement_contract_failure(
+            "measurement_contract_coordinate_frame_mismatch",
+            payload,
+            source_format,
+        )
+    if payload.get("axis_mapping") != MEASUREMENT_AXIS_MAPPING:
+        return _measurement_contract_failure(
+            "measurement_contract_axis_mapping_mismatch",
+            payload,
+            source_format,
+        )
+    if state != "ready":
+        return _measurement_contract_failure(
+            "measurement_contract_state_not_ready",
+            payload,
+            source_format,
+        )
+    if payload.get("measurement_available") is False or payload.get("size_ready") is False:
+        return _measurement_contract_failure(
+            "measurement_contract_availability_conflict",
+            payload,
+            source_format,
+        )
+
+    raw_points_filtered = payload.get("points_filtered")
+    if isinstance(raw_points_filtered, bool):
+        points_filtered = 0
+    else:
+        try:
+            numeric_points_filtered = float(raw_points_filtered)
+            points_filtered = int(numeric_points_filtered)
+        except (TypeError, ValueError, OverflowError):
+            points_filtered = 0
+        else:
+            if not math.isfinite(numeric_points_filtered) or numeric_points_filtered != points_filtered:
+                points_filtered = 0
+    if points_filtered <= 0:
+        return _measurement_contract_failure(
+            "measurement_contract_points_filtered_invalid",
+            payload,
+            source_format,
+        )
+
+    minimum = _measurement_vector(payload.get("aabb_min_mm"))
+    maximum = _measurement_vector(payload.get("aabb_max_mm"))
+    size = _valid_measurement_size(payload.get("size_mm"))
+    size_xyz = _valid_measurement_size(payload.get("size_mm_xyz"))
+    for field, value in (
+        ("aabb_min_mm", minimum),
+        ("aabb_max_mm", maximum),
+        ("size_mm", size),
+        ("size_mm_xyz", size_xyz),
+    ):
+        if value is None:
+            return _measurement_contract_failure(
+                f"measurement_contract_dimensions_invalid:{field}",
+                payload,
+                source_format,
+            )
+    assert minimum is not None and maximum is not None and size is not None and size_xyz is not None
+    expected_size = [maximum[index] - minimum[index] for index in range(3)]
+    if any(
+        expected_size[index] <= 0.0
+        or abs(expected_size[index] - size[index]) > 0.01
+        or abs(size_xyz[index] - size[index]) > 0.01
+        for index in range(3)
+    ):
+        return _measurement_contract_failure(
+            "measurement_contract_dimensions_inconsistent",
+            payload,
+            source_format,
+        )
+
+    dimensions = {
+        "length_mm": size[0],
+        "width_mm": size[2],
+        "height_mm": size[1],
+    }
+    for key, expected in dimensions.items():
+        raw_value = payload.get(key)
+        if raw_value is None or isinstance(raw_value, bool):
+            return _measurement_contract_failure(
+                "measurement_contract_dimensions_missing",
+                payload,
+                source_format,
+            )
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value) or abs(value - expected) > 0.01:
+            return _measurement_contract_failure(
+                "measurement_contract_dimensions_inconsistent",
+                payload,
+                source_format,
+            )
+
+    warpage = payload.get("warpage")
+    if not isinstance(warpage, dict) or not isinstance(warpage.get("available"), bool):
+        return _measurement_contract_failure(
+            "measurement_contract_warpage_evidence_missing",
+            payload,
+            source_format,
+        )
+    warp_available = bool(warpage["available"])
+    for field in ("warp_available", "flatness_available"):
+        if field in payload and payload[field] is not warp_available:
+            return _measurement_contract_failure(
+                "measurement_contract_warpage_availability_conflict",
+                payload,
+                source_format,
+            )
+
+    if warp_available:
+        warp = _finite_nonnegative(payload.get("warp_mm"))
+        flatness = _finite_nonnegative(payload.get("flatness_mm"))
+        nested_warp = _finite_nonnegative(warpage.get("warp_mm"))
+        nested_flatness = _finite_nonnegative(warpage.get("flatness_mm"))
+        if None in (warp, flatness, nested_warp, nested_flatness) or (
+            abs(warp - nested_warp) > 0.001
+            or abs(flatness - nested_flatness) > 0.001
+        ):
+            return _measurement_contract_failure(
+                "measurement_contract_warpage_values_conflict",
+                payload,
+                source_format,
+            )
+    else:
+        if any(
+            value is not None
+            for value in (
+                payload.get("warp_mm"),
+                payload.get("flatness_mm"),
+                warpage.get("warp_mm"),
+                warpage.get("flatness_mm"),
+            )
+        ):
+            return _measurement_contract_failure(
+                "measurement_contract_warpage_values_conflict",
+                payload,
+                source_format,
+            )
+        warp = None
+        flatness = None
+
+    def point_count(key: str, default: int = 0) -> int:
+        raw_value = payload.get(key, default)
+        if isinstance(raw_value, bool):
+            return default
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return max(0, value)
+
+    return {
+        **payload,
+        "source_format": source_format,
+        "state": "ready",
+        "measurement_available": True,
+        "size_ready": True,
+        "unavailable_reason": "",
+        "points_raw": point_count("points_raw", points_filtered),
+        "points_voxel": point_count("points_voxel", points_filtered),
+        "points_filtered": points_filtered,
+        "aabb_min_mm": minimum,
+        "aabb_max_mm": maximum,
+        "size_mm": size,
+        "size_mm_xyz": size,
+        **dimensions,
+        "flatness_mm": flatness,
+        "warp_mm": warp,
+        "flatness_available": warp_available,
+        "warp_available": warp_available,
+        "warpage": dict(warpage),
+    }
+
+
 def parse_measure_output(output: str) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for line in output.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-        if key.startswith("percentile_aabb_size_mm_xyz") or key.startswith("aabb_size_mm_xyz"):
-            nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", value)]
-            result[key] = nums
-        elif key.startswith("points_"):
-            match = re.search(r"\d+", value)
-            if match:
-                result[key] = int(match.group(0))
-        elif key == "input":
-            result[key] = value
-        elif key == "percentile_aabb_keep":
+    text = str(output or "").strip()
+    if not text:
+        return _measurement_unavailable_payload(
+            "measurement_output_empty",
+            source_format="empty",
+        )
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        legacy_output = any(
+            re.match(
+                r"^(?:percentile_aabb_size_mm_xyz|aabb_size_mm_xyz|points_[a-z_]+|input|percentile_aabb_keep)\s*:",
+                line.strip(),
+            )
+            for line in text.splitlines()
+        )
+        if legacy_output:
+            return _measurement_unavailable_payload(
+                "legacy_measurement_output_unsupported",
+                source_format="legacy-text",
+            )
+        return _measurement_unavailable_payload(
+            "measurement_output_invalid_json",
+            source_format="invalid-json",
+        )
+    return _normalize_measurement_contract(payload, source_format="json")
+
+
+def _measurement_is_explicitly_unavailable(measurement: dict[str, Any]) -> bool:
+    state = str(measurement.get("state") or "").strip().lower()
+    return (
+        state == "unavailable"
+        or measurement.get("measurement_available") is False
+        or measurement.get("size_ready") is False
+    )
+
+
+def _measurement_unavailable_reason(measurement: dict[str, Any]) -> str:
+    reason = str(measurement.get("unavailable_reason") or "").strip()
+    if reason:
+        return reason
+    state = str(measurement.get("state") or "").strip().lower()
+    if state == "unavailable":
+        return "measurement state unavailable"
+    return "measurement marked unavailable"
+
+
+def _resolve_session_measurement(
+    session: dict[str, Any],
+    session_dir: Path | None,
+) -> tuple[dict[str, Any], list[str]]:
+    sources: list[tuple[str, dict[str, Any]]] = []
+    if "measurement" in session:
+        sources.append((
+            "session.json:measurement",
+            _normalize_measurement_contract(session.get("measurement"), source_format="json"),
+        ))
+
+    if session_dir is not None:
+        measurement_path = session_dir / "measurement.json"
+        if measurement_path.is_file():
             try:
-                result[key] = float(value)
-            except ValueError:
-                pass
-    return result
+                normalized_file = parse_measure_output(measurement_path.read_text(encoding="utf-8"))
+            except OSError:
+                normalized_file = _measurement_unavailable_payload("measurement_json_unreadable")
+            sources.append(("measurement.json", normalized_file))
+
+    checked = [name for name, _ in sources]
+    if len(sources) == 2:
+        if sources[0][1] != sources[1][1]:
+            return _measurement_unavailable_payload("measurement_source_conflict"), checked
+        return sources[0][1], checked
+    if sources:
+        return sources[0][1], checked
+
+    merge = session.get("merge") if isinstance(session.get("merge"), dict) else {}
+    if "measurement" in merge:
+        checked.append("session.json:merge.measurement")
+        return (
+            _normalize_measurement_contract(merge.get("measurement"), source_format="json"),
+            checked,
+        )
+    return _measurement_unavailable_payload("measurement_data_missing"), checked
+
+
+def _latest_structured_session_measurement() -> tuple[dict[str, Any], Path, list[str]] | None:
+    try:
+        session_dirs = [
+            path for path in RESULTS_DIR.iterdir()
+            if path.is_dir() and (path / "session.json").is_file()
+        ]
+    except OSError:
+        return None
+    session_dirs.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    for session_dir in session_dirs:
+        try:
+            session = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            session = {}
+        if not isinstance(session, dict):
+            session = {}
+        ply = _result_session_ply(session_dir, session)
+        if ply is None:
+            continue
+        measurement, checked = _resolve_session_measurement(session, session_dir)
+        return measurement, ply, checked
+    return None
 
 
 @dataclass
@@ -903,17 +1345,24 @@ class MeasurementCache:
         return {
             "source": str(self.ply),
             "exists": self.ply.exists(),
+            "source_format": "none",
             "mtime": "",
             "file_size_mb": 0,
             "points_raw": 0,
             "points_voxel": 0,
             "points_filtered": 0,
-            "size_mm": [0.0, 0.0, 0.0],
+            "size_mm": None,
+            "length_mm": None,
+            "width_mm": None,
+            "height_mm": None,
             "size_ready": False,
+            "measurement_available": False,
+            "measurement_reason": "measurement_not_refreshed",
             "flatness_mm": None,
             "warp_mm": None,
             "flatness_available": False,
             "warp_available": False,
+            "warp_reason": "measurement_not_refreshed",
             "platform_radius_mm": 0,
             "crop_rule": "full-frame point cloud AABB; foreground segmentation pending",
             "updated_at": now_text(),
@@ -922,62 +1371,106 @@ class MeasurementCache:
 
     def get(self, force: bool = False) -> dict[str, Any]:
         now = monotonic_ms()
-        if not force:
-            if self.data is None:
-                self.data = self.empty()
-                self.updated_ms = now
-            return self.data
+        if not force and self.data is not None:
+            age_ms = max(0, now - self.updated_ms)
+            if age_ms < max(0, self.ttl_ms):
+                return self.data
 
-        if self.ply.exists() and MEASURE_SCRIPT.exists():
+        source_ply = self.ply
+        measurement_sources_checked: list[str] = []
+        structured = _latest_structured_session_measurement()
+        if structured is not None:
+            parsed, source_ply, measurement_sources_checked = structured
+            platform_radius_mm = 125.0
+        elif self.ply.exists() and MEASURE_SCRIPT.exists():
             output = run_command(
                 ["python3", str(MEASURE_SCRIPT), str(self.ply), "--voxel", "5", "--neighbors", "30", "--std", "2"],
                 timeout=20.0,
             )
             parsed = parse_measure_output(output)
+            measurement_sources_checked = ["measurement-script"]
+            platform_radius_mm = 0.0
+        elif self.ply.exists():
+            parsed = _measurement_unavailable_payload("measurement_script_missing")
+            platform_radius_mm = 0.0
         else:
-            parsed = {}
+            parsed = _measurement_unavailable_payload("ply_missing", source_format="none")
+            platform_radius_mm = 0.0
 
         stat = None
         try:
-            stat = self.ply.stat()
+            stat = source_ply.stat()
         except OSError:
             pass
 
-        size = parsed.get("percentile_aabb_size_mm_xyz") or parsed.get("aabb_size_mm_xyz") or [0, 0, 0]
-        if len(size) < 3:
-            size = [0, 0, 0]
-        has_size = any(abs(float(x)) > 0 for x in size[:3])
+        size = _valid_measurement_size(parsed.get("size_mm"))
+        size_ready = bool(parsed.get("measurement_available") and parsed.get("size_ready") and size is not None)
+        measurement_reason = "" if size_ready else str(
+            parsed.get("unavailable_reason") or "measurement_unavailable"
+        )
+        warp_available = bool(size_ready and parsed.get("warp_available"))
+        warp = _finite_nonnegative(parsed.get("warp_mm")) if warp_available else None
+        if warp is None:
+            warp_available = False
+        flatness_available = bool(size_ready and parsed.get("flatness_available"))
+        flatness = _finite_nonnegative(parsed.get("flatness_mm")) if flatness_available else None
+        if flatness is None:
+            flatness_available = False
+        warpage = parsed.get("warpage") if isinstance(parsed.get("warpage"), dict) else {}
+        warp_reason = ""
+        if not warp_available:
+            if not size_ready:
+                warp_reason = measurement_reason
+            else:
+                detail = str(warpage.get("reason") or "warpage_evidence_unavailable")
+                warp_reason = f"measurement.warp_mm unavailable: {detail}"
 
         self.data = {
-            "source": str(self.ply),
-            "exists": self.ply.exists(),
+            "source": str(source_ply),
+            "exists": source_ply.exists(),
+            "source_format": str(parsed.get("source_format") or "json"),
             "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)) if stat else "",
             "file_size_mb": round((stat.st_size / 1024 / 1024), 2) if stat else 0,
             "points_raw": parsed.get("points_raw", 0),
             "points_voxel": parsed.get("points_voxel", 0),
             "points_filtered": parsed.get("points_filtered", 0),
-            "size_mm": [round(float(x), 3) for x in size[:3]],
-            "size_ready": bool(parsed and has_size),
-            "flatness_mm": None,
-            "warp_mm": None,
-            "flatness_available": False,
-            "warp_available": False,
-            "platform_radius_mm": 0,
-            "crop_rule": "full-frame point cloud AABB; foreground segmentation pending",
+            "size_mm": [round(value, 3) for value in size] if size is not None else None,
+            "length_mm": round(size[0], 3) if size_ready and size is not None else None,
+            "width_mm": round(size[2], 3) if size_ready and size is not None else None,
+            "height_mm": round(size[1], 3) if size_ready and size is not None else None,
+            "size_ready": size_ready,
+            "measurement_available": size_ready,
+            "measurement_reason": measurement_reason,
+            "measurement_sources_checked": measurement_sources_checked,
+            "flatness_mm": flatness,
+            "warp_mm": warp,
+            "flatness_available": flatness_available,
+            "warp_available": warp_available,
+            "warp_reason": warp_reason,
+            "platform_radius_mm": platform_radius_mm,
+            "crop_rule": str(
+                parsed.get("filter_mode")
+                or parsed.get("method")
+                or "full-frame point cloud AABB; foreground segmentation pending"
+            ),
             "updated_at": now_text(),
-            "ready": False,
+            "ready": size_ready,
         }
         self.updated_ms = now
         return self.data
 
 
 measurement_cache = MeasurementCache()
+EVENT_LOG_LIMIT = 200
 event_log: list[dict[str, Any]] = []
 camera_stream_paused_for_capture = False
+_camera_process_lock = threading.RLock()
 
 
 def push_event(message: str, level: str = "info") -> None:
     event_log.append({"time": now_text(), "level": level, "message": message})
+    if len(event_log) > EVENT_LOG_LIMIT:
+        del event_log[:-EVENT_LOG_LIMIT]
 
 
 class BackgroundActionRunner:
@@ -986,6 +1479,16 @@ class BackgroundActionRunner:
         self._thread: threading.Thread | None = None
         self._action = ""
         self._label = ""
+        self._operation_seq = 0
+        self._operation: dict[str, Any] = {
+            "operation_id": None,
+            "action": "",
+            "label": "",
+            "state": "idle",
+            "started_ms": None,
+            "finished_ms": None,
+            "result": None,
+        }
         self._last_results: dict[str, dict[str, Any]] = {}
 
     def start(self, action: str, label: str, target: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -993,11 +1496,22 @@ class BackgroundActionRunner:
             if self._thread is not None and self._thread.is_alive():
                 return self._busy_response_locked(action)
 
+            self._operation_seq += 1
+            operation_id = f"{monotonic_ms()}-{self._operation_seq}"
             self._action = action
             self._label = label
+            self._operation = {
+                "operation_id": operation_id,
+                "action": action,
+                "label": label,
+                "state": "running",
+                "started_ms": monotonic_ms(),
+                "finished_ms": None,
+                "result": None,
+            }
             thread = threading.Thread(
                 target=self._run,
-                args=(action, label, target),
+                args=(operation_id, action, label, target),
                 name=f"rtpa-{action}-worker",
                 daemon=True,
             )
@@ -1006,10 +1520,13 @@ class BackgroundActionRunner:
 
         return {
             "ok": True,
+            "accepted": True,
+            "dispatched": True,
             "action": action,
             "backend": motion_backend.name,
             "background": True,
             "state": "running",
+            "operation_id": operation_id,
             "message": f"{label}已接受，运动中",
         }
 
@@ -1017,11 +1534,14 @@ class BackgroundActionRunner:
         message = f"{self._label or self._action}正在执行，未重复下发"
         return {
             "ok": True,
+            "accepted": False,
+            "dispatched": False,
             "action": action,
             "backend": motion_backend.name,
             "background": True,
             "state": "busy",
             "busy_action": self._action,
+            "operation_id": self._operation.get("operation_id"),
             "warning": message,
             "warnings": [message],
             "message": message,
@@ -1033,7 +1553,13 @@ class BackgroundActionRunner:
                 return None
             return self._busy_response_locked(action)
 
-    def _run(self, action: str, label: str, target: Callable[[], dict[str, Any]]) -> None:
+    def _run(
+        self,
+        operation_id: str,
+        action: str,
+        label: str,
+        target: Callable[[], dict[str, Any]],
+    ) -> None:
         try:
             result = target()
             if not isinstance(result, dict):
@@ -1044,6 +1570,28 @@ class BackgroundActionRunner:
         finally:
             with self._lock:
                 self._last_results[action] = result
+                if self._operation.get("operation_id") == operation_id:
+                    result_states = {
+                        str(item.get("state") or "").strip().lower()
+                        for item in (result.get("results") or {}).values()
+                        if isinstance(item, dict)
+                    }
+                    pending = bool(result.get("pending_axes")) or bool(
+                        {str(result.get("state") or "").strip().lower(), *result_states}
+                        & {"pending", "running", "busy"}
+                    )
+                    operation_state = (
+                        "failed"
+                        if result.get("ok") is False
+                        else "pending"
+                        if pending
+                        else "completed"
+                    )
+                    self._operation.update({
+                        "state": operation_state,
+                        "finished_ms": monotonic_ms() if operation_state != "pending" else None,
+                        "result": copy.deepcopy(result),
+                    })
                 if self._action == action:
                     self._action = ""
                     self._label = ""
@@ -1064,6 +1612,117 @@ class BackgroundActionRunner:
         with self._lock:
             result = self._last_results.get(action)
             return dict(result) if isinstance(result, dict) else None
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            operation = copy.deepcopy(self._operation)
+        if operation.get("state") != "pending":
+            return operation
+
+        result = operation.get("result")
+        if not isinstance(result, dict):
+            return operation
+        result_items = result.get("results")
+        if not isinstance(result_items, dict):
+            return operation
+        pending_axes = [
+            axis
+            for axis in (result.get("pending_axes") or result_items.keys())
+            if isinstance(result_items.get(axis), dict)
+            and result_items[axis].get("state") == "pending"
+            and result_items[axis].get("target") is not None
+        ]
+        if not pending_axes:
+            return operation
+
+        try:
+            snapshot = motion_backend.snapshot()
+            motion = snapshot.get("motion", {}) if isinstance(snapshot, dict) else {}
+        except Exception:
+            return operation
+        if not isinstance(motion, dict):
+            return operation
+
+        tolerances = {
+            "height": HEIGHT_POSITION_WARNING_MM,
+            "turntable": STEPPER_POSITION_WARNING_DEG,
+            "pan": GIMBAL_POSITION_WARNING_DEG,
+            "tilt": GIMBAL_POSITION_WARNING_DEG,
+        }
+        updated_result = copy.deepcopy(result)
+        updated_items = updated_result.get("results", {})
+        failures: list[str] = []
+        still_pending: list[str] = []
+        for axis in pending_axes:
+            axis_state = motion.get(axis)
+            item = updated_items.get(axis)
+            if not isinstance(axis_state, dict) or not isinstance(item, dict):
+                still_pending.append(axis)
+                continue
+            try:
+                target = float(item["target"])
+                actual = float(axis_state["actual"])
+            except (KeyError, TypeError, ValueError):
+                still_pending.append(axis)
+                continue
+            busy = bool(
+                axis_state.get("moving", False)
+                or axis_state.get("is_moving", False)
+                or axis_state.get("homing", False)
+                or axis_state.get("home_confirm_pending", False)
+            )
+            untrusted = (
+                axis_state.get("enabled") is not True
+                or bool(axis_state.get("fault", False))
+                or (axis == "height" and axis_state.get("zero_valid") is not True)
+            )
+            if untrusted and not busy:
+                failures.append(
+                    f"{axis}: hardware state became untrusted "
+                    f"(enabled={axis_state.get('enabled')} fault={axis_state.get('fault')} "
+                    f"zero_valid={axis_state.get('zero_valid')})"
+                )
+                item.update({"ok": False, "state": "failed", "actual": actual})
+                continue
+            error = abs(actual - target)
+            if not busy and error <= tolerances.get(axis, 0.001):
+                item.update({
+                    "state": "reached",
+                    "actual": actual,
+                    "error": error,
+                    "target_confirm_pending": False,
+                    "target_confirm_reason": "reached",
+                })
+            else:
+                item.update({"actual": actual, "error": error})
+                still_pending.append(axis)
+
+        with self._lock:
+            if (
+                self._operation.get("operation_id") != operation.get("operation_id")
+                or self._operation.get("state") != "pending"
+            ):
+                return copy.deepcopy(self._operation)
+            if failures:
+                updated_result["ok"] = False
+                updated_result["errors"] = failures
+                updated_result["pending_axes"] = still_pending
+                state = "failed"
+            elif still_pending:
+                updated_result["pending_axes"] = still_pending
+                state = "pending"
+            else:
+                updated_result.pop("pending_axes", None)
+                state = "completed"
+            self._operation.update({
+                "state": state,
+                "finished_ms": monotonic_ms() if state != "pending" else None,
+                "result": updated_result,
+            })
+            action = str(self._operation.get("action") or "")
+            if action:
+                self._last_results[action] = copy.deepcopy(updated_result)
+            return copy.deepcopy(self._operation)
 
 
 background_action_runner = BackgroundActionRunner()
@@ -1095,8 +1754,8 @@ def _safe_existing_result_file(session_dir: Path, raw_path: Any) -> Path | None:
         if not path.is_absolute():
             path = session_dir / path
         path = path.resolve()
-        allowed_roots = (session_dir.resolve(), XTion_DIR.resolve())
-        if not any(path == root or root in path.parents for root in allowed_roots):
+        session_root = session_dir.resolve()
+        if path != session_root and session_root not in path.parents:
             return None
         if path.exists() and path.is_file() and path.suffix.lower() == ".ply":
             return path
@@ -1105,60 +1764,175 @@ def _safe_existing_result_file(session_dir: Path, raw_path: Any) -> Path | None:
     return None
 
 
-def _result_session_ply(session_dir: Path, session: dict[str, Any]) -> Path | None:
+def _result_session_ply_info(session_dir: Path, session: dict[str, Any]) -> tuple[Path | None, str]:
     merged = _safe_existing_result_file(session_dir, session.get("merged_ply"))
     if merged is not None:
-        return merged
+        return merged, "final_merged"
+    debug = _safe_existing_result_file(session_dir, session.get("debug_ply"))
+    if debug is not None:
+        return debug, "debug_merged"
     for capture in session.get("captures") or []:
         if not isinstance(capture, dict):
             continue
         ply = _safe_existing_result_file(session_dir, capture.get("ply_path"))
         if ply is not None:
-            return ply
-    try:
-        return next(path for path in sorted(session_dir.glob("*.ply")) if path.is_file())
-    except StopIteration:
+            return ply, "raw_capture"
+    for path in sorted(session_dir.glob("*.ply")):
+        ply = _safe_existing_result_file(session_dir, path)
+        if ply is not None:
+            kind = "debug_merged" if "debug" in ply.stem.lower() else (
+                "final_merged" if "merged" in ply.stem.lower() else "raw_capture"
+            )
+            return ply, kind
+    return None, "unavailable"
+
+
+def _result_session_ply(session_dir: Path, session: dict[str, Any]) -> Path | None:
+    return _result_session_ply_info(session_dir, session)[0]
+
+
+RESULT_ANGLE_TOLERANCE_DEG = 0.3
+
+
+def _finite_angle(raw_value: Any) -> float | None:
+    if raw_value is None or isinstance(raw_value, bool):
         return None
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _capture_commanded_angle(capture: dict[str, Any]) -> float | None:
+    for field in ("commanded_angle_deg", "requested_angle_deg", "angle_deg"):
+        if field in capture:
+            return _finite_angle(capture.get(field))
+    return None
+
+
+def _capture_actual_angle(capture: dict[str, Any]) -> tuple[float | None, str | None]:
+    for field in ("actual_angle_deg", "registration_angle_deg"):
+        if field in capture:
+            return _finite_angle(capture.get(field)), field
+
+    motion_after = capture.get("motion_after")
+    if not isinstance(motion_after, dict):
+        return None, None
+    if "actual_turntable_mdeg" in motion_after:
+        value = _finite_angle(motion_after.get("actual_turntable_mdeg"))
+        return (value / 1000.0 if value is not None else None), "motion_after.actual_turntable_mdeg"
+    if "actual_turntable_deg" in motion_after:
+        return (
+            _finite_angle(motion_after.get("actual_turntable_deg")),
+            "motion_after.actual_turntable_deg",
+        )
+    return None, None
 
 
 def _capture_angles(session: dict[str, Any]) -> list[float]:
+    return list(_capture_angle_summary(session)["angles_deg"])
+
+
+def _capture_angle_summary(session: dict[str, Any]) -> dict[str, Any]:
+    captures = session.get("captures") if isinstance(session.get("captures"), list) else []
+    if not captures:
+        return {
+            "angles_deg": [],
+            "angles_available": False,
+            "angle_source": "none",
+            "angles_reason": "legacy_session_angles_missing",
+        }
+
     angles: list[float] = []
-    for capture in session.get("captures") or []:
+    selected_sources: list[str] = []
+    missing_count = 0
+    invalid_count = 0
+    out_of_tolerance_count = 0
+    commanded_count = 0
+    for capture in captures:
         if not isinstance(capture, dict):
+            missing_count += 1
             continue
-        try:
-            angles.append(round(float(capture.get("angle_deg", 0.0)), 3))
-        except (TypeError, ValueError):
+        commanded = _capture_commanded_angle(capture)
+        if commanded is not None:
+            commanded_count += 1
+        actual, source = _capture_actual_angle(capture)
+        if source is None:
+            missing_count += 1
             continue
-    return angles
+        selected_sources.append(source)
+        if actual is None or commanded is None:
+            invalid_count += 1
+            continue
+        error = (actual - commanded + 180.0) % 360.0 - 180.0
+        if abs(error) > RESULT_ANGLE_TOLERANCE_DEG + 1e-9:
+            out_of_tolerance_count += 1
+            continue
+        angles.append(round(actual, 3))
 
+    unique_sources = set(selected_sources)
+    if len(unique_sources) == 1:
+        angle_source = selected_sources[0]
+    elif len(unique_sources) > 1:
+        angle_source = "mixed_actual_evidence"
+    elif commanded_count == len(captures):
+        angle_source = "commanded_only"
+    else:
+        angle_source = "none"
 
-def _measurement_summary(session: dict[str, Any]) -> dict[str, Any]:
-    measurement = session.get("measurement")
-    if not isinstance(measurement, dict):
-        measurement = session.get("merge") if isinstance(session.get("merge"), dict) else {}
-    size = measurement.get("size_mm") if isinstance(measurement, dict) else None
-    if not isinstance(size, list):
-        size = measurement.get("aabb_size_mm_xyz") if isinstance(measurement, dict) else None
-    values = [0.0, 0.0, 0.0]
-    if isinstance(size, list):
-        for index, value in enumerate(size[:3]):
-            try:
-                values[index] = float(value)
-            except (TypeError, ValueError):
-                values[index] = 0.0
-    warp: float | None = None
-    if isinstance(measurement, dict):
-        raw_warp = measurement.get("warp_mm", measurement.get("flatness_mm"))
-        if raw_warp is not None:
-            try:
-                warp = float(raw_warp)
-            except (TypeError, ValueError):
-                warp = None
+    available = len(angles) == len(captures)
+    reason_parts: list[str] = []
+    if missing_count:
+        reason_parts.append(f"actual_angle_evidence_missing:{missing_count}")
+    if invalid_count:
+        reason_parts.append(f"actual_angle_evidence_invalid:{invalid_count}")
+    if out_of_tolerance_count:
+        reason_parts.append(
+            f"actual_angle_evidence_out_of_tolerance:{out_of_tolerance_count}:"
+            f"tolerance_deg={RESULT_ANGLE_TOLERANCE_DEG:.1f}"
+        )
     return {
-        "length_mm": values[0],
-        "width_mm": values[1],
-        "height_mm": values[2],
+        "angles_deg": angles,
+        "angles_available": available,
+        "angle_source": angle_source,
+        "angles_reason": ";".join(reason_parts),
+    }
+
+
+def _measurement_summary(session: dict[str, Any], session_dir: Path | None = None) -> dict[str, Any]:
+    normalized, measurement_sources_checked = _resolve_session_measurement(session, session_dir)
+    measurement_available = bool(normalized.get("measurement_available") and normalized.get("size_ready"))
+    size = _valid_measurement_size(normalized.get("size_mm")) if measurement_available else None
+    if size is None:
+        measurement_available = False
+    measurement_reason = "" if measurement_available else str(
+        normalized.get("unavailable_reason") or "measurement_unavailable"
+    )
+    warp_available = bool(measurement_available and normalized.get("warp_available"))
+    warp = _finite_nonnegative(normalized.get("warp_mm")) if warp_available else None
+    if warp is None:
+        warp_available = False
+    source_conflict = measurement_reason == "measurement_source_conflict"
+    if warp_available:
+        warp_reason = ""
+    elif source_conflict:
+        warp_reason = measurement_reason
+    elif not measurement_available:
+        warp_reason = f"measurement.warp_mm unavailable: {measurement_reason}"
+    else:
+        warpage = normalized.get("warpage") if isinstance(normalized.get("warpage"), dict) else {}
+        detail = str(warpage.get("reason") or "warpage_evidence_unavailable")
+        warp_reason = f"measurement.warp_mm unavailable: {detail}"
+    return {
+        "measurement_available": measurement_available,
+        "measurement_reason": measurement_reason,
+        "measurement_sources_checked": measurement_sources_checked,
+        "length_mm": size[0] if size is not None else None,
+        "width_mm": size[2] if size is not None else None,
+        "height_mm": size[1] if size is not None else None,
+        "warp_available": warp_available,
+        "warp_reason": warp_reason,
         "warp_mm": warp,
     }
 
@@ -1175,13 +1949,44 @@ def list_capture_results(limit: int = 120) -> dict[str, Any]:
     ready_count = 0
     for session_dir in session_dirs[:limit]:
         session = _read_result_session(session_dir)
-        ply = _result_session_ply(session_dir, session)
+        ply, ply_kind = _result_session_ply_info(session_dir, session)
         captures = session.get("captures") if isinstance(session.get("captures"), list) else []
         error = str(session.get("error") or "")
-        status = "ready" if ply is not None and not error else "captured" if ply is not None else "failed" if error else "pending"
-        if ply is not None:
+        summary = _measurement_summary(session, session_dir)
+        angle_summary = _capture_angle_summary(session)
+        final_contract_present = (
+            "final_result_available" in session or "result_state" in session
+        )
+        session_final_ready = (
+            not final_contract_present
+            or (
+                session.get("final_result_available") is True
+                and str(session.get("result_state") or "") == "ready"
+            )
+        )
+        measurement_ready = bool(
+            not error and session_final_ready and summary["measurement_available"]
+        )
+        if summary["measurement_available"] and not measurement_ready:
+            unavailable_reason = str(
+                session.get("final_result_reason")
+                or ("capture_failed" if error else "final_result_unavailable")
+            )
+            summary.update(
+                {
+                    "measurement_available": False,
+                    "measurement_reason": unavailable_reason,
+                    "length_mm": None,
+                    "width_mm": None,
+                    "height_mm": None,
+                    "warp_available": False,
+                    "warp_reason": f"measurement.warp_mm unavailable: {unavailable_reason}",
+                    "warp_mm": None,
+                }
+            )
+        status = "failed" if error else "ready" if measurement_ready else "captured" if ply is not None else "pending"
+        if measurement_ready:
             ready_count += 1
-        summary = _measurement_summary(session)
         results.append({
             "session_id": str(session.get("session_id") or session_dir.name),
             "session_dir": str(session_dir),
@@ -1190,8 +1995,10 @@ def list_capture_results(limit: int = 120) -> dict[str, Any]:
             "finished_at": session.get("finished_at", ""),
             "status": status,
             "captures": len(captures),
-            "angles_deg": _capture_angles(session),
+            **angle_summary,
             "ply_available": ply is not None,
+            "ply_kind": ply_kind,
+            "ply_reason": "" if ply is not None else "会话内未找到可用 PLY 文件",
             "ply_path": str(ply) if ply is not None else "",
             "ply_size_mb": round((ply.stat().st_size / (1024 * 1024)), 2) if ply is not None else 0.0,
             "error": error,
@@ -1225,9 +2032,52 @@ def delete_capture_result(session_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted": session_id, "results": list_capture_results()}
 
 
+def remeasure_capture_result(session_id: str) -> dict[str, Any]:
+    candidate = str(session_id or "").strip()
+    _safe_result_session_dir(candidate)
+    merge_session = getattr(capture_service, "merge_session", None)
+    if not callable(merge_session):
+        return {"ok": False, "error": "capture service does not support historical remeasurement"}
+    response = merge_session(candidate)
+    if not isinstance(response, dict):
+        response = {"ok": False, "error": "invalid capture service response"}
+    if response.get("ok"):
+        push_event(f"capture result remeasured: {candidate}", level="info")
+    response["results"] = list_capture_results()
+    return response
+
+
 def set_camera_stream_paused_for_capture(paused: bool) -> None:
     global camera_stream_paused_for_capture
     camera_stream_paused_for_capture = bool(paused)
+
+
+def read_xtion_recovery_status() -> str:
+    try:
+        if XTION_RECOVERY_STATUS_FILE.is_symlink():
+            return ""
+        return XTION_RECOVERY_STATUS_FILE.read_text(encoding="ascii").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return ""
+
+
+def clear_xtion_recovery_status() -> None:
+    try:
+        if XTION_RECOVERY_STATUS_FILE.is_symlink():
+            return
+        XTION_RECOVERY_STATUS_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def xtion_usb_device_present() -> bool:
+    try:
+        return (
+            (XTION_USB_DEVICE_SYSFS / "idVendor").read_text(encoding="ascii").strip().lower() == "1d27"
+            and (XTION_USB_DEVICE_SYSFS / "idProduct").read_text(encoding="ascii").strip().lower() == "0601"
+        )
+    except OSError:
+        return False
 
 
 def _camera_stream_processes_running() -> bool:
@@ -1242,72 +2092,122 @@ def _camera_stream_processes_running() -> bool:
 
 
 def stop_camera_stream_for_capture(timeout_s: float = 8.0) -> None:
-    set_camera_stream_paused_for_capture(True)
-    for pattern in ("xtion_rga_mpp_mjpeg", "run_xtion_rga_mpp_live.sh"):
-        try:
-            subprocess.run(["pkill", "-TERM", "-f", pattern], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
-        except Exception:
-            pass
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not _camera_stream_processes_running():
-            time.sleep(1.0)
-            return
-        time.sleep(0.2)
-    for pattern in ("xtion_rga_mpp_mjpeg", "run_xtion_rga_mpp_live.sh"):
-        try:
-            subprocess.run(["pkill", "-KILL", "-f", pattern], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
-        except Exception:
-            pass
-    time.sleep(1.0)
+    with _camera_process_lock:
+        set_camera_stream_paused_for_capture(True)
+        for pattern in ("xtion_rga_mpp_mjpeg", "run_xtion_rga_mpp_live.sh"):
+            try:
+                subprocess.run(["pkill", "-TERM", "-f", pattern], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+            except Exception:
+                pass
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if not _camera_stream_processes_running():
+                time.sleep(1.0)
+                return
+            time.sleep(0.2)
+        for pattern in ("xtion_rga_mpp_mjpeg", "run_xtion_rga_mpp_live.sh"):
+            try:
+                subprocess.run(["pkill", "-KILL", "-f", pattern], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+            except Exception:
+                pass
+        time.sleep(1.0)
 
 
-def restart_camera_stream(reason: str, status: dict[str, Any]) -> dict[str, Any]:
-    del status
+def _run_camera_restart_command(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    process = subprocess.Popen(
+        command,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix" and getattr(process, "pid", None):
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        except (OSError, ProcessLookupError):
+            pass
+        try:
+            stdout, stderr = process.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix" and getattr(process, "pid", None):
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except (OSError, ProcessLookupError):
+                pass
+            stdout, stderr = process.communicate()
+        timeout_message = f"camera restart timed out after {timeout:.1f}s; TERM cleanup requested"
+        stderr = "\n".join(part for part in (stderr.strip(), timeout_message) if part)
+        return subprocess.CompletedProcess(command, 124, stdout, stderr)
+
+
+def _restart_camera_stream_unlocked(reason: str, status: dict[str, Any]) -> dict[str, Any]:
     if camera_stream_paused_for_capture:
         return {"ok": False, "skipped": True, "message": "camera stream paused for capture"}
     if os.environ.get("RTPA_CAMERA_RESTART_ENABLED", "1").lower() in {"0", "false", "no", "off"}:
         return {"ok": False, "skipped": True, "message": "camera restart disabled"}
 
-    commands: list[tuple[list[str], Path | None, str]] = []
-    env_cmd = os.environ.get("RTPA_CAMERA_RESTART_CMD", "").strip()
-    if env_cmd:
-        commands.append((["bash", "-lc", env_cmd], XTion_DIR, "env RTPA_CAMERA_RESTART_CMD"))
-
+    restart_env = os.environ.copy()
+    recovery_stage = str(status.get("recovery_stage") or "process-restart")
+    reset_usb = recovery_stage == "device-authorized-reset"
+    restart_env["XTION_RESET_USB"] = "1" if reset_usb else "0"
     start_script = XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
-    if start_script.exists():
-        commands.append(([str(start_script)], start_script.parent, str(start_script)))
-
-    if not commands:
+    if not start_script.exists():
+        start_script = VISION_CAPTURE_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
+    if not start_script.exists():
         return {"ok": False, "message": "no camera restart command found"}
 
-    last_message = ""
-    for command, cwd, label in commands:
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=str(cwd) if cwd else None,
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=CAMERA_RESTART_TIMEOUT_S,
-            )
-        except Exception as exc:
-            last_message = f"{label}: {exc}"
-            continue
+    command = ["/bin/bash", str(start_script)]
+    try:
+        completed = _run_camera_restart_command(
+            command,
+            cwd=start_script.parent,
+            timeout=CAMERA_RESTART_TIMEOUT_S,
+            env=restart_env,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": reason,
+            "recovery_stage": recovery_stage,
+            "message": f"{start_script}: {exc}",
+        }
 
-        output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
-        if completed.returncode == 0:
-            return {
-                "ok": True,
-                "command": label,
-                "reason": reason,
-                "message": output[-600:] if output else "camera stream restart command completed",
-            }
-        last_message = f"{label}: exit={completed.returncode} {output[-600:]}"
+    output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
+    message = output[-600:] if output else "camera stream restart command completed"
+    result = {
+        "ok": completed.returncode == 0,
+        "command": str(start_script),
+        "reason": reason,
+        "recovery_stage": recovery_stage,
+        "exit_code": completed.returncode,
+        "message": message if completed.returncode == 0 else f"{start_script}: exit={completed.returncode} {message}",
+    }
+    if completed.returncode == 42:
+        result["code"] = VBUS_POWER_CYCLE_REQUIRED
+    elif completed.returncode == 43:
+        result["code"] = DMESG_WINDOW_UNAVAILABLE
+    return result
 
-    return {"ok": False, "reason": reason, "message": last_message or "camera restart failed"}
+
+def restart_camera_stream(reason: str, status: dict[str, Any]) -> dict[str, Any]:
+    with _camera_process_lock:
+        return _restart_camera_stream_unlocked(reason, status)
 
 
 class CameraStatusMonitor:
@@ -1316,15 +2216,30 @@ class CameraStatusMonitor:
         stale_ms: int = CAMERA_STREAM_STALE_MS,
         failure_limit: int = CAMERA_RESTART_FAILURE_LIMIT,
         restart_cooldown_ms: int = CAMERA_RESTART_COOLDOWN_MS,
+        restart_backoff_max_ms: int = CAMERA_RESTART_BACKOFF_MAX_MS,
+        restart_attempt_limit: int = CAMERA_RESTART_ATTEMPT_LIMIT,
         restart_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = restart_camera_stream,
         process_running_fn: Callable[[], bool] = _camera_stream_processes_running,
+        recovery_status_fn: Callable[[], str] = read_xtion_recovery_status,
+        usb_device_present_fn: Callable[[], bool] = xtion_usb_device_present,
+        clear_recovery_status_fn: Callable[[], None] = clear_xtion_recovery_status,
     ) -> None:
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._interval_s = CAMERA_MONITOR_INTERVAL_S
         self._stale_ms = stale_ms
         self._failure_limit = max(1, failure_limit)
         self._restart_cooldown_ms = max(0, restart_cooldown_ms)
+        self._restart_backoff_max_ms = max(self._restart_cooldown_ms, restart_backoff_max_ms)
+        self._restart_attempt_limit = max(2, restart_attempt_limit)
+        self._current_restart_cooldown_ms = self._restart_cooldown_ms
         self._restart_fn = restart_fn
         self._process_running_fn = process_running_fn
+        self._recovery_status_fn = recovery_status_fn
+        self._usb_device_present_fn = usb_device_present_fn
+        self._clear_recovery_status_fn = clear_recovery_status_fn
         self._last_rgb_frame_count: int | None = None
         self._last_depth_frame_count: int | None = None
         self._last_rgb_change_ms = monotonic_ms()
@@ -1332,11 +2247,71 @@ class CameraStatusMonitor:
         self._last_state = "unknown"
         self._failure_count = 0
         self._restart_attempts = 0
+        self._recovery_cycle_attempts = 0
+        self._device_reset_attempted = False
+        self._restart_failure_streak = 0
         self._last_restart_ms = 0
         self._last_restart_at = ""
         self._last_restart_ok: bool | None = None
         self._last_restart_command_ok: bool | None = None
         self._last_restart_message = ""
+        self._restart_rgb_observed: int | None = None
+        self._restart_depth_observed: int | None = None
+        self._restart_rgb_advanced = False
+        self._restart_depth_advanced = False
+        self._restart_in_progress = False
+        self._restart_sequence = 0
+        self._active_restart_sequence: int | None = None
+        self._lifecycle_sequence = 0
+        self._last_restart_cancelled = False
+        self._latest_status: dict[str, Any] | None = None
+
+    def start(self, interval_s: float | None = None) -> bool:
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._interval_s = max(0.01, float(interval_s if interval_s is not None else CAMERA_MONITOR_INTERVAL_S))
+            self._stop_event.clear()
+            with self._lock:
+                self._lifecycle_sequence += 1
+            self._thread = threading.Thread(
+                target=self._run,
+                name="camera-status-monitor",
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+
+    def stop(self, timeout_s: float = 2.0) -> bool:
+        with self._lifecycle_lock:
+            thread = self._thread
+            if thread is None:
+                return True
+            self._stop_event.set()
+            with self._lock:
+                self._lifecycle_sequence += 1
+        if thread is not threading.current_thread():
+            thread.join(max(0.0, timeout_s))
+        stopped = not thread.is_alive()
+        if stopped:
+            with self._lifecycle_lock:
+                if self._thread is thread:
+                    self._thread = None
+        return stopped
+
+    def snapshot(self) -> dict[str, Any]:
+        latest = self._latest_status
+        if latest is None:
+            return self.poll()
+        return copy.deepcopy(latest)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.poll()
+            except Exception as exc:
+                push_event(f"camera background monitor failed: {exc}", level="error")
+            self._stop_event.wait(self._interval_s)
 
     def _stream_axis_status(self, raw: dict[str, Any], *, prefix: str = "") -> dict[str, Any]:
         frame_key = f"{prefix}frame_count"
@@ -1393,17 +2368,67 @@ class CameraStatusMonitor:
         with self._lock:
             if not raw:
                 process_running = bool(self._process_running_fn())
-                status = {
-                    "state": "offline",
-                    "online": False,
-                    "process_running": process_running,
-                    "rgb_live": False,
-                    "depth_live": False,
-                    "reason": "8080 status.json unavailable",
-                    "checked_at": now_text(),
-                    "last_frame_age_s": None,
-                    "raw": {},
-                }
+                try:
+                    recovery_marker = str(self._recovery_status_fn() or "").strip()
+                except Exception:
+                    recovery_marker = ""
+                if recovery_marker == VBUS_POWER_CYCLE_REQUIRED:
+                    try:
+                        usb_present = bool(self._usb_device_present_fn())
+                    except Exception:
+                        usb_present = False
+                    if usb_present:
+                        try:
+                            self._clear_recovery_status_fn()
+                        except Exception:
+                            pass
+                        status = {
+                            "state": "recovering",
+                            "online": False,
+                            "process_running": process_running,
+                            "rgb_live": False,
+                            "depth_live": False,
+                            "reason": "Xtion USB 设备已重新枚举，正在恢复相机流",
+                            "checked_at": now_text(),
+                            "last_frame_age_s": None,
+                            "raw": {},
+                        }
+                    else:
+                        status = {
+                            "state": "vbus_power_cycle_required",
+                            "online": False,
+                            "process_running": process_running,
+                            "rgb_live": False,
+                            "depth_live": False,
+                            "reason": VBUS_POWER_CYCLE_REASON,
+                            "checked_at": now_text(),
+                            "last_frame_age_s": None,
+                            "raw": {},
+                        }
+                elif recovery_marker == DMESG_WINDOW_UNAVAILABLE:
+                    status = {
+                        "state": "dmesg_window_unavailable",
+                        "online": False,
+                        "process_running": process_running,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": DMESG_WINDOW_UNAVAILABLE_REASON,
+                        "checked_at": now_text(),
+                        "last_frame_age_s": None,
+                        "raw": {},
+                    }
+                else:
+                    status = {
+                        "state": "offline",
+                        "online": False,
+                        "process_running": process_running,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": "8080 status.json unavailable",
+                        "checked_at": now_text(),
+                        "last_frame_age_s": None,
+                        "raw": {},
+                    }
             else:
                 rgb = self._stream_axis_status(raw)
                 depth = self._stream_axis_status(raw, prefix="depth_")
@@ -1451,32 +2476,109 @@ class CameraStatusMonitor:
                 push_event(f"camera stream {status['state']}: {status['reason']}", level=level)
                 self._last_state = status["state"]
 
-            restart_result = self._maybe_restart_locked(now, status)
-            status["recovery"] = {
-                "failure_count": self._failure_count,
-                "failure_limit": self._failure_limit,
-                "restart_attempts": self._restart_attempts,
-                "last_restart_at": self._last_restart_at,
-                "last_restart_ok": self._last_restart_ok,
-                "last_restart_command_ok": self._last_restart_command_ok,
-                "last_restart_message": self._last_restart_message,
-                "cooldown_s": round(max(0, self._restart_cooldown_ms - (now - self._last_restart_ms)) / 1000.0, 1)
-                if self._last_restart_ms
-                else 0.0,
-            }
-            if restart_result is not None:
-                status["recovery"]["last_result"] = restart_result
+            restart_result, restart_plan = self._maybe_restart_locked(now, status)
+            if restart_plan is None:
+                self._set_recovery_locked(status, restart_result)
+                self._latest_status = copy.deepcopy(status)
+                return copy.deepcopy(status)
 
-            return status
+        return self._execute_restart_plan(restart_plan, status)
 
-    def _maybe_restart_locked(self, now: int, status: dict[str, Any]) -> dict[str, Any] | None:
+    def _observe_restart_frames_locked(self, status: dict[str, Any]) -> bool:
+        if not self._last_restart_ms or self._last_restart_ok is True:
+            return False
+
+        rgb_status = status.get("rgb") if isinstance(status.get("rgb"), dict) else {}
+        depth_status = status.get("depth") if isinstance(status.get("depth"), dict) else {}
+        rgb_count = int(rgb_status.get("frame_count") or 0)
+        depth_count = int(depth_status.get("frame_count") or 0)
+
+        if rgb_count > 0:
+            if self._restart_rgb_observed is None:
+                self._restart_rgb_observed = rgb_count
+            elif rgb_count != self._restart_rgb_observed:
+                self._restart_rgb_advanced = True
+        if depth_count > 0:
+            if self._restart_depth_observed is None:
+                self._restart_depth_observed = depth_count
+            elif depth_count != self._restart_depth_observed:
+                self._restart_depth_advanced = True
+
+        if status["state"] == "online" and self._restart_rgb_advanced and self._restart_depth_advanced:
+            self._last_restart_ok = True
+            self._last_restart_message = "RGB/Depth frame counters advanced after restart"
+            push_event(f"camera recovery confirmed: {self._last_restart_message}", level="info")
+            return True
+
+        if self._restart_rgb_observed is not None or self._restart_depth_observed is not None:
+            self._last_restart_message = "process started; waiting for RGB/Depth frame counters to advance"
+        return False
+
+    def _set_recovery_locked(self, status: dict[str, Any], restart_result: dict[str, Any] | None = None) -> None:
+        recovery_now = monotonic_ms()
+        blocked_code = {
+            "vbus_power_cycle_required": VBUS_POWER_CYCLE_REQUIRED,
+            "dmesg_window_unavailable": DMESG_WINDOW_UNAVAILABLE,
+        }.get(str(status.get("state") or ""), "")
+        status["recovery"] = {
+            "failure_count": self._failure_count,
+            "failure_limit": self._failure_limit,
+            "restart_attempts": self._restart_attempts,
+            "cycle_attempts": self._recovery_cycle_attempts,
+            "attempt_limit": self._restart_attempt_limit,
+            "attempts_exhausted": self._recovery_cycle_attempts >= self._restart_attempt_limit,
+            "device_reset_attempted": self._device_reset_attempted,
+            "restart_failure_streak": self._restart_failure_streak,
+            "restart_in_progress": self._restart_in_progress,
+            "last_restart_cancelled": self._last_restart_cancelled,
+            "last_restart_at": self._last_restart_at,
+            "last_restart_ok": self._last_restart_ok,
+            "last_restart_command_ok": self._last_restart_command_ok,
+            "last_restart_message": self._last_restart_message,
+            "cooldown_s": round(max(0, self._current_restart_cooldown_ms - (recovery_now - self._last_restart_ms)) / 1000.0, 1)
+            if self._last_restart_ms
+            else 0.0,
+            "cooldown_limit_s": round(self._current_restart_cooldown_ms / 1000.0, 1),
+            "blocked": bool(blocked_code),
+            "blocked_code": blocked_code,
+        }
+        if restart_result is not None:
+            status["recovery"]["last_result"] = restart_result
+
+    def _maybe_restart_locked(
+        self, now: int, status: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         if status["state"] == "online":
             self._failure_count = 0
-            if self._last_restart_command_ok and self._last_restart_ok is not True:
-                self._last_restart_ok = True
-                self._last_restart_message = "RGB/Depth frame counters active after restart"
-                push_event(f"camera recovery confirmed: {self._last_restart_message}", level="info")
-            return None
+            recovery_confirmed = self._observe_restart_frames_locked(status)
+            if self._restart_attempts == 0 or recovery_confirmed or self._last_restart_ok is True:
+                self._restart_failure_streak = 0
+                self._current_restart_cooldown_ms = self._restart_cooldown_ms
+            if recovery_confirmed:
+                self._recovery_cycle_attempts = 0
+                self._device_reset_attempted = False
+            return None, None
+        if status["state"] in {"vbus_power_cycle_required", "dmesg_window_unavailable"}:
+            blocked_code = (
+                VBUS_POWER_CYCLE_REQUIRED
+                if status["state"] == "vbus_power_cycle_required"
+                else DMESG_WINDOW_UNAVAILABLE
+            )
+            blocked_reason = (
+                VBUS_POWER_CYCLE_REASON
+                if blocked_code == VBUS_POWER_CYCLE_REQUIRED
+                else DMESG_WINDOW_UNAVAILABLE_REASON
+            )
+            self._failure_count = 0
+            self._last_restart_ok = False
+            self._last_restart_command_ok = False
+            self._last_restart_message = blocked_reason
+            return {
+                "ok": False,
+                "blocked": True,
+                "code": blocked_code,
+                "message": blocked_reason,
+            }, None
         active_capture = globals().get("capture_service")
         if active_capture is not None:
             try:
@@ -1485,42 +2587,155 @@ class CameraStatusMonitor:
                 capture_status = {}
             if isinstance(capture_status, dict) and bool(capture_status.get("busy")):
                 self._failure_count = 0
-                return None
+                return None, None
         restart_required = status["state"] != "online"
         if not restart_required:
             self._failure_count = 0
-            return None
+            return None, None
         if camera_stream_paused_for_capture:
-            return {"ok": False, "skipped": True, "message": "camera stream paused for capture"}
+            return {"ok": False, "skipped": True, "message": "camera stream paused for capture"}, None
+        if self._restart_in_progress:
+            return {"ok": False, "skipped": True, "message": "camera restart already in progress"}, None
 
-        self._failure_count += 1
+        force_restart = status["state"] == "recovering"
+        if force_restart:
+            self._failure_count = self._failure_limit
+            self._last_restart_ms = 0
+            self._restart_failure_streak = 0
+            self._current_restart_cooldown_ms = self._restart_cooldown_ms
+            self._recovery_cycle_attempts = 0
+            self._device_reset_attempted = False
+        else:
+            self._failure_count += 1
         if self._restart_fn is None:
-            return None
+            return None, None
         if self._failure_count < self._failure_limit:
-            return None
-        if self._last_restart_ms and (now - self._last_restart_ms) < self._restart_cooldown_ms:
-            return None
+            return None, None
+        if self._recovery_cycle_attempts >= self._restart_attempt_limit:
+            self._failure_count = self._failure_limit
+            return {
+                "ok": False,
+                "blocked": True,
+                "code": "CAMERA_AUTOMATIC_RECOVERY_EXHAUSTED",
+                "message": "automatic camera recovery attempt limit reached",
+            }, None
+        if not force_restart and self._last_restart_ms and (now - self._last_restart_ms) < self._current_restart_cooldown_ms:
+            return None, None
+
+        if not _camera_process_lock.acquire(blocking=False):
+            self._failure_count = 0
+            return {"ok": False, "skipped": True, "message": "camera owned by four-angle capture"}, None
+        if camera_stream_paused_for_capture:
+            _camera_process_lock.release()
+            self._failure_count = 0
+            return {"ok": False, "skipped": True, "message": "camera stream paused for capture"}, None
 
         reason = str(status.get("reason") or status.get("state") or "camera stream failure")
+        recovery_stage = (
+            "process-restart"
+            if self._recovery_cycle_attempts == 0
+            else "device-authorized-reset"
+            if not self._device_reset_attempted
+            else "process-restart"
+        )
         self._restart_attempts += 1
-        self._last_restart_ms = now
+        self._recovery_cycle_attempts += 1
+        if recovery_stage == "device-authorized-reset":
+            self._device_reset_attempted = True
         self._last_restart_at = now_text()
         self._failure_count = 0
-        push_event(f"camera restart attempt {self._restart_attempts}: {reason}", level="warn")
+        self._restart_in_progress = True
+        self._restart_sequence += 1
+        self._active_restart_sequence = self._restart_sequence
+        self._last_restart_cancelled = False
+        push_event(
+            f"camera restart attempt {self._restart_attempts} stage={recovery_stage}: {reason}",
+            level="warn",
+        )
+        restart_status = dict(status)
+        restart_status["recovery_stage"] = recovery_stage
+        return None, {
+            "sequence": self._restart_sequence,
+            "lifecycle_sequence": self._lifecycle_sequence,
+            "reason": reason,
+            "status": restart_status,
+        }
+
+    def _execute_restart_plan(self, restart_plan: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
         try:
-            result = self._restart_fn(reason, dict(status))
+            result = self._restart_fn(restart_plan["reason"], restart_plan["status"])
+            if not isinstance(result, dict):
+                result = {"ok": False, "message": "camera restart returned an invalid result"}
         except Exception as exc:
             result = {"ok": False, "message": str(exc)}
-        self._last_restart_command_ok = bool(result.get("ok"))
-        self._last_restart_ok = False
-        command_message = str(result.get("message") or "")
-        if self._last_restart_command_ok:
-            self._last_restart_message = f"process started; waiting for RGB/Depth frames: {command_message}"
-            push_event(f"camera restart command completed: {self._last_restart_message}", level="warn")
-        else:
-            self._last_restart_message = command_message
-            push_event(f"camera restart failed: {self._last_restart_message}", level="error")
-        return result
+        finally:
+            _camera_process_lock.release()
+
+        with self._lock:
+            sequence = restart_plan["sequence"]
+            cancelled = (
+                self._active_restart_sequence != sequence
+                or self._lifecycle_sequence != restart_plan["lifecycle_sequence"]
+                or self._stop_event.is_set()
+            )
+            if self._active_restart_sequence == sequence:
+                self._restart_in_progress = False
+                self._active_restart_sequence = None
+
+            if cancelled:
+                result = {
+                    "ok": False,
+                    "cancelled": True,
+                    "message": "camera monitor stopped before restart result could be committed",
+                }
+                self._last_restart_cancelled = True
+                self._last_restart_command_ok = None
+                self._last_restart_ok = None
+                self._last_restart_message = result["message"]
+                push_event(f"camera restart cancelled: {self._last_restart_message}", level="warn")
+            else:
+                self._last_restart_ms = monotonic_ms()
+                self._restart_failure_streak += 1
+                backoff_shift = min(max(0, self._restart_failure_streak - 1), 20)
+                self._current_restart_cooldown_ms = min(
+                    self._restart_backoff_max_ms,
+                    self._restart_cooldown_ms * (1 << backoff_shift),
+                )
+                self._last_restart_command_ok = bool(result.get("ok"))
+                self._last_restart_ok = False
+                self._restart_rgb_observed = None
+                self._restart_depth_observed = None
+                self._restart_rgb_advanced = False
+                self._restart_depth_advanced = False
+                self._last_restart_cancelled = False
+                command_message = str(result.get("message") or "")
+                if result.get("code") == VBUS_POWER_CYCLE_REQUIRED:
+                    status.update({
+                        "state": "vbus_power_cycle_required",
+                        "online": False,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": VBUS_POWER_CYCLE_REASON,
+                    })
+                elif result.get("code") == DMESG_WINDOW_UNAVAILABLE:
+                    status.update({
+                        "state": "dmesg_window_unavailable",
+                        "online": False,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": DMESG_WINDOW_UNAVAILABLE_REASON,
+                    })
+                    command_message = DMESG_WINDOW_UNAVAILABLE_REASON
+                if self._last_restart_command_ok:
+                    self._last_restart_message = f"process started; waiting for RGB/Depth frames: {command_message}"
+                    push_event(f"camera restart command completed: {self._last_restart_message}", level="warn")
+                else:
+                    self._last_restart_message = command_message
+                    push_event(f"camera restart failed: {self._last_restart_message}", level="error")
+
+            self._set_recovery_locked(status, result)
+            self._latest_status = copy.deepcopy(status)
+            return copy.deepcopy(status)
 
 
 camera_monitor = CameraStatusMonitor()
@@ -1545,12 +2760,71 @@ def normalize_turntable_angle_deg(value: Any, default: float = 0.0) -> float:
     return round(normalized, 3)
 
 
+def _gimbal_home_axis_settled(
+    *,
+    axis_name: str,
+    target_deg: float,
+    actual_deg: float,
+    height_mm: float,
+    busy: bool,
+    fault: bool,
+    pending: bool,
+    target_matched: bool,
+) -> bool:
+    if busy or fault:
+        return False
+    if not pending and abs(actual_deg - target_deg) <= GIMBAL_POSITION_WARNING_DEG:
+        return True
+
+    # RT keeps a small positive Tilt hold at low height so feedback cannot
+    # chatter below the 0-degree collision boundary. Mirror that exact safe
+    # band here instead of treating RT's accepted posture as a failed home.
+    return (
+        axis_name == "tilt"
+        and abs(target_deg) <= 0.001
+        and height_mm <= GIMBAL_SAFE_HEIGHT_MAX_MM
+        and HEIGHT_HOME_SAFE_TILT_MIN_DEG <= actual_deg <= HEIGHT_HOME_SAFE_TILT_DEG
+        and target_matched
+    )
+
+
 def turntable_angle_error_deg(actual: Any, target: Any) -> float:
     return normalize_turntable_angle_deg(float(actual) - float(target), 0.0)
 
 
-def normalize_control_payload(control: dict[str, Any]) -> dict[str, float]:
+def normalize_control_payload(
+    control: dict[str, Any],
+    *,
+    warnings: list[str] | None = None,
+    clamped_axes: dict[str, dict[str, float]] | None = None,
+) -> dict[str, float]:
     normalized: dict[str, float] = {}
+
+    def bounded_axis(axis: str, min_value: float, max_value: float, default: float) -> float:
+        raw_value = control.get(axis)
+        try:
+            requested = float(raw_value)
+        except (TypeError, ValueError):
+            requested = float(default)
+        if not math.isfinite(requested):
+            requested = float(default)
+        applied = clamp_value(requested, min_value, max_value, default)
+        if applied != requested:
+            warning = (
+                f"{axis} requested {requested:.3f} outside "
+                f"[{min_value:.1f}, {max_value:.1f}]; clamped to {applied:.3f}"
+            )
+            if warnings is not None:
+                warnings.append(warning)
+            if clamped_axes is not None:
+                clamped_axes[axis] = {
+                    "requested": requested,
+                    "applied": applied,
+                    "min": min_value,
+                    "max": max_value,
+                }
+        return applied
+
     if "turntable" in control:
         normalized["turntable"] = normalize_turntable_angle_deg(control.get("turntable"), 0.0)
     if "turntable_relative" in control:
@@ -1563,10 +2837,19 @@ def normalize_control_payload(control: dict[str, Any]) -> dict[str, float]:
     if "height" in control:
         normalized["height"] = clamp_value(control.get("height"), HEIGHT_MIN_MM, HEIGHT_MAX_MM, HEIGHT_MIN_MM)
     if "pan" in control:
-        normalized["pan"] = clamp_value(control.get("pan"), PAN_MIN_DEG, PAN_MAX_DEG, 0.0)
+        normalized["pan"] = bounded_axis("pan", PAN_MIN_DEG, PAN_MAX_DEG, 0.0)
     if "tilt" in control:
-        normalized["tilt"] = clamp_value(control.get("tilt"), TILT_MIN_DEG, TILT_MAX_DEG, 0.0)
+        normalized["tilt"] = bounded_axis("tilt", TILT_MIN_DEG, TILT_MAX_DEG, 0.0)
     return normalized
+
+
+def motion_limits_snapshot() -> dict[str, dict[str, float | str]]:
+    return {
+        "turntable": {"min": TURNTABLE_MIN_DEG, "max": TURNTABLE_MAX_DEG, "unit": "deg"},
+        "height": {"min": HEIGHT_MIN_MM, "max": HEIGHT_MAX_MM, "unit": "mm"},
+        "pan": {"min": PAN_MIN_DEG, "max": PAN_MAX_DEG, "unit": "deg"},
+        "tilt": {"min": TILT_MIN_DEG, "max": TILT_MAX_DEG, "unit": "deg"},
+    }
 
 
 def gimbal_collision_guard_error(
@@ -1583,7 +2866,7 @@ def gimbal_collision_guard_error(
         target_height_mm <= GIMBAL_SAFE_HEIGHT_MAX_MM
         and target_tilt_deg < GIMBAL_SAFE_TILT_MIN_DEG
     ):
-        return "Tilt 安全限制：Tilt 不能低于 0°"
+        return f"Tilt 安全限制：Tilt 不能低于 {GIMBAL_SAFE_TILT_MIN_DEG:.1f}°"
 
     final_low_flat = (
         target_height_mm <= GIMBAL_SAFE_HEIGHT_MAX_MM
@@ -1672,19 +2955,12 @@ def annotate_axis_payload(
         and raw_result.get("warning")
         and raw_result.get("state") != "pending"
     ]
-    pending_warnings = [
-        f"{axis}: {raw_result.get('note') or raw_result.get('target_confirm_reason') or 'pending target confirmation'}"
-        for axis, raw_result in results.items()
-        if isinstance(raw_result, dict)
-        and raw_result.get("ok") is True
-        and raw_result.get("state") == "pending"
-    ]
     result_notes = [
         f"{axis}: {raw_result.get('note')}"
         for axis, raw_result in results.items()
         if isinstance(raw_result, dict) and raw_result.get("note")
     ]
-    combined_warnings = [*warnings, *pending_warnings, *result_warnings]
+    combined_warnings = [*warnings, *result_warnings]
     if successful:
         payload["successful_axes"] = successful
     if failed:
@@ -1710,6 +2986,9 @@ def annotate_axis_payload(
     elif combined_warnings:
         payload["warnings"] = combined_warnings
         push_event(f"{event_prefix} warnings: " + format_axis_messages(combined_warnings), level="warn")
+    elif pending:
+        pending_messages = result_notes or [f"{axis}: motion in progress" for axis in pending]
+        push_event(f"{event_prefix} pending: " + format_axis_messages(pending_messages), level="info")
     elif successful:
         push_event(f"{event_prefix} applied: " + format_axis_list(successful))
     elif skipped:
@@ -1782,7 +3061,7 @@ class MotionTargets:
 
 def axis_snapshot(
     target: float,
-    actual: float,
+    actual: float | None,
     unit: str,
     enabled: bool,
     moving: bool,
@@ -1792,21 +3071,44 @@ def axis_snapshot(
     **extra: Any,
 ) -> dict[str, Any]:
     target_f = float(target)
-    actual_f = float(actual)
-    error_f = turntable_angle_error_deg(actual_f, target_f) if circular_error else actual_f - target_f
+    actual_f = float(actual) if actual is not None else None
+    error_f = (
+        turntable_angle_error_deg(actual_f, target_f) if circular_error else actual_f - target_f
+    ) if actual_f is not None else None
     busy = bool(moving) or bool(extra.get("homing", False))
-    fault_latched = bool(fault)
+
+    def result_is_fault(value: Any) -> bool:
+        try:
+            return int(value or 0) > 1
+        except (TypeError, ValueError):
+            return True
+
+    try:
+        mks_fault = int(extra.get("mks_status", 0) or 0) not in (0, 1)
+    except (TypeError, ValueError):
+        mks_fault = True
+    result_historical = bool(extra.get("result_historical", False))
+    fault_latched = bool(
+        fault
+        or extra.get("fault_latched", False)
+        or (
+            not result_historical
+            and (
+                result_is_fault(extra.get("last_result", 0))
+                or result_is_fault(extra.get("last_error", 0))
+            )
+        )
+        or mks_fault
+    )
     snapshot = {
         "target": round(target_f, 3),
-        "actual": round(actual_f, 3),
-        "error": round(error_f, 4),
+        "actual": round(actual_f, 3) if actual_f is not None else None,
+        "error": round(error_f, 4) if error_f is not None else None,
         "unit": unit,
         "enabled": bool(enabled),
         "moving": bool(moving),
-        "fault": bool(fault_latched and not busy),
+        "fault": fault_latched,
     }
-    if fault_latched and busy:
-        snapshot["fault_latched"] = True
     tolerance = extra.get("position_tolerance")
     if tolerance is not None:
         try:
@@ -1814,8 +3116,13 @@ def axis_snapshot(
         except (TypeError, ValueError):
             tolerance_f = 0.0
         snapshot["position_tolerance"] = round(tolerance_f, 4)
-        snapshot["position_warning"] = bool((not busy) and tolerance_f > 0.0 and abs(error_f) > tolerance_f)
+        snapshot["position_warning"] = bool(
+            error_f is not None and (not busy) and tolerance_f > 0.0 and abs(error_f) > tolerance_f
+        )
     snapshot.update(extra)
+    snapshot["fault"] = fault_latched
+    if fault_latched:
+        snapshot["fault_latched"] = True
     return snapshot
 
 
@@ -2354,7 +3661,11 @@ class RtpaMotionBackend(MotionBackend):
         self._motor = rtpa_motor_lib.RtpaMotor(bitrate=500000)
         self._lock = threading.RLock()
         self._stepper_io_lock = threading.Lock()
+        self._capture_pose_lock = threading.Lock()
+        self._linkage_start_lock = threading.Lock()
+        self._linkage_done_lock = threading.Lock()
         self._axis_inflight: dict[str, dict[str, Any]] = {}
+        self._stepper_result_epochs: dict[str, dict[str, Any]] = {}
         self.targets = MotionTargets()
         self._turntable_speed_rpm = int(os.environ.get("RTPA_DASHBOARD_TURNTABLE_RPM", "500"))
         self._linear_speed_rpm = int(os.environ.get("RTPA_DASHBOARD_LINEAR_RPM", "500"))
@@ -2454,17 +3765,14 @@ class RtpaMotionBackend(MotionBackend):
         pan = axes[0] if len(axes) > 0 else {}
         tilt = axes[1] if len(axes) > 1 else {}
         gimbal_live = self._gimbal_heartbeat_live(gimbal)
-        linux_gimbal_live = self._linux_gimbal_enabled()
         if gimbal_live:
             gimbal_abi = "live"
-        elif linux_gimbal_live:
-            gimbal_abi = "linux-serial"
         elif not gimbal.get("available", True):
             gimbal_abi = "unavailable"
         else:
             gimbal_abi = "heartbeat-stopped"
-        pan_actual = pan_hardware_to_logical_deg(pan.get("actual_mdeg", 0)) if gimbal_live else self.targets.pan_deg
-        tilt_actual = to_deg(tilt.get("actual_mdeg", 0)) if gimbal_live else self.targets.tilt_deg
+        pan_actual = pan_hardware_to_logical_deg(pan.get("actual_mdeg", 0)) if gimbal_live else None
+        tilt_actual = to_deg(tilt.get("actual_mdeg", 0)) if gimbal_live else None
         pan_target = self.targets.pan_deg
         tilt_target = self.targets.tilt_deg
         if gimbal_live and "target_mdeg" in pan:
@@ -2492,9 +3800,9 @@ class RtpaMotionBackend(MotionBackend):
                     pan_target,
                     pan_actual,
                     "deg",
-                    bool(pan.get("enabled", 0)) if gimbal_live else linux_gimbal_live,
+                    bool(pan.get("enabled", 0)) if gimbal_live else False,
                     bool(pan.get("moving", 0)) if gimbal_live else False,
-                    False if (gimbal_live or linux_gimbal_live) else True,
+                    not gimbal_live,
                     backend=gimbal_abi,
                     position_tolerance=GIMBAL_POSITION_WARNING_DEG,
                 ),
@@ -2502,9 +3810,9 @@ class RtpaMotionBackend(MotionBackend):
                     tilt_target,
                     tilt_actual,
                     "deg",
-                    bool(tilt.get("enabled", 0)) if gimbal_live else linux_gimbal_live,
+                    bool(tilt.get("enabled", 0)) if gimbal_live else False,
                     bool(tilt.get("moving", 0)) if gimbal_live else False,
-                    False if (gimbal_live or linux_gimbal_live) else True,
+                    not gimbal_live,
                     backend=gimbal_abi,
                     position_tolerance=GIMBAL_POSITION_WARNING_DEG,
                 ),
@@ -2515,11 +3823,19 @@ class RtpaMotionBackend(MotionBackend):
     def _refresh_targets_from_hardware(self) -> None:
         snapshot = self._hardware_snapshot()
         motion = snapshot["motion"]
+
+        def actual_or(axis: str, fallback: float) -> float:
+            try:
+                value = float(motion[axis]["actual"])
+            except (KeyError, TypeError, ValueError):
+                return float(fallback)
+            return value if math.isfinite(value) else float(fallback)
+
         self.targets = MotionTargets(
-            turntable_deg=float(motion["turntable"]["actual"]),
-            height_mm=float(motion["height"]["actual"]),
-            pan_deg=float(motion["pan"]["actual"]),
-            tilt_deg=float(motion["tilt"]["actual"]),
+            turntable_deg=actual_or("turntable", self.targets.turntable_deg),
+            height_mm=actual_or("height", self.targets.height_mm),
+            pan_deg=actual_or("pan", self.targets.pan_deg),
+            tilt_deg=actual_or("tilt", self.targets.tilt_deg),
         )
 
     def _inflight_store(self) -> dict[str, dict[str, Any]]:
@@ -2535,6 +3851,33 @@ class RtpaMotionBackend(MotionBackend):
             lock = threading.Lock()
             self._stepper_io_lock = lock
         return lock
+
+    def _capture_pose_command_lock(self) -> threading.Lock:
+        with self._lock:
+            lock = getattr(self, "_capture_pose_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._capture_pose_lock = lock
+            return lock
+
+    def _linkage_start_command_lock(self) -> threading.Lock:
+        with self._lock:
+            lock = getattr(self, "_linkage_start_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._linkage_start_lock = lock
+            return lock
+
+    def _linkage_done_command_lock(self) -> threading.Lock:
+        with self._lock:
+            lock = getattr(self, "_linkage_done_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._linkage_done_lock = lock
+            return lock
+
+    def _home_command_lock(self) -> Any:
+        return self._lock
 
     @staticmethod
     def _axis_inflight_tolerance(axis: str) -> float:
@@ -2620,9 +3963,94 @@ class RtpaMotionBackend(MotionBackend):
                 last_result = last_error = mks_status = 0
             zero_invalid = axis == "height" and axis_state.get("zero_valid") is False
             hardware_fault = bool(axis_state.get("fault", False)) or self._mks_status_is_fault(mks_status)
+            result_failure = (
+                not bool(axis_state.get("result_historical", False))
+                and (self._rt_result_is_error(last_result) or self._rt_result_is_error(last_error))
+            )
+            now_ms = monotonic_ms()
+            started_ms = int(inflight.get("started_ms", 0) or 0)
+            last_progress_ms = int(inflight.get("last_progress_ms", started_ms) or started_ms)
+            try:
+                last_actual = float(inflight.get("last_actual", actual))
+            except (TypeError, ValueError):
+                last_actual = actual
+            progress_epsilon = max(0.001, self._axis_inflight_tolerance(axis) * 0.25)
+            if "last_actual" not in inflight:
+                inflight["last_actual"] = actual
+                inflight["last_progress_ms"] = now_ms
+                last_progress_ms = now_ms
+            elif abs(actual - last_actual) >= progress_epsilon:
+                inflight["last_actual"] = actual
+                inflight["last_progress_ms"] = now_ms
+                last_progress_ms = now_ms
+            stale_hardware_busy = bool(
+                hardware_busy
+                and started_ms > 0
+                and now_ms - started_ms >= MOTION_INFLIGHT_MAX_AGE_MS
+                and now_ms - last_progress_ms >= MOTION_INFLIGHT_STALL_MS
+            )
+            phase = str(inflight.get("phase") or "")
+            stop_requested_ms = int(inflight.get("stop_requested_ms", 0) or 0)
+            if (
+                hardware_busy
+                and phase in {"motion-timeout-stop-requested", "motion-timeout-stop-failed"}
+                and stop_requested_ms > 0
+                and now_ms - stop_requested_ms >= MOTION_STOPPED_CONFIRM_MS
+            ):
+                self._set_confirmed_axis_target(axis, actual)
+                store.pop(axis, None)
+                axis_state["target"] = round(actual, 3)
+                axis_state["target_requested"] = round(target, 3)
+                axis_state["error"] = round(actual - target, 4)
+                axis_state["target_confirm_pending"] = False
+                axis_state["target_confirm_reason"] = "motion-timeout-stop-timeout"
+                axis_state["position_warning"] = False
+                axis_state["fault"] = True
+                axis_state["fault_latched"] = True
+                push_event(
+                    f"{axis} remained busy after motion timeout stop request; releasing inflight as fault",
+                    level="error",
+                )
+                continue
+            if stale_hardware_busy:
+                if axis in {"turntable", "height"}:
+                    if phase not in {"motion-timeout-stop-requested", "motion-timeout-stop-failed"}:
+                        command_lock = self._stepper_command_lock()
+                        if command_lock.acquire(blocking=False):
+                            try:
+                                self._motor.stop(0 if axis == "turntable" else 1)
+                                inflight["phase"] = "motion-timeout-stop-requested"
+                                inflight["stop_requested_ms"] = now_ms
+                                push_event(
+                                    f"{axis} motion timeout; RT stop requested before releasing busy state",
+                                    level="error",
+                                )
+                            except Exception as exc:
+                                inflight["phase"] = "motion-timeout-stop-failed"
+                                inflight["stop_error"] = self._motion_error_text(exc)
+                                inflight["stop_requested_ms"] = now_ms
+                            finally:
+                                command_lock.release()
+                    axis_state["target_confirm_pending"] = True
+                    axis_state["target_confirm_reason"] = str(inflight.get("phase"))
+                continue
+            if (
+                not hardware_busy
+                and str(inflight.get("phase") or "") == "motion-timeout-stop-requested"
+            ):
+                self._set_confirmed_axis_target(axis, actual)
+                store.pop(axis, None)
+                axis_state["target"] = round(actual, 3)
+                axis_state["target_requested"] = round(target, 3)
+                axis_state["error"] = round(actual - target, 4)
+                axis_state["target_confirm_pending"] = False
+                axis_state["target_confirm_reason"] = "motion-timeout"
+                axis_state["fault"] = True
+                axis_state["fault_latched"] = True
+                continue
             failed_after_dispatch = (
                 not hardware_busy
-                and (hardware_fault or zero_invalid or last_result != 0 or last_error != 0)
+                and (hardware_fault or zero_invalid or result_failure)
             )
             if failed_after_dispatch:
                 self._set_confirmed_axis_target(axis, actual)
@@ -2639,8 +4067,12 @@ class RtpaMotionBackend(MotionBackend):
                 axis_state["position_warning"] = False
                 continue
             if not hardware_busy and abs(actual - target) <= self._axis_inflight_tolerance(axis):
-                self._set_confirmed_axis_target(axis, actual)
+                confirmed_target = target if axis == "turntable" else actual
+                self._set_confirmed_axis_target(axis, confirmed_target)
                 store.pop(axis, None)
+                axis_state["target"] = round(confirmed_target, 3)
+                axis_state["target_requested"] = round(target, 3)
+                axis_state["error"] = round(actual - target, 4)
                 axis_state["target_confirm_pending"] = False
                 axis_state["target_confirm_reason"] = "reached"
                 continue
@@ -2662,11 +4094,10 @@ class RtpaMotionBackend(MotionBackend):
                 self._set_confirmed_axis_target(axis, actual)
                 store.pop(axis, None)
                 continue
-            started_ms = int(inflight.get("started_ms", 0) or 0)
             if (
                 not hardware_busy
                 and started_ms > 0
-                and monotonic_ms() - started_ms >= MOTION_INFLIGHT_MAX_AGE_MS
+                and now_ms - started_ms >= MOTION_INFLIGHT_MAX_AGE_MS
             ):
                 self._set_confirmed_axis_target(axis, actual)
                 store.pop(axis, None)
@@ -2784,26 +4215,24 @@ class RtpaMotionBackend(MotionBackend):
         serial_tty = str(getattr(serial_gimbal, "tty", "") or "") if serial_gimbal is not None else ""
         if gimbal_live:
             gimbal_abi = "live"
-        elif linux_gimbal_live:
-            gimbal_abi = "linux-serial"
         elif not gimbal.get("available", True):
             gimbal_abi = "unavailable"
         else:
             gimbal_abi = "heartbeat-stopped"
-        pan_actual = pan_hardware_to_logical_deg(pan.get("actual_mdeg", 0)) if gimbal_live else self.targets.pan_deg
-        tilt_actual = to_deg(tilt.get("actual_mdeg", 0)) if gimbal_live else self.targets.tilt_deg
+        pan_actual = pan_hardware_to_logical_deg(pan.get("actual_mdeg", 0)) if gimbal_live else None
+        tilt_actual = to_deg(tilt.get("actual_mdeg", 0)) if gimbal_live else None
         pan_fault = (
             bool(pan_serial_last_error)
             or bool(pan_flags & RTPA_GIMBAL_AXIS_FLAG_FAULT)
             or pan_estop
-        ) if gimbal_live else (not linux_gimbal_live or bool(pan_serial_last_error))
+        ) if gimbal_live else True
         tilt_fault = (
             bool(tilt_serial_last_error)
             or bool(tilt_flags & RTPA_GIMBAL_AXIS_FLAG_FAULT)
             or tilt_estop
-        ) if gimbal_live else (not linux_gimbal_live or bool(tilt_serial_last_error))
-        pan_enabled = bool(pan.get("enabled", 0)) if gimbal_live else linux_gimbal_live
-        tilt_enabled = bool(tilt.get("enabled", 0)) if gimbal_live else linux_gimbal_live
+        ) if gimbal_live else True
+        pan_enabled = bool(pan.get("enabled", 0)) if gimbal_live else False
+        tilt_enabled = bool(tilt.get("enabled", 0)) if gimbal_live else False
         pan_moving = bool(pan.get("moving", 0)) if gimbal_live else False
         tilt_moving = bool(tilt.get("moving", 0)) if gimbal_live else False
         pan_target = self.targets.pan_deg
@@ -2812,31 +4241,54 @@ class RtpaMotionBackend(MotionBackend):
             pan_target = pan_hardware_to_logical_deg(pan.get("target_mdeg", 0))
         if gimbal_live and "target_mdeg" in tilt:
             tilt_target = to_deg(tilt.get("target_mdeg", 0))
+        stepper_command_seq = int(status.get("last_seq", 0) or 0)
+        stepper_command_ack = int(status.get("last_ack", 0) or 0)
         turntable_last_result = int(turntable.get("last_result", 0) or 0)
         turntable_last_error = int(turntable.get("last_error", 0) or 0)
         turntable_mks_status = int(turntable.get("mks_status", 0) or 0)
         turntable_can_errors = int(turntable.get("can_error_count", 0) or 0)
+        turntable_result_historical = self._stepper_result_is_historical(
+            "turntable",
+            status,
+            turntable_last_result,
+            turntable_last_error,
+        )
         turntable_fault = (
-            self._rt_result_is_error(turntable_last_result)
-            or self._rt_result_is_error(turntable_last_error)
+            (
+                not turntable_result_historical
+                and (
+                    self._rt_result_is_error(turntable_last_result)
+                    or self._rt_result_is_error(turntable_last_error)
+                )
+            )
             or self._mks_status_is_fault(turntable_mks_status)
         )
         height_last_result = int(height.get("last_result", 0) or 0)
         height_last_error = int(height.get("last_error", 0) or 0)
         height_mks_status = int(height.get("mks_status", 0) or 0)
         height_can_errors = int(height.get("can_error_count", 0) or 0)
+        height_result_historical = self._stepper_result_is_historical(
+            "height",
+            status,
+            height_last_result,
+            height_last_error,
+        )
         height_fault = (
-            self._rt_result_is_error(height_last_result)
-            or self._rt_result_is_error(height_last_error)
+            (
+                not height_result_historical
+                and (
+                    self._rt_result_is_error(height_last_result)
+                    or self._rt_result_is_error(height_last_error)
+                )
+            )
             or self._mks_status_is_fault(height_mks_status)
         )
         height_moving = bool(height.get("is_moving", 0))
         height_homing = bool(height.get("homing", 0))
         height_zero_valid = bool(height.get("zero_valid", 0))
-        stepper_command_seq = int(status.get("last_seq", 0) or 0)
-        stepper_command_ack = int(status.get("last_ack", 0) or 0)
         if (
             "height" not in self._inflight_store()
+            and not getattr(self, "_height_home_pending", None)
             and height_zero_valid
             and not height_moving
             and not height_homing
@@ -2863,6 +4315,7 @@ class RtpaMotionBackend(MotionBackend):
                     homing=bool(turntable.get("homing", 0)),
                     last_result=turntable_last_result,
                     last_error=turntable_last_error,
+                    result_historical=turntable_result_historical,
                     mks_status=turntable_mks_status,
                     can_error_count=turntable_can_errors,
                     zero_valid=bool(turntable.get("zero_valid", 0)),
@@ -2881,6 +4334,7 @@ class RtpaMotionBackend(MotionBackend):
                     homing=height_homing,
                     last_result=height_last_result,
                     last_error=height_last_error,
+                    result_historical=height_result_historical,
                     mks_status=height_mks_status,
                     can_error_count=height_can_errors,
                     zero_valid=height_zero_valid,
@@ -2930,29 +4384,39 @@ class RtpaMotionBackend(MotionBackend):
             "linkage": linkage,
         }
 
+    def _snapshot_failure(self, exc: Exception) -> dict[str, Any]:
+        push_event(f"motion backend snapshot failed: {exc}", level="error")
+        snapshot = {
+            "rtthread": {
+                "amp": "rtpa-error",
+                "shared_memory": "0x07800000 / 4 MiB",
+                "stepper_abi": "unavailable",
+                "gimbal_abi": "unavailable",
+            },
+            "motion": {
+                "turntable": axis_snapshot(self.targets.turntable_deg, self.targets.turntable_deg, "deg", False, False, True),
+                "height": axis_snapshot(self.targets.height_mm, self.targets.height_mm, "mm", False, False, True),
+                "pan": axis_snapshot(self.targets.pan_deg, self.targets.pan_deg, "deg", False, False, True),
+                "tilt": axis_snapshot(self.targets.tilt_deg, self.targets.tilt_deg, "deg", False, False, True),
+            },
+            "linkage": {"available": False, "busy": False, "error": str(exc)},
+        }
+        return self._merge_inflight_snapshot(snapshot)
+
     def snapshot(self) -> dict[str, Any]:
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            try:
+                return self._hardware_snapshot()
+            except Exception as exc:
+                return self._snapshot_failure(exc)
+        try:
             try:
                 snapshot = self._hardware_snapshot()
                 return self._reconcile_inflight_snapshot(snapshot)
             except Exception as exc:
-                push_event(f"motion backend snapshot failed: {exc}", level="error")
-                snapshot = {
-                    "rtthread": {
-                        "amp": "rtpa-error",
-                        "shared_memory": "0x07800000 / 4 MiB",
-                        "stepper_abi": "unavailable",
-                        "gimbal_abi": "unavailable",
-                    },
-                    "motion": {
-                        "turntable": axis_snapshot(self.targets.turntable_deg, self.targets.turntable_deg, "deg", False, False, True),
-                        "height": axis_snapshot(self.targets.height_mm, self.targets.height_mm, "mm", False, False, True),
-                        "pan": axis_snapshot(self.targets.pan_deg, self.targets.pan_deg, "deg", False, False, True),
-                        "tilt": axis_snapshot(self.targets.tilt_deg, self.targets.tilt_deg, "deg", False, False, True),
-                    },
-                    "linkage": {"available": False, "busy": False, "error": str(exc)},
-                }
-                return self._merge_inflight_snapshot(snapshot)
+                return self._snapshot_failure(exc)
+        finally:
+            self._lock.release()
 
     def linkage_status(self) -> dict[str, Any]:
         with self._lock:
@@ -2962,12 +4426,12 @@ class RtpaMotionBackend(MotionBackend):
                 return {"available": False, "busy": False, "error": str(exc)}
 
     def start_linkage_scan4(self) -> dict[str, Any]:
-        with self._lock:
-            try:
+        try:
+            with self._linkage_start_command_lock():
                 self._motor.linkage_start_scan4(timeout_ms=LINKAGE_SCAN_START_TIMEOUT_MS)
-                return {"ok": True, "backend": self.name, "linkage": self._read_linkage_status()}
-            except Exception as exc:
-                return {"ok": False, "backend": self.name, "error": self._motion_error_text(exc)}
+            return {"ok": True, "backend": self.name, "linkage": self.linkage_status()}
+        except Exception as exc:
+            return {"ok": False, "backend": self.name, "error": self._motion_error_text(exc)}
 
     def prepare_capture_pose(
         self,
@@ -2997,6 +4461,10 @@ class RtpaMotionBackend(MotionBackend):
             state = motion.get(axis, {}) if isinstance(motion, dict) else {}
             if not isinstance(state, dict) or "actual" not in state:
                 raise RuntimeError(f"scan capture pose {axis} feedback unavailable")
+            if axis != "height" and state.get("enabled") is not True:
+                raise RuntimeError(f"scan capture pose {axis} enabled is not true")
+            if axis == "height" and state.get("zero_valid") is not True:
+                raise RuntimeError("scan capture pose height zero_valid is false")
             return state
 
         def move_and_wait(axis: str, target: float, tolerance: float) -> None:
@@ -3038,7 +4506,7 @@ class RtpaMotionBackend(MotionBackend):
                 f"tolerance={tolerance:.3f} moving={int(bool(last.get('moving', False)))}"
             )
 
-        with self._lock:
+        with self._capture_pose_command_lock():
             current_pan = float(axis_state("pan").get("actual", 0.0) or 0.0)
             current_tilt = float(axis_state("tilt").get("actual", 0.0) or 0.0)
             pan_needs_motion = abs(current_pan - targets["pan"]) > tolerances["pan"]
@@ -3079,9 +4547,13 @@ class RtpaMotionBackend(MotionBackend):
         last_status: dict[str, Any] | None = None
         while time.monotonic() < deadline:
             status = self.linkage_status()
-            last_status = status if isinstance(status, dict) else None
             if status.get("available") is False:
+                error = str(status.get("error", "RT linkage unavailable"))
+                if "rtpa_linkage_get_status" in error and "-11" in error:
+                    time.sleep(0.05)
+                    continue
                 return {"ok": False, "error": status.get("error", "RT linkage unavailable"), "linkage": status}
+            last_status = status if isinstance(status, dict) else None
             state = int(status.get("task_state", 0) or 0)
             ready_seq = int(status.get("capture_ready_seq", 0) or 0)
             done_seq = int(status.get("capture_done_seq", 0) or 0)
@@ -3141,12 +4613,73 @@ class RtpaMotionBackend(MotionBackend):
         }
 
     def mark_linkage_capture_done(self, capture_ready_seq: int) -> dict[str, Any]:
-        with self._lock:
-            try:
-                self._motor.linkage_mark_capture_done(int(capture_ready_seq))
-                return {"ok": True, "backend": self.name, "capture_done_seq": int(capture_ready_seq)}
-            except Exception as exc:
-                return {"ok": False, "backend": self.name, "error": self._motion_error_text(exc)}
+        requested_seq = int(capture_ready_seq)
+        attempts = 0
+        last_status: dict[str, Any] = {}
+        with self._linkage_done_command_lock():
+            for attempt in range(max(0, LINKAGE_CAPTURE_DONE_RETRY_LIMIT) + 1):
+                attempts = attempt + 1
+                try:
+                    self._motor.linkage_mark_capture_done(requested_seq)
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "backend": self.name,
+                        "acknowledged": False,
+                        "attempts": attempts,
+                        "capture_ready_seq": requested_seq,
+                        "error": self._motion_error_text(exc),
+                    }
+
+                deadline = monotonic_ms() + max(1, LINKAGE_CAPTURE_DONE_ACK_TIMEOUT_MS)
+                while True:
+                    status = self.linkage_status()
+                    last_status = status if isinstance(status, dict) else {}
+                    try:
+                        done_seq = int(last_status.get("capture_done_seq", 0) or 0)
+                    except (TypeError, ValueError):
+                        done_seq = 0
+                    if done_seq >= requested_seq:
+                        return {
+                            "ok": True,
+                            "backend": self.name,
+                            "acknowledged": True,
+                            "attempts": attempts,
+                            "capture_ready_seq": requested_seq,
+                            "capture_done_seq": done_seq,
+                            "linkage": last_status,
+                        }
+                    try:
+                        state = int(last_status.get("task_state", 0) or 0)
+                    except (TypeError, ValueError):
+                        state = 0
+                    if state in {RTPA_LINKAGE_STATE_FAULT, RTPA_LINKAGE_STATE_ABORTED}:
+                        break
+                    remaining_ms = deadline - monotonic_ms()
+                    if remaining_ms <= 0:
+                        break
+                    time.sleep(min(max(1, LINKAGE_CAPTURE_DONE_POLL_MS), remaining_ms) / 1000.0)
+
+        try:
+            ready_seq = int(last_status.get("capture_ready_seq", 0) or 0)
+            done_seq = int(last_status.get("capture_done_seq", 0) or 0)
+        except (TypeError, ValueError):
+            ready_seq = done_seq = 0
+        error = (
+            "RT linkage capture_done ACK timeout"
+            f": requested_seq={requested_seq} ready_seq={ready_seq} done_seq={done_seq} "
+            f"attempts={attempts} {_format_linkage_context(last_status)}"
+        )
+        return {
+            "ok": False,
+            "backend": self.name,
+            "acknowledged": False,
+            "attempts": attempts,
+            "capture_ready_seq": requested_seq,
+            "capture_done_seq": done_seq,
+            "error": error,
+            "linkage": last_status,
+        }
 
     def _apply_targets(self, control: dict[str, Any]) -> MotionTargets:
         current = self.targets
@@ -3179,6 +4712,14 @@ class RtpaMotionBackend(MotionBackend):
     ) -> dict[str, Any]:
         hardware_target_deg = -float(target_deg) if int(axis) == 0 else float(target_deg)
         target_mdeg = int(round(hardware_target_deg * 1000.0))
+        if current_rtthread.get("gimbal_abi") != "live":
+            if self._probe_gimbal_heartbeat_live():
+                current_rtthread["gimbal_abi"] = "live"
+            else:
+                raise RuntimeError(
+                    "gimbal has no trusted position feedback; "
+                    "Linux serial send_no_reply motion is disabled"
+                )
         serial = getattr(self, "_gimbal_serial", None)
         if serial is not None and getattr(serial, "enabled", False):
             try:
@@ -3198,11 +4739,6 @@ class RtpaMotionBackend(MotionBackend):
                 if current_rtthread.get("gimbal_abi") != "live":
                     raise
 
-        if current_rtthread.get("gimbal_abi") != "live":
-            if self._probe_gimbal_heartbeat_live():
-                current_rtthread["gimbal_abi"] = "live"
-            else:
-                raise RuntimeError("gimbal ABI heartbeat stopped and Linux serial backend unavailable")
         if axis_faulted:
             push_event(
                 f"gimbal axis {axis} has a latched fault; dispatching normal move without auto clear",
@@ -3309,7 +4845,7 @@ class RtpaMotionBackend(MotionBackend):
                                 "turntable",
                                 target_angle,
                                 STEPPER_POSITION_WARNING_DEG,
-                                TURNTABLE_CONFIRM_TIMEOUT_MS,
+                                MOTION_DISPATCH_GRACE_MS,
                             )
                             confirmed_turntable, confirmed_error = self._axis_position_error(
                                 turntable_state,
@@ -3323,7 +4859,7 @@ class RtpaMotionBackend(MotionBackend):
                                 )
                             else:
                                 self._inflight_store().pop("turntable", None)
-                                self.targets.turntable_deg = normalize_turntable_angle_deg(confirmed_turntable, target_angle)
+                                self.targets.turntable_deg = normalize_turntable_angle_deg(target_angle, target_angle)
                             results["turntable"] = {
                                 "ok": True,
                                 "delta": float(delta_deg),
@@ -3567,6 +5103,12 @@ class RtpaMotionBackend(MotionBackend):
         message = str(exc)
         if "failed: 1" in message:
             return f"{message}；轴正在运动或上一条命令未完成，请等待停止后再下发"
+        if "failed: 6" in message:
+            return (
+                f"{message}；高度 HOME 禁用态坐标对齐失败："
+                "stale following-error / alignment verification failed；"
+                "CAN 通信可能仍正常，请核对 MSH F1H/3AH/31H/39H 回读"
+            )
         if "failed: 5" in message:
             serial_bus = transport == "serial" or "gimbal" in message.lower()
             if serial_bus:
@@ -3659,6 +5201,40 @@ class RtpaMotionBackend(MotionBackend):
         except (TypeError, ValueError):
             return True
 
+    def _stepper_result_is_historical(
+        self,
+        axis: str,
+        status: dict[str, Any],
+        last_result: int,
+        last_error: int,
+    ) -> bool:
+        raw_failure = self._rt_result_is_error(last_result) or self._rt_result_is_error(last_error)
+        store = getattr(self, "_stepper_result_epochs", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._stepper_result_epochs = store
+        if not raw_failure:
+            store.pop(axis, None)
+            return False
+        if "last_ack" not in status:
+            return False
+        try:
+            command_ack = int(status.get("last_ack", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        signature = (int(last_result), int(last_error))
+        record = store.get(axis)
+        if not isinstance(record, dict) or tuple(record.get("signature", ())) != signature:
+            store[axis] = {"signature": signature, "command_ack": command_ack}
+            return False
+        command_result_available = "last_result" in status or "last_error" in status
+        command_clean = (
+            command_result_available
+            and not self._rt_result_is_error(status.get("last_result", 0))
+            and not self._rt_result_is_error(status.get("last_error", 0))
+        )
+        return bool(command_clean and command_ack != int(record.get("command_ack", command_ack)))
+
     @staticmethod
     def _stepper_axis_needs_clear(axis_state: dict[str, Any]) -> bool:
         try:
@@ -3733,6 +5309,58 @@ class RtpaMotionBackend(MotionBackend):
         except (TypeError, ValueError):
             return float(fallback)
 
+    @staticmethod
+    def _command_ack_advanced(axis_state: dict[str, Any], command_ack_before: Any) -> bool:
+        if command_ack_before is None or axis_state.get("command_ack") is None:
+            return False
+        try:
+            return int(axis_state["command_ack"]) != int(command_ack_before)
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _height_home_confirmation_state(
+        cls,
+        axis_state: dict[str, Any],
+        command_ack_before: Any,
+    ) -> tuple[str, str]:
+        if not cls._command_ack_advanced(axis_state, command_ack_before):
+            return "pending", f"waiting for command_ack to advance from {command_ack_before}"
+
+        command_ack = axis_state.get("command_ack")
+        last_result = axis_state.get("last_result", 0)
+        last_error = axis_state.get("last_error", 0)
+        result_failure = (
+            not bool(axis_state.get("result_historical", False))
+            and (cls._rt_result_is_error(last_result) or cls._rt_result_is_error(last_error))
+        )
+        if axis_state.get("fault") is not False or result_failure:
+            return (
+                "failed",
+                f"height home command failed: command_ack={command_ack} "
+                f"fault={int(bool(axis_state.get('fault', False)))} "
+                f"last_result={last_result} last_error={last_error}",
+            )
+        if cls._stepper_axis_is_busy(axis_state):
+            return "pending", f"height home still running after command_ack={command_ack}"
+        if axis_state.get("zero_valid") is not True:
+            return "failed", f"height home command completed without zero_valid: command_ack={command_ack}"
+        try:
+            actual = float(axis_state["actual"])
+            tolerance = max(
+                0.001,
+                float(axis_state.get("position_tolerance", HEIGHT_POSITION_WARNING_MM) or 0.0),
+            )
+        except (KeyError, TypeError, ValueError):
+            return "failed", f"height home command returned invalid position: command_ack={command_ack}"
+        if not math.isfinite(actual) or abs(actual) > tolerance:
+            return (
+                "failed",
+                f"height home command stopped outside zero tolerance: command_ack={command_ack} "
+                f"actual={actual:.3f} tolerance={tolerance:.3f}",
+            )
+        return "completed", "height home confirmed by fresh command ACK"
+
     def _read_axis_state(self, axis: str) -> dict[str, Any]:
         snapshot = self.snapshot()
         motion = snapshot.get("motion", {})
@@ -3785,7 +5413,12 @@ class RtpaMotionBackend(MotionBackend):
 
         while True:
             now = monotonic_ms()
-            busy = self._stepper_axis_is_busy(state)
+            busy = bool(
+                state.get("is_moving", False)
+                or state.get("moving", False)
+                or state.get("homing", False)
+                or state.get("home_confirm_pending", False)
+            )
             fault = bool(state.get("fault", False))
             last_actual, last_error = self._axis_position_error(state, target, last_actual)
             target_matches = self._axis_state_target_matches(state, target, tolerance)
@@ -3818,28 +5451,53 @@ class RtpaMotionBackend(MotionBackend):
     ) -> dict[str, Any]:
         axis_name = "pan" if int(axis) == 0 else "tilt"
         result = self._dispatch_gimbal_axis(axis, target_deg, current_rtthread, axis_faulted)
-        state = self._wait_gimbal_axis_target_reached(axis_name, target_deg)
-        actual, error = self._axis_position_error(state, target_deg, target_deg)
-
-        result["actual"] = actual
-        result["error"] = error
-        result["tolerance"] = GIMBAL_POSITION_WARNING_DEG
-        result["trim_count"] = 0
-        if error <= GIMBAL_POSITION_WARNING_DEG:
-            result["state"] = "reached"
-        else:
-            result["state"] = "pending"
-            reason = str(state.get("target_confirm_reason") or "feedback pending")
-            result["note"] = (
-                f"{reason}: target={float(target_deg):.3f}deg actual={actual:.3f}deg "
-                f"error={error:.3f}deg"
+        trim_count = 0
+        while True:
+            state = self._wait_gimbal_axis_target_reached(axis_name, target_deg)
+            actual, error = self._axis_position_error(state, target_deg, target_deg)
+            busy = bool(
+                state.get("is_moving", False)
+                or state.get("moving", False)
+                or state.get("homing", False)
+                or state.get("home_confirm_pending", False)
             )
-            if bool(state.get("target_confirm_target_matched", False)):
-                result["warning"] = (
-                    f"gimbal position error {error:.3f}deg exceeds +/-{GIMBAL_POSITION_WARNING_DEG:.1f}deg "
-                    "and no automatic repeat was sent"
-                )
-        return result
+            fault = bool(state.get("fault", False))
+            target_matched = bool(state.get("target_confirm_target_matched", False))
+            if error <= GIMBAL_POSITION_WARNING_DEG:
+                result.update({
+                    "actual": actual,
+                    "error": error,
+                    "tolerance": GIMBAL_POSITION_WARNING_DEG,
+                    "trim_count": trim_count,
+                    "state": "reached",
+                })
+                return result
+            if busy or fault or not target_matched or trim_count >= max(0, GIMBAL_TRIM_RETRY_LIMIT):
+                reason = str(state.get("target_confirm_reason") or "feedback pending")
+                result.update({
+                    "actual": actual,
+                    "error": error,
+                    "tolerance": GIMBAL_POSITION_WARNING_DEG,
+                    "trim_count": trim_count,
+                    "state": "pending",
+                    "note": (
+                        f"{reason}: target={float(target_deg):.3f}deg actual={actual:.3f}deg "
+                        f"error={error:.3f}deg"
+                    ),
+                })
+                if target_matched and not busy and not fault:
+                    result["warning"] = (
+                        f"gimbal position error {error:.3f}deg exceeds "
+                        f"+/-{GIMBAL_POSITION_WARNING_DEG:.1f}deg after {trim_count} trim retries"
+                    )
+                return result
+            trim_count += 1
+            push_event(
+                f"gimbal settle retry axis={axis_name} attempt={trim_count} "
+                f"target={float(target_deg):.3f}deg actual={actual:.3f}deg error={error:.3f}deg",
+                level="warn",
+            )
+            result = self._dispatch_gimbal_axis(axis, target_deg, current_rtthread, False)
 
     def _wait_axis_target_reached(
         self,
@@ -3951,24 +5609,25 @@ class RtpaMotionBackend(MotionBackend):
         actual = self._height_actual_mm(state, self.targets.height_mm)
         raise RuntimeError(f"height axis not zeroed; run height home first: actual={actual:.3f}mm")
 
-    def _wait_height_home_confirm(self, timeout_ms: int) -> dict[str, Any]:
+    def _wait_height_home_confirm(self, command_ack_before: Any, timeout_ms: int) -> dict[str, Any]:
         deadline = monotonic_ms() + max(0, int(timeout_ms))
         state = self._read_axis_state("height")
         while monotonic_ms() <= deadline:
-            if self._height_zero_valid(state) and not self._stepper_axis_is_busy(state):
+            confirmation, detail = self._height_home_confirmation_state(state, command_ack_before)
+            if confirmation == "completed":
                 return state
+            if confirmation == "failed":
+                raise RuntimeError(detail)
             time.sleep(MOTION_DISPATCH_POLL_MS / 1000.0)
             state = self._read_axis_state("height")
-        actual = self._height_actual_mm(state, self.targets.height_mm)
-        if self._stepper_axis_is_busy(state):
-            pending = dict(state)
-            pending["home_confirm_pending"] = True
-            pending["warning"] = (
-                f"height home still running after {int(timeout_ms)}ms; "
-                "request accepted and status polling will continue"
-            )
-            return pending
-        raise RuntimeError(f"height home did not confirm zero_valid: actual={actual:.3f}mm")
+        pending = dict(state)
+        pending["home_confirm_pending"] = True
+        pending["warning"] = (
+            f"height home not yet confirmed after {int(timeout_ms)}ms; "
+            f"{self._height_home_confirmation_state(state, command_ack_before)[1]}; "
+            "status polling will continue"
+        )
+        return pending
 
     def _wait_motion_axes_ready(
         self,
@@ -4033,12 +5692,26 @@ class RtpaMotionBackend(MotionBackend):
             return False
         if not bool(axis_state.get("enabled", False)):
             return False
-        for key in ("serial_last_error", "serial_error_count"):
-            try:
-                if int(axis_state.get(key, 0) or 0) != 0:
-                    return False
-            except (TypeError, ValueError):
+        backend = axis_state.get("backend")
+        if backend is not None and str(backend).lower() != "live":
+            return False
+        if bool(axis_state.get("position_stale", False) or axis_state.get("feedback_stale", False)):
+            return False
+        try:
+            if int(axis_state.get("serial_last_error", 0) or 0) != 0:
                 return False
+            flags = int(axis_state.get("flags", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if flags & (RTPA_GIMBAL_AXIS_FLAG_FAULT | RTPA_GIMBAL_AXIS_FLAG_ESTOP):
+            return False
+        try:
+            actual = float(axis_state["actual"])
+            target = float(axis_state.get("target", actual))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not math.isfinite(actual) or not math.isfinite(target):
+            return False
         return True
 
     def _low_height_manual_block_reasons(
@@ -4059,9 +5732,23 @@ class RtpaMotionBackend(MotionBackend):
         pan_trusted = self._gimbal_axis_trusted(pan_state)
         tilt_trusted = self._gimbal_axis_trusted(tilt_state)
 
-        tilt_for_pan = targets.tilt_deg if requested_axes.get("tilt") else tilt_actual
+        try:
+            tilt_reported_target = float(tilt_state.get("target", tilt_actual))
+        except (TypeError, ValueError):
+            tilt_reported_target = tilt_actual
+        if not math.isfinite(tilt_reported_target):
+            tilt_reported_target = tilt_actual
+        requested_tilt_high = bool(
+            requested_axes.get("tilt")
+            and targets.tilt_deg >= GIMBAL_HIGH_TILT_MIN_DEG
+        )
+        high_tilt_pan_guard_active = bool(
+            (tilt_trusted and tilt_actual >= GIMBAL_HIGH_TILT_RELEASE_DEG)
+            or tilt_reported_target >= GIMBAL_HIGH_TILT_MIN_DEG
+            or requested_tilt_high
+        )
         pan_for_tilt = targets.pan_deg if requested_axes.get("pan") else pan_actual
-        if requested_axes.get("pan") and tilt_for_pan >= GIMBAL_HIGH_TILT_MIN_DEG:
+        if requested_axes.get("pan") and high_tilt_pan_guard_active:
             if not tilt_trusted:
                 reasons["pan"] = "高 Tilt 防撞：Tilt 轴离线或故障，禁止 Pan 运动"
             elif (
@@ -4069,15 +5756,18 @@ class RtpaMotionBackend(MotionBackend):
                 or abs(targets.pan_deg) > GIMBAL_HIGH_TILT_PAN_LIMIT_DEG
             ):
                 reasons["pan"] = (
-                    f"高 Tilt 防撞：Tilt >= {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 时 "
-                    f"Pan 必须保持在中心 ±{GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:.0f}°，请先将 Tilt 降到 60°"
+                    f"高 Tilt 防撞：Tilt 实际角度达到 {GIMBAL_HIGH_TILT_RELEASE_DEG:.0f}°，"
+                    f"或当前/请求目标达到 {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 时，"
+                    f"Pan 必须保持在中心 ±{GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:.0f}°；"
+                    f"仅在 Tilt 实际角度低于 {GIMBAL_HIGH_TILT_RELEASE_DEG:.0f}° 且"
+                    f"当前/请求目标低于 {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 后释放"
                 )
         if requested_axes.get("tilt") and targets.tilt_deg >= GIMBAL_HIGH_TILT_MIN_DEG:
             if not pan_trusted:
                 reasons["tilt"] = "高 Tilt 防撞：Pan 轴离线或故障，禁止继续抬升 Tilt"
             elif abs(pan_for_tilt) > GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:
                 reasons["tilt"] = (
-                    f"高 Tilt 防撞：Tilt 升到 {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 以上前，"
+                    f"高 Tilt 防撞：请求 Tilt 目标达到 {GIMBAL_HIGH_TILT_MIN_DEG:.0f}° 或以上时，"
                     f"请先让 Pan 回到中心 ±{GIMBAL_HIGH_TILT_PAN_LIMIT_DEG:.0f}°"
                 )
 
@@ -4088,13 +5778,15 @@ class RtpaMotionBackend(MotionBackend):
             reasons["pan"] = "低位防撞：Tilt 轴离线或故障，禁止云台 Pan 运动"
         if requested_axes.get("tilt"):
             tilt_target = targets.tilt_deg
-            if tilt_target <= GIMBAL_SAFE_TILT_EPS_DEG and abs(pan_actual) > GIMBAL_SAFE_PAN_LIMIT_DEG:
+            if tilt_target < GIMBAL_SAFE_TILT_MIN_DEG:
+                reasons["tilt"] = f"低位防撞：Tilt 目标低于 {GIMBAL_SAFE_TILT_MIN_DEG:.1f}°，危险请求已拒绝"
+            elif tilt_target <= GIMBAL_SAFE_TILT_EPS_DEG and abs(pan_actual) > GIMBAL_SAFE_PAN_LIMIT_DEG:
                 reasons["tilt"] = "低位防撞：Pan 超出 +/-30°，禁止 Tilt 下压到接近 0°"
         if requested_axes.get("height") and height_target <= GIMBAL_SAFE_HEIGHT_MAX_MM:
             if not tilt_trusted:
                 reasons["height"] = "低位防撞：Tilt 轴离线或故障，禁止高度轴下降到 20mm 以下"
             elif tilt_actual < GIMBAL_SAFE_TILT_MIN_DEG:
-                reasons["height"] = "低位防撞：Tilt 小于 0°，禁止高度轴下降到 20mm 以下"
+                reasons["height"] = f"低位防撞：Tilt 小于 {GIMBAL_SAFE_TILT_MIN_DEG:.1f}°，禁止高度轴下降到 20mm 以下"
             elif tilt_actual <= GIMBAL_SAFE_TILT_EPS_DEG and abs(pan_actual) > GIMBAL_SAFE_PAN_LIMIT_DEG:
                 reasons["height"] = "低位防撞：Tilt 接近 0° 且 Pan 超出 +/-30°，禁止高度轴下降"
         return reasons
@@ -4232,7 +5924,12 @@ class RtpaMotionBackend(MotionBackend):
             detail = f"{self._motion_error_text(exc)}; {context}"
             return False, detail
 
-    def apply_control(self, control: dict[str, Any]) -> dict[str, Any]:
+    def apply_control(
+        self,
+        control: dict[str, Any],
+        *,
+        require_safe_snapshot: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             next_targets = self._apply_targets(control)
             results: dict[str, Any] = {}
@@ -4244,18 +5941,33 @@ class RtpaMotionBackend(MotionBackend):
                 "pan": "pan" in control,
                 "tilt": "tilt" in control,
             }
+            strict_linkage_error = ""
+            if require_safe_snapshot and (requested_axes["pan"] or requested_axes["tilt"]):
+                try:
+                    final_linkage = self._read_linkage_status()
+                except Exception as exc:
+                    final_linkage = {"available": False, "busy": False, "error": str(exc)}
+                if final_linkage.get("available") is not True:
+                    strict_linkage_error = (
+                        "linkage status unavailable before dispatch: "
+                        f"{final_linkage.get('error') or 'unknown status'}"
+                    )
+                elif _linkage_is_busy(final_linkage):
+                    strict_linkage_error = "linkage became busy before dispatch"
             stepper_requested = requested_axes["turntable"] or requested_axes["height"]
             stepper_live = self._probe_stepper_heartbeat_live() if stepper_requested else True
+            snapshot_error = ""
             try:
                 current_snapshot = self.snapshot()
                 requested_motion_axes = tuple(axis for axis, requested in requested_axes.items() if requested)
                 current_snapshot, busy_messages = self._wait_motion_axes_ready(requested_motion_axes, current_snapshot)
                 current_motion = current_snapshot.get("motion", {})
                 current_rtthread = current_snapshot.get("rtthread", {})
-            except Exception:
+            except Exception as exc:
                 current_motion = {}
                 current_rtthread = {}
                 busy_messages = []
+                snapshot_error = str(exc) or exc.__class__.__name__
 
             busy_axis_messages = {
                 message.partition(": ")[0]: message.partition(": ")[2] or message
@@ -4267,17 +5979,37 @@ class RtpaMotionBackend(MotionBackend):
                         f"{axis} axis target confirmation pending: "
                         f"{inflight.get('phase') or 'feedback pending'}"
                     )
-            next_targets, safety_warnings = self._project_gimbal_targets_for_safety(
-                next_targets,
-                current_motion,
-                requested_axes,
-            )
-            warnings.extend(safety_warnings)
             safety_block_reasons = self._low_height_manual_block_reasons(
                 next_targets,
                 current_motion,
                 requested_axes,
             )
+            if require_safe_snapshot and snapshot_error:
+                reason = f"motion snapshot unavailable before dispatch: {snapshot_error}"
+                for axis in ("pan", "tilt"):
+                    if requested_axes[axis]:
+                        safety_block_reasons[axis] = reason
+            if strict_linkage_error:
+                for axis in ("pan", "tilt"):
+                    if requested_axes[axis]:
+                        safety_block_reasons[axis] = strict_linkage_error
+            projection_axes = {
+                axis: requested and axis not in safety_block_reasons
+                for axis, requested in requested_axes.items()
+            }
+            next_targets, safety_warnings = self._project_gimbal_targets_for_safety(
+                next_targets,
+                current_motion,
+                projection_axes,
+            )
+            warnings.extend(safety_warnings)
+            projected_block_reasons = self._low_height_manual_block_reasons(
+                next_targets,
+                current_motion,
+                requested_axes,
+            )
+            for axis, reason in projected_block_reasons.items():
+                safety_block_reasons.setdefault(axis, reason)
 
             stepper_message = "RT-Thread heartbeat stopped; restart AMP firmware or reboot board"
 
@@ -4437,7 +6169,7 @@ class RtpaMotionBackend(MotionBackend):
                                 "turntable",
                                 next_targets.turntable_deg,
                                 STEPPER_POSITION_WARNING_DEG,
-                                TURNTABLE_CONFIRM_TIMEOUT_MS,
+                                MOTION_DISPATCH_GRACE_MS,
                             )
                             confirmed_turntable, confirmed_error = self._axis_position_error(
                                 turntable_state,
@@ -4537,7 +6269,7 @@ class RtpaMotionBackend(MotionBackend):
                 pan_deg=retained_target("pan", next_targets.pan_deg, self.targets.pan_deg),
                 tilt_deg=retained_target("tilt", next_targets.tilt_deg, self.targets.tilt_deg),
             )
-            snapshot = self.snapshot()
+            snapshot = {"motion": current_motion} if require_safe_snapshot and snapshot_error else self.snapshot()
             payload = {
                 "ok": not errors,
                 "backend": self.name,
@@ -4564,16 +6296,22 @@ class RtpaMotionBackend(MotionBackend):
             mks_status = int(axis_state.get("mks_status", 0) or 0)
         except (TypeError, ValueError):
             return True
-        return (
-            self._rt_result_is_error(last_result)
-            or self._rt_result_is_error(last_error)
-            or self._mks_status_is_fault(mks_status)
+        result_failure = (
+            not bool(axis_state.get("result_historical", False))
+            and (
+                self._rt_result_is_error(last_result)
+                or self._rt_result_is_error(last_error)
+            )
         )
+        return result_failure or self._mks_status_is_fault(mks_status)
 
     def _home_stepper_axis(self, axis: str, motor: int, axis_state: dict[str, Any] | None = None) -> dict[str, Any]:
         current_ma = self._home_current_ma if axis == "height" else 0
         offset_counts = self._home_offset_counts if axis == "height" else 0
-        if self._stepper_axis_needs_clear(axis_state):
+        # Height HOME performs its own fresh RT-side safety/driver preflight.
+        # A stale Linux fault snapshot must not block the physical hard-stop HOME
+        # with a second 8C clear transaction before the HOME command is dispatched.
+        if axis != "height" and self._stepper_axis_needs_clear(axis_state):
             try:
                 self._clear_stepper_fault(axis, motor)
             except Exception as exc:
@@ -4582,38 +6320,75 @@ class RtpaMotionBackend(MotionBackend):
                     level="error",
                 )
                 raise RuntimeError(f"{axis} home fault clear failed: {self._motion_error_text(exc)}") from exc
-        self._motor.home(motor, current_ma=current_ma, offset_counts=offset_counts, timeout_ms=self._move_timeout_ms)
+        axis_state = axis_state if isinstance(axis_state, dict) else {}
+        command_ack_before = axis_state.get("command_ack") if axis == "height" else None
+        rollback_actual = float(self.targets.height_mm)
+        if (
+            axis == "height"
+            and axis_state.get("fault") is False
+            and axis_state.get("zero_valid") is True
+        ):
+            candidate = self._height_actual_mm(axis_state, rollback_actual)
+            if math.isfinite(candidate):
+                rollback_actual = candidate
         if axis == "height":
-            confirmed = self._wait_height_home_confirm(HEIGHT_HOME_WEB_CONFIRM_TIMEOUT_MS)
-            self.targets.height_mm = self._height_actual_mm(confirmed, 0.0)
-            if confirmed.get("home_confirm_pending"):
-                self.targets.height_mm = 0.0
-                return {
-                    "ok": True,
-                    "target": 0.0,
-                    "actual": self._height_actual_mm(confirmed, 0.0),
-                    "mode": "home",
+            self._height_home_pending = {
+                "command_ack_before": command_ack_before,
+                "rollback_actual": rollback_actual,
+            }
+
+        try:
+            self._motor.home(motor, current_ma=current_ma, offset_counts=offset_counts, timeout_ms=self._move_timeout_ms)
+            if axis != "height":
+                return {"ok": True, "target": 0.0, "mode": "home"}
+
+            confirmed = self._wait_height_home_confirm(
+                command_ack_before,
+                HEIGHT_HOME_WEB_CONFIRM_TIMEOUT_MS,
+            )
+            confirmation, detail = self._height_home_confirmation_state(confirmed, command_ack_before)
+            common = {
+                "ok": True,
+                "accepted": True,
+                "dispatched": True,
+                "target": 0.0,
+                "actual": self._height_actual_mm(confirmed, rollback_actual),
+                "mode": "home",
+                "command_ack_before": command_ack_before,
+                "command_ack": confirmed.get("command_ack"),
+                "rollback_actual": rollback_actual,
+            }
+            if confirmation == "failed":
+                raise RuntimeError(detail)
+            if confirmation != "completed":
+                common.update({
                     "state": "pending",
                     "home_confirm": "pending",
                     "warning": str(
                         confirmed.get(
                             "warning",
-                            "height home is still running; status polling will continue",
+                            "height home is awaiting a fresh command ACK and zero confirmation",
                         )
                     ),
-                }
-            if confirmed.get("zero_sync_pending"):
-                self.targets.height_mm = 0.0
-                return {
-                    "ok": True,
-                    "target": 0.0,
-                    "actual": 0.0,
-                    "mode": "home",
-                    "state": "pending",
-                    "zero_sync": "pending",
-                    "warning": "zero_valid pending after height home; current position treated as 0mm",
-                }
-        return {"ok": True, "target": 0.0, "mode": "home"}
+                })
+                if confirmed.get("zero_sync_pending"):
+                    common["zero_sync"] = "pending"
+                return common
+
+            actual = self._height_actual_mm(confirmed, 0.0)
+            self.targets.height_mm = actual
+            self._height_home_pending = None
+            common.update({
+                "actual": actual,
+                "state": "completed",
+                "zero_valid": True,
+            })
+            return common
+        except Exception:
+            if axis == "height":
+                self.targets.height_mm = rollback_actual
+                self._height_home_pending = None
+            raise
 
     def _prepare_height_home_gimbal(
         self,
@@ -4632,7 +6407,7 @@ class RtpaMotionBackend(MotionBackend):
             tilt_target = float(tilt.get("target", tilt_actual))
         except (TypeError, ValueError):
             tilt_target = tilt_actual
-        if tilt_actual >= GIMBAL_SAFE_TILT_MIN_DEG and tilt_target >= GIMBAL_SAFE_TILT_MIN_DEG:
+        if tilt_actual >= HEIGHT_HOME_SAFE_TILT_MIN_DEG and tilt_target >= HEIGHT_HOME_SAFE_TILT_MIN_DEG:
             return None
 
         target = max(HEIGHT_HOME_SAFE_TILT_DEG, GIMBAL_POSITION_WARNING_DEG + 0.1)
@@ -4651,7 +6426,7 @@ class RtpaMotionBackend(MotionBackend):
         if (
             bool(confirmed.get("moving", False))
             or bool(confirmed.get("fault", False))
-            or actual < GIMBAL_SAFE_TILT_MIN_DEG
+            or actual < HEIGHT_HOME_SAFE_TILT_MIN_DEG
         ):
             raise RuntimeError(
                 f"height home safety correction failed: tilt target={target:.3f}deg "
@@ -4680,7 +6455,7 @@ class RtpaMotionBackend(MotionBackend):
         axes: tuple[str, ...],
         emit_events: bool = True,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._home_command_lock():
             stepper_live = self._probe_stepper_heartbeat_live()
             stepper_message = "RT-Thread heartbeat stopped; restart AMP firmware or reboot board"
             if not stepper_live and "height" in axes:
@@ -4719,6 +6494,7 @@ class RtpaMotionBackend(MotionBackend):
 
             gimbal_live = current_rtthread.get("gimbal_abi") == "live"
             prehomed_gimbal_axes: set[str] = set()
+            gimbal_home_block_reasons: list[str] = []
 
             def home_gimbal_axis(axis_name: str, axis_id: int) -> None:
                 if gimbal_live or self._linux_gimbal_enabled():
@@ -4749,6 +6525,81 @@ class RtpaMotionBackend(MotionBackend):
                 if "tilt" in axes:
                     home_gimbal_axis("tilt", 1)
                 if prehomed_gimbal_axes:
+                    for axis_name in ("pan", "tilt"):
+                        if axis_name not in prehomed_gimbal_axes:
+                            continue
+                        try:
+                            confirmed = self._wait_gimbal_axis_target_reached(
+                                axis_name,
+                                0.0,
+                                timeout_ms=HEIGHT_HOME_GIMBAL_CONFIRM_TIMEOUT_MS,
+                            )
+                            actual, error = self._axis_position_error(confirmed, 0.0, 0.0)
+                            busy = bool(
+                                confirmed.get("is_moving", False)
+                                or confirmed.get("moving", False)
+                                or confirmed.get("homing", False)
+                                or confirmed.get("home_confirm_pending", False)
+                            )
+                            fault = bool(confirmed.get("fault", False))
+                            pending = bool(confirmed.get("target_confirm_pending", False))
+                            height_state = current_motion.get("height", {})
+                            height_actual = self._actual_axis_value(height_state, self.targets.height_mm)
+                            settled = _gimbal_home_axis_settled(
+                                axis_name=axis_name,
+                                target_deg=0.0,
+                                actual_deg=actual,
+                                height_mm=height_actual,
+                                busy=busy,
+                                fault=fault,
+                                pending=pending,
+                                target_matched=bool(confirmed.get("target_confirm_target_matched", False)),
+                            )
+                            if not settled:
+                                reason = (
+                                    f"{axis_name} gimbal home did not settle: target=0.000deg "
+                                    f"actual={actual:.3f}deg error={error:.3f}deg "
+                                    f"busy={int(busy)} fault={int(fault)} pending={int(pending)}"
+                                )
+                                prior = dict(results.get(axis_name, {}))
+                                prior.update(confirmed)
+                                prior.update({"ok": False, "error": reason, "mode": "home"})
+                                results[axis_name] = prior
+                                errors.append(reason)
+                                gimbal_home_block_reasons.append(reason)
+                            else:
+                                prior = dict(results.get(axis_name, {}))
+                                prior.update(confirmed)
+                                prior.update(
+                                    {
+                                        "ok": True,
+                                        "actual": actual,
+                                        "error_deg": error,
+                                        "state": "reached",
+                                        "mode": "home",
+                                    }
+                                )
+                                results[axis_name] = prior
+                                if axis_name == "pan":
+                                    self.targets.pan_deg = actual
+                                else:
+                                    self.targets.tilt_deg = actual
+                        except Exception as exc:
+                            reason = (
+                                f"{axis_name} gimbal home did not settle: "
+                                f"{self._motion_error_text(exc, transport='serial')}"
+                            )
+                            prior = dict(results.get(axis_name, {}))
+                            prior.update({"ok": False, "error": reason, "mode": "home"})
+                            results[axis_name] = prior
+                            errors.append(reason)
+                            gimbal_home_block_reasons.append(reason)
+
+                for axis_name in ("pan", "tilt"):
+                    if axis_name in axes and axis_name not in prehomed_gimbal_axes:
+                        gimbal_home_block_reasons.append(f"{axis_name} gimbal home dispatch failed")
+
+                if prehomed_gimbal_axes:
                     try:
                         current_snapshot = self.snapshot()
                         current_rtthread = current_snapshot.get("rtthread", {})
@@ -4759,6 +6610,12 @@ class RtpaMotionBackend(MotionBackend):
             if "height" in axes:
                 if not stepper_live:
                     mark_stepper_unavailable("height")
+                elif gimbal_home_block_reasons:
+                    message = "gimbal home did not settle before height home: " + "; ".join(
+                        gimbal_home_block_reasons
+                    )
+                    results["height"] = {"ok": False, "target": 0.0, "error": message}
+                    errors.append(f"height: {message}")
                 elif group_home:
                     ok, message = self._probe_stepper_axis_available("height", 1, current_motion.get("height", {}))
                     if not ok:
@@ -4767,7 +6624,7 @@ class RtpaMotionBackend(MotionBackend):
                             + message,
                             level="warn",
                         )
-                if not stepper_live:
+                if not stepper_live or gimbal_home_block_reasons:
                     pass
                 elif axis_moving("height"):
                     message = self._stepper_axis_busy_reason("height", current_motion.get("height", {})) or "height axis moving"
@@ -4844,6 +6701,18 @@ class RtpaMotionBackend(MotionBackend):
                 else:
                     results["tilt"] = {"ok": False, "target": 0.0, "skipped": "gimbal ABI unavailable"}
                     errors.append("tilt: gimbal ABI unavailable")
+
+            for axis, result in results.items():
+                if not isinstance(result, dict) or not result.get("skipped"):
+                    continue
+                state = str(result.get("state") or "").strip().lower()
+                if state in {"busy", "pending"}:
+                    continue
+                message = str(result.get("error") or result["skipped"])
+                result["ok"] = False
+                result["error"] = message
+                if not any(error.startswith(f"{axis}:") for error in errors):
+                    errors.append(f"{axis}: {message}")
 
             snapshot = self.snapshot()
             payload = {
@@ -4973,7 +6842,11 @@ def create_capture_service() -> Any:
         if _capture_service_import_error:
             reason = f"{reason}: {_capture_service_import_error}"
         return CaptureServiceUnavailable(reason)
-    return FourAngleCaptureService(xtion_dir=XTion_DIR, motion_backend=motion_backend)
+    return FourAngleCaptureService(
+        xtion_dir=XTion_DIR,
+        motion_backend=motion_backend,
+        allow_geometry_measurement=True,
+    )
 
 
 capture_service = CaptureServiceUnavailable("probe-only mode") if _PROBE_ONLY else create_capture_service()
@@ -5027,14 +6900,17 @@ def read_status() -> dict[str, Any]:
             "error": "motion backend does not expose MSH console log",
         }
     mark_timing("msh_console")
-    camera_status = camera_monitor.poll()
+    camera_snapshot = getattr(camera_monitor, "snapshot", None)
+    camera_status = camera_snapshot() if callable(camera_snapshot) else camera_monitor.poll()
     mark_timing("camera_poll")
     stream = dict(camera_status.get("raw") or {})
     stream_width = int(stream.get("output_width") or stream.get("source_width") or 640)
     stream_height = int(stream.get("output_height") or stream.get("source_height") or 480)
     stream_fps = float(stream.get("fps") or 0.0)
     stream_backend = str(stream.get("backend") or "cpp-rga-mpp")
-    if camera_status.get("state") == "offline":
+    if camera_status.get("state") == "dmesg_window_unavailable":
+        stream_label = str(camera_status.get("reason") or DMESG_WINDOW_UNAVAILABLE_REASON)
+    elif camera_status.get("state") == "offline":
         stream_label = "摄像头离线，显示 logo"
     elif camera_status.get("state") == "stale":
         stream_label = f"{stream_backend} {stream_width}x{stream_height}，画面停滞"
@@ -5053,6 +6929,7 @@ def read_status() -> dict[str, Any]:
     vision_media = read_vision_media(camera_status)
     mark_timing("vision_media")
     roi = estimate_turntable_roi(VISION_MEDIA["rgb"], VISION_MEDIA["depth"], camera_status)
+    roi = _project_turntable_cylinder_roi(roi, motion_snapshot.get("motion", {}))
     mark_timing("vision_roi")
     capture_status = capture_service.status()
     mark_timing("capture_status")
@@ -5070,7 +6947,9 @@ def read_status() -> dict[str, Any]:
             motion_snapshot.get("safety")
             or {"emergency_stop": False, "available": False, "source": "unavailable"}
         ),
+        "motion_limits": motion_limits_snapshot(),
         "linkage": linkage_status,
+        "background_action": background_action_runner.status_snapshot(),
         "vision": {
             "camera": "Xtion Pro Live",
             "rgb_mode": stream_label,
@@ -5090,8 +6969,15 @@ def read_status() -> dict[str, Any]:
     return status
 
 
-def _apply_preset_control(action: str) -> dict[str, Any] | None:
-    snapshot = motion_backend.snapshot()["motion"]
+def _apply_preset_control(
+    action: str,
+    *,
+    backend: MotionBackend | None = None,
+    warnings: list[str] | None = None,
+    clamped_axes: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any] | None:
+    selected_backend = backend or motion_backend
+    snapshot = selected_backend.snapshot()["motion"]
     turntable_relative_presets = {
         "turntable-rel--10": -10.0,
         "turntable-rel-10": 10.0,
@@ -5115,7 +7001,11 @@ def _apply_preset_control(action: str) -> dict[str, Any] | None:
         if abs(delta) <= 1e-9:
             return {"pan": 0.0}
         current = float(snapshot.get("pan", {}).get("actual", 0.0))
-        return {"pan": clamp_value(current + delta, PAN_MIN_DEG, PAN_MAX_DEG, current)}
+        return normalize_control_payload(
+            {"pan": current + delta},
+            warnings=warnings,
+            clamped_axes=clamped_axes,
+        )
     if action.startswith("tilt-"):
         try:
             delta = float(action.split("-", 1)[1])
@@ -5124,7 +7014,11 @@ def _apply_preset_control(action: str) -> dict[str, Any] | None:
         if abs(delta) <= 1e-9:
             return {"tilt": 0.0}
         current = float(snapshot.get("tilt", {}).get("actual", 0.0))
-        return {"tilt": clamp_value(current + delta, TILT_MIN_DEG, TILT_MAX_DEG, current)}
+        return normalize_control_payload(
+            {"tilt": current + delta},
+            warnings=warnings,
+            clamped_axes=clamped_axes,
+        )
     if action in turntable_relative_presets:
         return {"turntable_relative": turntable_relative_presets[action]}
     if action.startswith("turntable-"):
@@ -5156,8 +7050,9 @@ def _motion_action_requires_linkage_idle(action: str) -> bool:
     return action.startswith(("gimbal-", "tilt-", "turntable-"))
 
 
-def _read_linkage_status() -> dict[str, Any]:
-    status_fn = getattr(motion_backend, "linkage_status", None)
+def _read_linkage_status(backend: MotionBackend | None = None) -> dict[str, Any]:
+    selected_backend = backend or motion_backend
+    status_fn = getattr(selected_backend, "linkage_status", None)
     if callable(status_fn):
         try:
             status = status_fn()
@@ -5167,7 +7062,7 @@ def _read_linkage_status() -> dict[str, Any]:
             return {"available": False, "busy": False, "error": str(exc)}
 
     try:
-        snapshot = motion_backend.snapshot()
+        snapshot = selected_backend.snapshot()
     except Exception:
         return {"available": False, "busy": False}
 
@@ -5188,11 +7083,32 @@ def _linkage_is_busy(status: dict[str, Any]) -> bool:
     return state in LINKAGE_BUSY_STATES
 
 
-def _reject_if_linkage_busy(action: str) -> dict[str, Any] | None:
+def _reject_if_linkage_busy(
+    action: str,
+    *,
+    backend: MotionBackend | None = None,
+    require_available: bool = False,
+) -> dict[str, Any] | None:
     if not _motion_action_requires_linkage_idle(action):
         return None
 
-    linkage = _read_linkage_status()
+    selected_backend = backend or motion_backend
+    linkage = _read_linkage_status(selected_backend)
+    if require_available and linkage.get("available") is not True:
+        detail = str(linkage.get("error") or "linkage status unavailable")
+        message = f"联动状态不可用，运动已阻断: {detail}"
+        push_event(f"motion blocked because linkage status is unavailable: {action}: {detail}", level="warn")
+        return {
+            "ok": False,
+            "accepted": False,
+            "dispatched": False,
+            "action": action,
+            "backend": selected_backend.name,
+            "state": "blocked",
+            "error": message,
+            "errors": [message],
+            "linkage": linkage,
+        }
     if not _linkage_is_busy(linkage):
         return None
 
@@ -5200,8 +7116,10 @@ def _reject_if_linkage_busy(action: str) -> dict[str, Any] | None:
     push_event(f"manual motion rejected during linkage: {action}", level="warn")
     return {
         "ok": False,
+        "accepted": False,
+        "dispatched": False,
         "action": action,
-        "backend": motion_backend.name,
+        "backend": selected_backend.name,
         "state": "busy",
         "error": message,
         "warning": message,
@@ -5258,6 +7176,8 @@ def _reject_if_motion_axes_busy(action: str, axes: tuple[str, ...]) -> dict[str,
     push_event(f"manual motion rejected while axis busy: {action} - {message}", level="warn")
     return {
         "ok": True,
+        "accepted": False,
+        "dispatched": False,
         "action": action,
         "backend": motion_backend.name,
         "state": "busy",
@@ -5282,14 +7202,95 @@ def _run_scan_four_angles_action(action: str) -> dict[str, Any]:
             "camera_status": camera_status,
             "linkage_started": False,
         }
-    stop_camera_stream_for_capture()
-    try:
-        response = capture_service.scan_four_angles()
-    finally:
-        set_camera_stream_paused_for_capture(False)
-        restart_camera_stream("four-angle capture finished", {})
+    restart_result: dict[str, Any]
+    with _camera_process_lock:
+        stop_camera_stream_for_capture()
+        try:
+            response = capture_service.scan_four_angles()
+        finally:
+            set_camera_stream_paused_for_capture(False)
+            try:
+                raw_restart_result = restart_camera_stream("four-angle capture finished", {})
+                restart_result = raw_restart_result if isinstance(raw_restart_result, dict) else {
+                    "ok": False,
+                    "message": "camera restart returned an invalid result",
+                }
+            except Exception as exc:
+                restart_result = {"ok": False, "message": str(exc)}
     response["action"] = action
     response["backend"] = motion_backend.name
+    response["camera_restart"] = restart_result
+    if not bool(restart_result.get("ok")):
+        restart_message = str(restart_result.get("message") or "camera stream restart failed")
+        recovery_error = f"camera stream recovery failed: {restart_message}"
+        capture_error = str(response.get("error") or "")
+        response["ok"] = False
+        response["state"] = "error"
+        response["camera_restart_failed"] = True
+        response["camera_restart_error"] = restart_message
+        response["error"] = f"{capture_error}; {recovery_error}" if capture_error else recovery_error
+        capture_status_fn = getattr(capture_service, "status", None)
+        try:
+            current_capture = capture_status_fn() if callable(capture_status_fn) else {}
+        except Exception:
+            current_capture = {}
+        capture_status = dict(current_capture) if isinstance(current_capture, dict) else {}
+        capture_status.update({
+            "busy": False,
+            "state": "error",
+            "step": "camera-restart-failed",
+            "angle_deg": None,
+            "session_dir": str(response.get("session_dir") or capture_status.get("session_dir") or ""),
+            "error": response["error"],
+            "camera_restart": restart_result,
+        })
+        response["capture"] = capture_status
+        set_capture_state = getattr(capture_service, "_set_state", None)
+        if callable(set_capture_state):
+            state_updates = {
+                key: capture_status[key]
+                for key in ("busy", "state", "step", "angle_deg", "session_dir", "error", "camera_restart")
+            }
+            try:
+                capture_lock = getattr(capture_service, "_lock", None)
+                if capture_lock is None:
+                    set_capture_state(**state_updates)
+                else:
+                    with capture_lock:
+                        set_capture_state(**state_updates)
+            except Exception as exc:
+                push_event(f"capture status update failed after camera recovery failure: {exc}", level="warn")
+        push_event(recovery_error, level="error")
+    response_state = str(response.get("state") or "").strip().lower()
+    measurement_unavailable = not response.get("camera_restart_failed") and (
+        response_state in {"unavailable", "diagnostic_only"}
+        or (
+            response.get("ok") is True
+            and response.get("final_result_available") is False
+        )
+    )
+    if measurement_unavailable:
+        data = measurement_cache.get(force=True)
+        merge = response.get("merge") if isinstance(response.get("merge"), dict) else {}
+        unavailable_reason = str(
+            response.get("error")
+            or response.get("final_result_reason")
+            or merge.get("final_result_reason")
+            or merge.get("reason")
+            or merge.get("error")
+            or "geometry measurement unavailable"
+        )
+        response["ok"] = False
+        response["measurement"] = data
+        response["measurement_available"] = False
+        response["final_result_available"] = False
+        response["state"] = "unavailable"
+        response["error"] = unavailable_reason
+        push_event(
+            f"four-angle capture completed but measurement unavailable: {response['error']}",
+            level="warn",
+        )
+        return response
     if response.get("ok") is False:
         push_event(f"four-angle capture failed: {response.get('error', 'unknown error')}", level="error")
         return response
@@ -5328,13 +7329,82 @@ def _wait_background_home_completion(response: dict[str, Any]) -> dict[str, Any]
 
     deadline = monotonic_ms() + HEIGHT_HOME_BACKGROUND_CONFIRM_TIMEOUT_MS
     latest_snapshot: dict[str, Any] = {}
+    last_details: dict[str, str] = {}
+
+    def settle_height_target(item: dict[str, Any], actual: float | None = None) -> None:
+        targets = getattr(motion_backend, "targets", None)
+        if targets is not None and hasattr(targets, "height_mm"):
+            fallback = float(getattr(targets, "height_mm", 0.0))
+            value = item.get("rollback_actual", fallback) if actual is None else actual
+            try:
+                value_f = float(value)
+            except (TypeError, ValueError):
+                value_f = fallback
+            if math.isfinite(value_f):
+                targets.height_mm = clamp_value(value_f, HEIGHT_MIN_MM, HEIGHT_MAX_MM, fallback)
+        if hasattr(motion_backend, "_height_home_pending"):
+            motion_backend._height_home_pending = None
 
     while pending and monotonic_ms() <= deadline:
-        latest_snapshot = motion_backend.snapshot()
+        try:
+            latest_snapshot = motion_backend.snapshot()
+        except Exception as exc:
+            for axis in tuple(pending):
+                item = dict(results.get(axis, {}))
+                detail = f"home confirmation status failed: {exc}"
+                item.update({"ok": False, "state": "failed", "mode": "home", "error": detail})
+                results[axis] = item
+                if axis == "height":
+                    settle_height_target(item)
+                pending.remove(axis)
+            break
         motion = latest_snapshot.get("motion", {}) if isinstance(latest_snapshot, dict) else {}
 
         for axis in tuple(pending):
             state = motion.get(axis, {}) if isinstance(motion, dict) else {}
+            item = dict(results.get(axis, {}))
+            if axis == "height":
+                command_ack_before = item.get("command_ack_before")
+                if command_ack_before is None:
+                    confirmation = "failed"
+                    detail = "height home confirmation missing pre-command ACK"
+                else:
+                    confirmation, detail = RtpaMotionBackend._height_home_confirmation_state(
+                        state if isinstance(state, dict) else {},
+                        command_ack_before,
+                    )
+                last_details[axis] = detail
+                if confirmation == "failed":
+                    item.update({
+                        "ok": False,
+                        "state": "failed",
+                        "mode": "home",
+                        "actual": RtpaMotionBackend._height_actual_mm(state, item.get("rollback_actual", 0.0)),
+                        "command_ack": state.get("command_ack") if isinstance(state, dict) else None,
+                        "error": detail,
+                    })
+                    results[axis] = item
+                    settle_height_target(item)
+                    pending.remove(axis)
+                    continue
+                if confirmation == "completed":
+                    actual = RtpaMotionBackend._height_actual_mm(state, 0.0)
+                    for field in ("warning", "home_confirm", "zero_sync"):
+                        item.pop(field, None)
+                    item.update({
+                        "ok": True,
+                        "target": 0.0,
+                        "actual": actual,
+                        "mode": "home",
+                        "state": "completed",
+                        "zero_valid": True,
+                        "command_ack": state.get("command_ack"),
+                    })
+                    results[axis] = item
+                    settle_height_target(item, actual)
+                    pending.remove(axis)
+                continue
+
             moving = bool(state.get("moving", False) or state.get("homing", False))
             actual = float(state.get("actual", 0.0) or 0.0)
             tolerance = float(state.get("position_tolerance", 0.0) or 0.0)
@@ -5360,11 +7430,18 @@ def _wait_background_home_completion(response: dict[str, Any]) -> dict[str, Any]
         for axis in pending:
             state = motion.get(axis, {}) if isinstance(motion, dict) else {}
             actual = float(state.get("actual", 0.0) or 0.0)
+            item = dict(results.get(axis, {}))
             detail = (
                 f"home confirmation timeout: actual={actual:.3f} moving={int(bool(state.get('moving', False)))} "
-                f"homing={int(bool(state.get('homing', False)))} zero_valid={int(bool(state.get('zero_valid', False)))}"
+                f"homing={int(bool(state.get('homing', False)))} zero_valid={int(bool(state.get('zero_valid', False)))} "
+                f"command_ack_before={item.get('command_ack_before')} command_ack={state.get('command_ack')} "
+                f"last_result={state.get('last_result')} last_error={state.get('last_error')}; "
+                f"{last_details.get(axis, 'confirmation pending')}"
             )
-            results[axis] = {"ok": False, "mode": "home", "error": detail}
+            item.update({"ok": False, "state": "failed", "mode": "home", "error": detail})
+            results[axis] = item
+            if axis == "height":
+                settle_height_target(item)
 
     response["results"] = results
     if latest_snapshot:
@@ -5411,6 +7488,177 @@ def _run_turntable_relative_action(action: str, delta_deg: float) -> dict[str, A
     return response
 
 
+def _run_preset_control_action(
+    action: str,
+    control: dict[str, Any],
+    backend: MotionBackend | None = None,
+) -> dict[str, Any]:
+    selected_backend = backend or motion_backend
+    if isinstance(selected_backend, RtpaMotionBackend):
+        response = selected_backend.apply_control(control, require_safe_snapshot=True)
+    else:
+        response = selected_backend.apply_control(control)
+    response["action"] = action
+    response["backend"] = selected_backend.name
+    return response
+
+
+def _attach_control_clamp_feedback(
+    response: dict[str, Any],
+    warnings: list[str],
+    clamped_axes: dict[str, dict[str, float]],
+) -> dict[str, Any]:
+    if not warnings:
+        return response
+    response["clamped_axes"] = clamped_axes
+    response["warnings"] = [*warnings, *response.get("warnings", [])]
+    response.setdefault("warning", warnings[0])
+    for warning in warnings:
+        push_event(f"control clamped: {warning}", level="warn")
+    return response
+
+
+def _preflight_rtpa_control_safety(
+    action: str,
+    control: dict[str, Any],
+    backend: MotionBackend | None = None,
+    current_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    selected_backend = backend or motion_backend
+    if not isinstance(selected_backend, RtpaMotionBackend):
+        return None
+
+    backend = selected_backend
+    requested_axes = {
+        axis: axis in control
+        for axis in ("turntable", "height", "pan", "tilt")
+    }
+    with backend._lock:
+        targets = backend._apply_targets(control)
+        try:
+            safety_snapshot = current_snapshot if current_snapshot is not None else backend.snapshot()
+            current_motion = safety_snapshot.get("motion", {})
+        except Exception:
+            current_motion = {}
+        block_reasons = backend._low_height_manual_block_reasons(
+            targets,
+            current_motion,
+            requested_axes,
+        )
+
+    results = {
+        axis: {"ok": False, "state": "blocked", "error": block_reasons[axis]}
+        for axis, requested in requested_axes.items()
+        if requested and axis in block_reasons
+    }
+    if not results:
+        return None
+
+    errors = [f"{axis}: {result['error']}" for axis, result in results.items()]
+    message = format_axis_messages(errors)
+    push_event(f"{action} blocked before hardware dispatch: {message}", level="warn")
+    return {
+        "ok": False,
+        "state": "blocked",
+        "action": action,
+        "backend": backend.name,
+        "control": dict(control),
+        "results": results,
+        "motion": current_motion,
+        "failed_axes": list(results),
+        "error": message,
+        "errors": errors,
+    }
+
+
+def _run_dynamic_preset_control_action(action: str, backend: MotionBackend) -> dict[str, Any]:
+    blocked = _reject_if_linkage_busy(action, backend=backend, require_available=True)
+    if blocked is not None:
+        return blocked
+    clamp_warnings: list[str] = []
+    clamped_axes: dict[str, dict[str, float]] = {}
+    preset = _apply_preset_control(
+        action,
+        backend=backend,
+        warnings=clamp_warnings,
+        clamped_axes=clamped_axes,
+    )
+    if preset is None:
+        return {
+            "ok": False,
+            "action": action,
+            "backend": backend.name,
+            "error": f"unknown action: {action}",
+        }
+    control = normalize_control_payload(preset)
+
+    def dispatch_after_final_arbitration() -> dict[str, Any]:
+        final_linkage_block = _reject_if_linkage_busy(
+            action,
+            backend=backend,
+            require_available=True,
+        )
+        if final_linkage_block is not None:
+            return final_linkage_block
+        try:
+            final_snapshot = backend.snapshot()
+            final_motion = final_snapshot.get("motion", {})
+            if not isinstance(final_motion, dict) or any(
+                not isinstance(final_motion.get(axis), dict) or "actual" not in final_motion[axis]
+                for axis in ("height", "pan", "tilt")
+            ):
+                raise RuntimeError("motion axes missing from snapshot")
+            if (
+                isinstance(backend, RtpaMotionBackend)
+                and final_snapshot.get("rtthread", {}).get("gimbal_abi") != "live"
+            ):
+                raise RuntimeError("RT gimbal feedback status is unavailable")
+        except Exception as exc:
+            message = f"运动状态不可用，安全仲裁失败: {exc}"
+            requested_axes = [axis for axis in ("pan", "tilt") if axis in control]
+            return {
+                "ok": False,
+                "state": "blocked",
+                "action": action,
+                "backend": backend.name,
+                "control": dict(control),
+                "results": {
+                    axis: {"ok": False, "state": "blocked", "error": message}
+                    for axis in requested_axes
+                },
+                "failed_axes": requested_axes,
+                "error": message,
+                "errors": [message],
+            }
+        safety_rejection = _preflight_rtpa_control_safety(
+            action,
+            control,
+            backend,
+            current_snapshot=final_snapshot,
+        )
+        if safety_rejection is not None:
+            return safety_rejection
+        return _run_preset_control_action(action, control, backend)
+
+    if isinstance(backend, RtpaMotionBackend):
+        with backend._linkage_start_command_lock():
+            response = dispatch_after_final_arbitration()
+    else:
+        response = dispatch_after_final_arbitration()
+    return _attach_control_clamp_feedback(response, clamp_warnings, clamped_axes)
+
+
+def _valid_dynamic_preset_action(action: str) -> bool:
+    prefix = "gimbal-" if action.startswith("gimbal-") else "tilt-" if action.startswith("tilt-") else ""
+    if not prefix:
+        return False
+    try:
+        delta = float(action[len(prefix):])
+    except ValueError:
+        return False
+    return math.isfinite(delta)
+
+
 def _height_relative_action_label(delta_mm: float) -> str:
     direction = "上升" if delta_mm >= 0 else "下降"
     amount = abs(float(delta_mm))
@@ -5426,11 +7674,29 @@ def _turntable_relative_action_label(delta_deg: float) -> str:
 
 
 def handle_action(payload: dict[str, Any]) -> dict[str, Any]:
-    ensure_motion_backend_live("action")
     action = str(payload.get("action", "unknown"))
     control = payload.get("control")
     if not isinstance(control, dict):
         control = {}
+
+    if action.startswith(("gimbal-", "tilt-")):
+        backend = motion_backend
+        if not _valid_dynamic_preset_action(action):
+            return {
+                "ok": False,
+                "action": action,
+                "backend": backend.name,
+                "state": "failed",
+                "error": f"invalid preset action: {action}",
+            }
+        axis_label = "云台 Pan" if action.startswith("gimbal-") else "云台 Tilt"
+        return background_action_runner.start(
+            action,
+            axis_label,
+            lambda backend=backend: _run_dynamic_preset_control_action(action, backend),
+        )
+
+    ensure_motion_backend_live("action")
 
     if action == "events-clear":
         event_log.clear()
@@ -5453,13 +7719,13 @@ def handle_action(payload: dict[str, Any]) -> dict[str, Any]:
         push_event("RT linkage abort requested", level="warn")
         return response
 
-    blocked = _reject_if_linkage_busy(action)
-    if blocked is not None:
-        return blocked
-
     background_busy = background_action_runner.busy_response(action)
     if background_busy is not None:
         return background_busy
+
+    blocked = _reject_if_linkage_busy(action)
+    if blocked is not None:
+        return blocked
 
     if action == "scan-4":
         return background_action_runner.start(
@@ -5485,10 +7751,23 @@ def handle_action(payload: dict[str, Any]) -> dict[str, Any]:
         return blocked
 
     if action == "apply-control":
-        control = normalize_control_payload(control)
+        clamp_warnings: list[str] = []
+        clamped_axes: dict[str, dict[str, float]] = {}
+        control = normalize_control_payload(
+            control,
+            warnings=clamp_warnings,
+            clamped_axes=clamped_axes,
+        )
+        safety_rejection = _preflight_rtpa_control_safety(action, control)
+        if safety_rejection is not None:
+            return _attach_control_clamp_feedback(
+                safety_rejection,
+                clamp_warnings,
+                clamped_axes,
+            )
         response = motion_backend.apply_control(control)
         response["action"] = action
-        return response
+        return _attach_control_clamp_feedback(response, clamp_warnings, clamped_axes)
 
     if action == "home":
         return background_action_runner.start(
@@ -5570,6 +7849,8 @@ def msh_requires_confirmation(command: str) -> bool:
     name = parts[0]
     if name in MSH_READONLY_COMMANDS:
         return False
+    if name in MSH_MUTATING_COMMANDS:
+        return True
     return not any(name.startswith(prefix) for prefix in MSH_READONLY_PREFIXES)
 
 
@@ -5643,20 +7924,37 @@ def handle_msh(payload: dict[str, Any]) -> dict[str, Any]:
             "command": command,
         }
 
-    linkage = _read_linkage_status()
-    if _linkage_is_busy(linkage) and not msh_allowed_while_linkage_busy(command):
-        message = "联动任务运行中，MSH 运动命令已阻断；仅允许 STOP、ABORT、状态和只读诊断命令"
-        push_event(f"msh motion rejected during linkage: {command}", level="warn")
-        return {
-            "ok": False,
-            "state": "busy",
-            "error": message,
-            "warning": message,
-            "warnings": [message],
-            "requires_confirmation": False,
-            "command": command,
-            "linkage": linkage,
-        }
+    allowed_while_motion_busy = msh_allowed_while_linkage_busy(command)
+    if not allowed_while_motion_busy:
+        background_busy = background_action_runner.busy_response("msh")
+        if background_busy is not None:
+            message = "自动任务运行中，MSH 运动命令已阻断；仅允许 STOP、ABORT、状态和只读诊断命令"
+            push_event(f"msh motion rejected during background action: {command}", level="warn")
+            return {
+                "ok": False,
+                "state": "busy",
+                "error": message,
+                "warning": message,
+                "warnings": [message],
+                "requires_confirmation": False,
+                "command": command,
+                "background_action": background_busy,
+            }
+
+        linkage = _read_linkage_status()
+        if _linkage_is_busy(linkage):
+            message = "联动任务运行中，MSH 运动命令已阻断；仅允许 STOP、ABORT、状态和只读诊断命令"
+            push_event(f"msh motion rejected during linkage: {command}", level="warn")
+            return {
+                "ok": False,
+                "state": "busy",
+                "error": message,
+                "warning": message,
+                "warnings": [message],
+                "requires_confirmation": False,
+                "command": command,
+                "linkage": linkage,
+            }
 
     requires_confirmation = msh_requires_confirmation(command)
     if requires_confirmation and not consume_msh_confirmation(command, confirm_token):
@@ -5765,6 +8063,43 @@ def _apply_vision_roi_calibration(roi: dict[str, Any]) -> dict[str, Any]:
 
 
 def _cache_vision_roi(cache_key: object, roi: dict[str, Any], live_source: str = "") -> dict[str, Any]:
+    roi = dict(roi)
+    previous = _vision_roi_cache.get("roi")
+    if (
+        live_source
+        and _vision_roi_cache.get("live_source") == live_source
+        and isinstance(previous, dict)
+        and previous.get("visible")
+        and roi.get("visible")
+    ):
+        try:
+            previous_center = (
+                float(previous["disk_center_x_px"]),
+                float(previous["disk_center_y_px"]),
+            )
+            current_center = (
+                float(roi["disk_center_x_px"]),
+                float(roi["disk_center_y_px"]),
+            )
+            previous_diameter = float(previous["disk_diameter_px"])
+            center_jump = math.hypot(
+                current_center[0] - previous_center[0],
+                current_center[1] - previous_center[1],
+            )
+        except (KeyError, TypeError, ValueError):
+            center_jump = math.inf
+            previous_diameter = 0.0
+        if center_jump <= max(80.0, previous_diameter * 0.65):
+            alpha = 0.35
+            for key in (
+                "x", "y", "w", "h",
+                "disk_center_x_px", "disk_center_y_px", "disk_diameter_px",
+            ):
+                try:
+                    value = (1.0 - alpha) * float(previous[key]) + alpha * float(roi[key])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                roi[key] = int(round(value)) if key in {"x", "y", "w", "h"} else round(value, 2)
     roi = _apply_vision_roi_calibration(roi)
     _vision_roi_cache.update(
         {
@@ -5807,6 +8142,183 @@ def _empty_vision_roi(reason: str = "") -> dict[str, Any]:
     }
 
 
+def _project_turntable_cylinder_roi(
+    roi: dict[str, Any],
+    motion: dict[str, Any],
+) -> dict[str, Any]:
+    """Project the calibrated finite 3D turntable cylinder into the RGB frame."""
+    if not roi.get("visible"):
+        return roi
+    try:
+        calibration = json.loads((XTion_DIR / "turntable_roi.json").read_text(encoding="utf-8"))
+        axis = calibration["axis"]
+        pose = calibration["pose"]
+        limits = calibration["pose_tolerance"]
+        volume = calibration["roi"]
+        point = tuple(float(value) for value in axis["point_mm"])
+        direction = tuple(float(value) for value in axis["direction"])
+        radius = float(volume["radius_mm"]) - float(volume.get("edge_margin_mm", 0.0))
+        top_height = float(volume["max_height_mm"])
+        actual_height = float(motion["height"]["actual"])
+        actual_pan = float(motion["pan"]["actual"])
+        actual_tilt = float(motion["tilt"]["actual"])
+    except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError) as exc:
+        projected = dict(roi)
+        projected["projection"] = {"available": False, "reason": f"calibration_unavailable:{exc}"}
+        return projected
+
+    pose_errors = {
+        "height_mm": abs(actual_height - float(pose["height_mm"])),
+        "pan_deg": abs(((actual_pan - float(pose["pan_deg"]) + 180.0) % 360.0) - 180.0),
+        "tilt_deg": abs(((actual_tilt - float(pose["tilt_deg"]) + 180.0) % 360.0) - 180.0),
+    }
+    capture_pose_valid = not any(
+        pose_errors[key] > float(limits[key]) + 1e-9 for key in pose_errors
+    )
+
+    def rotate_x(vector: tuple[float, float, float], angle_deg: float) -> tuple[float, float, float]:
+        angle = math.radians(angle_deg)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        return (
+            vector[0],
+            vector[1] * cosine - vector[2] * sine,
+            vector[1] * sine + vector[2] * cosine,
+        )
+
+    def rotate_y(vector: tuple[float, float, float], angle_deg: float) -> tuple[float, float, float]:
+        angle = math.radians(angle_deg)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        return (
+            vector[0] * cosine + vector[2] * sine,
+            vector[1],
+            -vector[0] * sine + vector[2] * cosine,
+        )
+
+    direction = rotate_x(direction, actual_tilt - float(pose["tilt_deg"]))
+    direction = rotate_y(direction, -(actual_pan - float(pose["pan_deg"])))
+
+    norm = math.sqrt(sum(value * value for value in direction))
+    if norm <= 1e-9 or radius <= 0.0:
+        projected = dict(roi)
+        projected["visible"] = False
+        projected["reason"] = "invalid_cylinder_calibration"
+        return projected
+    axis_unit = tuple(value / norm for value in direction)
+    reference = (0.0, 0.0, 1.0)
+    radial_a = (
+        axis_unit[1] * reference[2] - axis_unit[2] * reference[1],
+        axis_unit[2] * reference[0] - axis_unit[0] * reference[2],
+        axis_unit[0] * reference[1] - axis_unit[1] * reference[0],
+    )
+    radial_norm = math.sqrt(sum(value * value for value in radial_a))
+    if radial_norm <= 1e-6:
+        radial_a = (1.0, 0.0, 0.0)
+    else:
+        radial_a = tuple(value / radial_norm for value in radial_a)
+    radial_b = (
+        axis_unit[1] * radial_a[2] - axis_unit[2] * radial_a[1],
+        axis_unit[2] * radial_a[0] - axis_unit[0] * radial_a[2],
+        axis_unit[0] * radial_a[1] - axis_unit[1] * radial_a[0],
+    )
+
+    image_width = int(roi.get("image_width") or 640)
+    image_height = int(roi.get("image_height") or 480)
+    fx = 570.3422 * image_width / 640.0
+    fy = 570.3422 * image_height / 480.0
+    cx = image_width / 2.0
+    cy = image_height / 2.0
+
+    def project_ring(height_mm: float) -> list[list[float]]:
+        center = tuple(point[i] + axis_unit[i] * height_mm for i in range(3))
+        result: list[list[float]] = []
+        for index in range(48):
+            angle = math.tau * index / 48.0
+            world = tuple(
+                center[i]
+                + radius * math.cos(angle) * radial_a[i]
+                + radius * math.sin(angle) * radial_b[i]
+                for i in range(3)
+            )
+            if world[2] <= 1e-6:
+                continue
+            result.append([cx + fx * world[0] / world[2], cy - fy * world[1] / world[2]])
+        return result
+
+    base_ring = project_ring(0.0)
+    top_ring = project_ring(top_height)
+    if len(base_ring) < 8 or len(top_ring) < 8:
+        projected = dict(roi)
+        projected["visible"] = False
+        projected["reason"] = "cylinder_projection_behind_camera"
+        return projected
+
+    tracking_mode = "pose-adjusted-calibration"
+    try:
+        target_center = (
+            float(roi["disk_center_x_px"]),
+            float(roi["disk_center_y_px"]),
+        )
+        target_diameter = float(roi["disk_diameter_px"])
+    except (KeyError, TypeError, ValueError):
+        target_center = None
+        target_diameter = 0.0
+
+    if target_center is not None and target_diameter > 1.0:
+        raw_min_x = min(value[0] for value in base_ring)
+        raw_max_x = max(value[0] for value in base_ring)
+        raw_center = (
+            sum(value[0] for value in base_ring) / len(base_ring),
+            sum(value[1] for value in base_ring) / len(base_ring),
+        )
+        scale = target_diameter / max(1e-6, raw_max_x - raw_min_x)
+
+        def align_ring(values: list[list[float]]) -> list[list[float]]:
+            return [
+                [
+                    round(target_center[0] + (value[0] - raw_center[0]) * scale, 2),
+                    round(target_center[1] + (value[1] - raw_center[1]) * scale, 2),
+                ]
+                for value in values
+            ]
+
+        aligned_base = align_ring(base_ring)
+        aligned_top = align_ring(top_ring)
+        tracking_mode = "live-disk-uniform-scale"
+    else:
+        aligned_base = [[round(value[0], 2), round(value[1], 2)] for value in base_ring]
+        aligned_top = [[round(value[0], 2), round(value[1], 2)] for value in top_ring]
+    base_center = [
+        round(sum(value[0] for value in aligned_base) / len(aligned_base), 2),
+        round(sum(value[1] for value in aligned_base) / len(aligned_base), 2),
+    ]
+    top_center = [
+        round(sum(value[0] for value in aligned_top) / len(aligned_top), 2),
+        round(sum(value[1] for value in aligned_top) / len(aligned_top), 2),
+    ]
+    projected = dict(roi)
+    projected["source"] = "calibrated-3d-cylinder"
+    projected["projection"] = {
+        "available": True,
+        "coordinate_frame": "image_pixels",
+        "source_coordinate_frame": "openni_depth_camera_world_mm",
+        "image_width": image_width,
+        "image_height": image_height,
+        "base_ring": aligned_base,
+        "top_ring": aligned_top,
+        "base_center": base_center,
+        "top_center": top_center,
+        "pose_error": {key: round(value, 4) for key, value in pose_errors.items()},
+        "pose_tolerance": {key: float(limits[key]) for key in pose_errors},
+        "capture_pose_valid": capture_pose_valid,
+        "tracking_mode": tracking_mode,
+        "radius_mm": radius,
+        "height_mm": top_height,
+    }
+    return projected
+
+
 def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source: str) -> dict[str, Any]:
     original_width, original_height = image.size
     width, height = original_width, original_height
@@ -5827,7 +8339,7 @@ def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source
         return _cache_vision_roi(cache_key, roi, source if source.startswith("live-") else "")
 
     visited = bytearray(total)
-    best: tuple[float, int, int, int, int, int, float] | None = None
+    best: tuple[float, int, int, int, int, int, float, float, float] | None = None
 
     def is_dark(idx: int) -> bool:
         off = idx * 3
@@ -5854,6 +8366,9 @@ def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source
         max_y = 0
         sum_x = 0
         sum_y = 0
+        row_min = [width] * height
+        row_max = [-1] * height
+        row_count = [0] * height
 
         while stack:
             idx = stack.pop()
@@ -5862,6 +8377,11 @@ def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source
             y = idx // width
             sum_x += x
             sum_y += y
+            row_count[y] += 1
+            if x < row_min[y]:
+                row_min[y] = x
+            if x > row_max[y]:
+                row_max[y] = x
             if x < min_x:
                 min_x = x
             if y < min_y:
@@ -5896,37 +8416,60 @@ def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source
                     if is_dark(nxt):
                         stack.append(nxt)
 
-        box_w = max_x - min_x + 1
-        box_h = max_y - min_y + 1
         if count < max(VISION_ROI_MIN_PIXELS, 1500):
             continue
+        max_span = max((row_max[y] - row_min[y] + 1 for y in range(height)), default=0)
+        broad_rows = [
+            y for y in range(height)
+            if row_max[y] >= row_min[y]
+            and (row_max[y] - row_min[y] + 1) >= max_span * 0.55
+        ]
+        if not broad_rows:
+            continue
+        peak_rows = [
+            y for y in broad_rows
+            if (row_max[y] - row_min[y] + 1) >= max_span * 0.98
+        ]
+        shape_min_y = min(broad_rows)
+        shape_max_y = max(broad_rows)
+        shape_min_x = min(row_min[y] for y in broad_rows)
+        shape_max_x = max(row_max[y] for y in broad_rows)
+        box_w = shape_max_x - shape_min_x + 1
+        box_h = shape_max_y - shape_min_y + 1
+        shape_count = sum(row_count[y] for y in broad_rows)
         if box_w < width * 0.16 or box_h < height * 0.16:
             continue
         if box_w > width * 0.75 or box_h > height * 0.9:
             continue
-        if min_x <= 2 or min_y <= 2 or max_x >= width - 3:
+        if shape_min_x <= 2 or shape_min_y <= 2 or shape_max_x >= width - 3:
             continue
 
-        fill = count / max(1, box_w * box_h)
+        fill = shape_count / max(1, box_w * box_h)
         roundness = min(box_w, box_h) / max(box_w, box_h)
         if fill < 0.35 or roundness < 0.62:
             continue
 
-        score = count * fill * roundness
-        center_x = sum_x / count
-        center_y = sum_y / count
+        score = shape_count * fill * roundness
+        center_x = (
+            min(row_min[y] for y in peak_rows)
+            + max(row_max[y] for y in peak_rows)
+        ) / 2.0
+        center_y = sum(peak_rows) / len(peak_rows)
+        diameter = float(box_w)
         if best is None or score > best[0]:
-            best = (score, min_x, min_y, max_x, max_y, count, center_y)
+            best = (
+                score, shape_min_x, shape_min_y, shape_max_x, shape_max_y,
+                shape_count, center_x, center_y, diameter,
+            )
 
     if best is None:
         roi = _empty_vision_roi("turntable disk not found")
     else:
-        score, min_x, min_y, max_x, max_y, count, center_y = best
+        score, min_x, min_y, max_x, max_y, count, center_x, center_y, diameter = best
         box_w = max_x - min_x + 1
         box_h = max_y - min_y + 1
-        diameter = max(box_w, min(box_h, int(round(box_w * 1.12))))
+        diameter = max(float(box_w), diameter)
         pad = max(12, int(round(diameter * 0.07)))
-        center_x = (min_x + max_x) / 2.0
         radius = diameter / 2.0
         roi_x = max(0, int(round(center_x - radius - pad)))
         roi_y = max(0, int(round(center_y - radius - pad)))
@@ -5943,6 +8486,9 @@ def _estimate_turntable_roi_from_rgb_image(image: Any, cache_key: object, source
             "image_width": original_width,
             "image_height": original_height,
             "confidence": round(min(1.0, score / 50000.0), 3),
+            "disk_center_x_px": round(center_x * scale_x, 2),
+            "disk_center_y_px": round(center_y * scale_y, 2),
+            "disk_diameter_px": round(diameter * scale_x, 2),
             "updated_at": now_text(),
         }
 
@@ -6332,7 +8878,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
+        if parsed.path == "/api/results/remeasure":
+            try:
+                response = remeasure_capture_result(str(payload.get("session_id", "")))
+                self.send_json(response, status=HTTPStatus.OK if response.get("ok") else HTTPStatus.BAD_REQUEST)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         self.send_error(HTTPStatus.NOT_FOUND)
+
+
+def warm_motion_backend_for_requests() -> dict[str, Any]:
+    started = monotonic_ms()
+    try:
+        backend = ensure_motion_backend_live("startup-prewarm")
+        snapshot = backend.snapshot()
+        if not isinstance(snapshot, dict):
+            raise RuntimeError("motion backend prewarm returned invalid snapshot")
+        elapsed_ms = monotonic_ms() - started
+        push_event(f"motion backend prewarmed in {elapsed_ms} ms")
+        return {"ok": True, "elapsed_ms": elapsed_ms}
+    except Exception as exc:
+        elapsed_ms = monotonic_ms() - started
+        push_event(f"motion backend prewarm failed after {elapsed_ms} ms: {exc}", level="warn")
+        return {"ok": False, "elapsed_ms": elapsed_ms, "error": str(exc)}
 
 
 def main() -> int:
@@ -6384,16 +8954,21 @@ def main() -> int:
             serial_backend.close()
 
     measurement_cache.ply = Path(args.ply)
+    warm_motion_backend_for_requests()
     push_event("dashboard service started")
-    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
-    print(f"dashboard: http://{args.host}:{args.port}", flush=True)
-    print(f"dashboard: measurement source {measurement_cache.ply}", flush=True)
+    camera_monitor.start()
+    server: ThreadingHTTPServer | None = None
     try:
+        server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+        print(f"dashboard: http://{args.host}:{args.port}", flush=True)
+        print(f"dashboard: measurement source {measurement_cache.ply}", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        camera_monitor.stop()
+        if server is not None:
+            server.server_close()
     return 0
 
 

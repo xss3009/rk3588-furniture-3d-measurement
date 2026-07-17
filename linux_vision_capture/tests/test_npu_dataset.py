@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -13,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from npu.dataset_split import split_records_by_session
 from npu.generate_pseudo_labels import main as generate_labels_main
 from npu.pseudo_labels import TurntableCalibration, generate_pseudo_labels
-from npu.quality_gates import QualityGateError, validate_capture_records
+from npu.quality_gates import cached_file_sha256, QualityGateError, validate_capture_records
 from npu.split_dataset import main as split_dataset_main
 
 
@@ -26,8 +28,22 @@ def formal_capture_record(
 ) -> dict[str, object]:
     image_path = root / f"rgb_{index:03d}.png"
     depth_path = root / f"depth_{index:03d}.tiff"
-    image_path.write_bytes(b"rgb")
-    depth_path.write_bytes(b"depth")
+    depth_preview_path = root / f"depth_{index:03d}.png"
+    ply_path = root / f"frame_{index:03d}.ply"
+    dense_path = root / f"frame_{index:03d}.npz"
+    label_path = root / f"label_{index:03d}.npz"
+    calibration_path = root / "npu_calibration.json"
+    image_path.write_bytes(f"rgb-{index}".encode("ascii"))
+    depth_path.write_bytes(f"depth-{index}".encode("ascii"))
+    depth_preview_path.write_bytes(b"preview")
+    ply_path.write_text("ply\n", encoding="ascii")
+    np.savez_compressed(
+        dense_path,
+        depth_mm=np.full((1, 1), index + 1, dtype=np.float32),
+        world_points_mm=np.full((1, 1, 3), index + 1, dtype=np.float32),
+    )
+    np.savez_compressed(label_path, class_ids=np.ones((1, 1), dtype=np.uint8))
+    calibration_path.write_text("{}", encoding="utf-8")
     stationary_snapshot = {
         "motion": {
             "turntable": {"moving": False, "fault": False},
@@ -41,8 +57,22 @@ def formal_capture_record(
         "sample_type": sample_type,
         "source": "formal_synchronized",
         "synchronized": True,
+        "sequence_index": index,
+        "exposure_index": 0,
+        "exposure": 100,
+        "revolution_index": 0,
+        "angle_index": index % 72,
+        "angle_deg": float((index % 72) * 5),
+        "requested_angle_deg": float((index % 72) * 5),
+        "actual_angle_deg": float((index % 72) * 5),
+        "error_deg": 0.0,
         "image_path": str(image_path),
         "depth_path": str(depth_path),
+        "depth_preview_path": str(depth_preview_path),
+        "ply_path": str(ply_path),
+        "dense_npz_path": str(dense_path),
+        "label_path": str(label_path),
+        "calibration_path": str(calibration_path),
         "roi_depth_valid_pixels": 70,
         "roi_depth_total_pixels": 100,
         "roi_depth_valid_ratio": 0.70,
@@ -70,12 +100,12 @@ class PseudoLabelTests(unittest.TestCase):
             radius_mm=122.0,
         )
 
-    def test_geometry_thresholds_are_inclusive_and_outside_points_are_background(self) -> None:
+    def test_base_clearance_is_exclusive_and_outer_thresholds_are_inclusive(self) -> None:
         depth = np.full((2, 3), 1000.0, dtype=np.float32)
         points = np.array(
             [
-                [[0.0, 2.0, 0.0], [122.0, 400.0, 0.0], [122.01, 20.0, 0.0]],
-                [[0.0, 1.99, 0.0], [0.0, 400.01, 0.0], [30.0, 50.0, 40.0]],
+                [[0.0, 5.0, 0.0], [122.0, 400.0, 0.0], [122.01, 20.0, 0.0]],
+                [[0.0, 4.99, 0.0], [0.0, 400.01, 0.0], [30.0, 50.0, 40.0]],
             ],
             dtype=np.float32,
         )
@@ -89,7 +119,7 @@ class PseudoLabelTests(unittest.TestCase):
         )
 
         expected_foreground = np.array(
-            [[True, True, False], [False, False, True]],
+            [[False, True, False], [False, False, True]],
             dtype=bool,
         )
         np.testing.assert_array_equal(labels.foreground, expected_foreground)
@@ -240,21 +270,67 @@ class DatasetCliTests(unittest.TestCase):
     def test_split_cli_writes_three_manifests_without_session_leakage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest_path = root / "manifest.jsonl"
             output_dir = root / "splits"
-            records = [
-                {"session_id": f"s{session:02d}", "image_path": f"rgb_{frame}.png"}
-                for session in range(20)
-                for frame in range(2)
-            ]
-            manifest_path.write_text(
-                "".join(json.dumps(record) + "\n" for record in records),
-                encoding="utf-8",
-            )
+            trusted_provenance = {
+                "formal_training_eligible": True,
+                "formal_training_eligibility_reason": (
+                    "trusted production CLI motion and capture adapters"
+                ),
+                "evidence_trust": "trusted_production",
+                "evidence_source": "production_cli",
+                "dashboard_url": "http://127.0.0.1:8080",
+                "dashboard_resolved_host": "127.0.0.1",
+                "dashboard_source_mode": "trusted_loopback",
+            }
+            manifests = []
+            for session in range(20):
+                session_id = f"s{session:02d}"
+                session_dir = root / session_id
+                session_dir.mkdir()
+                records = []
+                for frame in range(2):
+                    prefix = f"frame_{frame}"
+                    paths = {}
+                    for field, suffix in (
+                        ("image_path", ".png"),
+                        ("depth_path", "_depth.tiff"),
+                        ("depth_preview_path", "_depth.png"),
+                        ("ply_path", ".ply"),
+                        ("dense_npz_path", ".npz"),
+                        ("label_path", "_label.npy"),
+                        ("calibration_path", "_calibration.json"),
+                    ):
+                        path = session_dir / f"{prefix}{suffix}"
+                        path.write_bytes(f"{field}-{session}-{frame}".encode("ascii"))
+                        paths[field] = path.name
+                    records.append(
+                        {
+                            "session_id": session_id,
+                            **trusted_provenance,
+                            **paths,
+                        }
+                    )
+                manifest_path = session_dir / "manifest.jsonl"
+                manifest_path.write_text(
+                    "".join(json.dumps(record) + "\n" for record in records),
+                    encoding="utf-8",
+                )
+                (session_dir / "session.json").write_text(
+                    json.dumps(
+                        {
+                            "session_id": session_id,
+                            "state": "complete",
+                            **trusted_provenance,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                manifests.append(manifest_path)
 
-            result = split_dataset_main(
-                ["--manifest", str(manifest_path), "--output-dir", str(output_dir), "--seed", "fixed"]
-            )
+            argv = ["--output-dir", str(output_dir), "--seed", "fixed"]
+            for manifest in manifests:
+                argv.extend(("--manifest", str(manifest)))
+            result = split_dataset_main(argv)
 
             self.assertEqual(result, 0)
             split_sessions = {}
@@ -362,6 +438,60 @@ class CaptureQualityGateTests(unittest.TestCase):
                     maximum_sync_delta_ms=40.0,
                 )
 
+    def test_formal_dataset_rejects_missing_dense_label_or_calibration_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for field in ("dense_npz_path", "label_path", "calibration_path"):
+                with self.subTest(field=field):
+                    record = formal_capture_record(Path(tmp))
+                    Path(record[field]).unlink()
+                    with self.assertRaisesRegex(QualityGateError, field):
+                        validate_capture_records(
+                            [record],
+                            formal=True,
+                            formal_record_count_range=(1, 1),
+                            empty_turntable_record_count_range=(0, 0),
+                        )
+
+    def test_formal_session_rejects_identical_frame_content_at_different_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = [formal_capture_record(root, index=index) for index in range(2)]
+            for field in ("image_path", "depth_path", "dense_npz_path"):
+                Path(records[1][field]).write_bytes(Path(records[0][field]).read_bytes())
+
+            with self.assertRaisesRegex(
+                QualityGateError,
+                r"manifest .*formal\.jsonl line 29 session 'formal-001'.*"
+                r"RGB\+depth\+dense.*conflict owner.*line 11.*duplicate_stats",
+            ):
+                validate_capture_records(
+                    records,
+                    formal=True,
+                    formal_record_count_range=(2, 2),
+                    empty_turntable_record_count_range=(0, 0),
+                    manifest_path=root / "formal.jsonl",
+                    line_numbers=(11, 29),
+                )
+
+    def test_formal_session_rejects_reused_rgb_and_dense_when_depth_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = [formal_capture_record(root, index=index) for index in range(2)]
+            for field in ("image_path", "dense_npz_path"):
+                Path(records[1][field]).write_bytes(Path(records[0][field]).read_bytes())
+
+            with self.assertRaisesRegex(
+                QualityGateError,
+                r"duplicate RGB\+depth\+dense.*image_path.*conflict owner.*"
+                r"image_path=1, depth_path=0, dense_npz_path=1, combinations=0",
+            ):
+                validate_capture_records(
+                    records,
+                    formal=True,
+                    formal_record_count_range=(2, 2),
+                    empty_turntable_record_count_range=(0, 0),
+                )
+
     def test_formal_metrics_are_recomputed_from_capture_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             record = formal_capture_record(Path(tmp))
@@ -376,6 +506,26 @@ class CaptureQualityGateTests(unittest.TestCase):
                     formal_record_count_range=(1, 1),
                     empty_turntable_record_count_range=(0, 0),
                 )
+
+
+class ContentHashTests(unittest.TestCase):
+    def test_cached_file_sha256_reads_each_resolved_path_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.bin"
+            content = b"a" * (2 * 1024 * 1024 + 17)
+            path.write_bytes(content)
+            cache: dict[str, str] = {}
+
+            with mock.patch(
+                "npu.quality_gates.hashlib.sha256",
+                wraps=hashlib.sha256,
+            ) as sha256_factory:
+                first = cached_file_sha256(path, cache)
+                second = cached_file_sha256(path.resolve(), cache)
+
+            self.assertEqual(first, hashlib.sha256(content).hexdigest())
+            self.assertEqual(second, first)
+            self.assertEqual(sha256_factory.call_count, 1)
 
 
 if __name__ == "__main__":

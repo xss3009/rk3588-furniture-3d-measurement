@@ -74,6 +74,12 @@ $setZero = Get-FunctionSlice `
     'static rt_uint32_t rtpa_stepper_read_pos_locked' `
     'manual set-zero function'
 
+$pulseRelative = Get-FunctionSlice `
+    $mks `
+    'int rtpa_mks_servo_can_move_pulse_rel_start' `
+    'int rtpa_mks_servo_can_queue_sync_move' `
+    'MOVE_PULSE_REL 0xFD helper'
+
 Require-Text $move `
     'motor_id\s*==\s*RTPA_STEPPER_MOTOR_LINEAR[\s\S]*rtpa_mks_servo_can_move_start\(&motor->cfg,\s*dispatch_absolute,\s*dispatch_counts,\s*dispatch_speed_rpm,\s*&mks_status\)' `
     'Production ID2 dispatch must consume and validate the immediate F4/F5 status reply.'
@@ -82,17 +88,11 @@ Reject-Text $move `
     'Production move dispatch must not leave an ID2 F4/F5 reply unread.'
 
 Require-Text $retry `
-    'retry_counts\s*=\s*motor->move_dispatch_counts' `
-    'ID2 absolute retry may adjust retry_counts, but it must derive them from the original move_dispatch_counts.'
-Require-Text $retry `
-    'rtpa_mks_servo_can_move_start\(&motor->cfg,\s*RT_TRUE,\s*retry_counts,\s*motor->move_dispatch_speed_rpm,\s*&mks_status\)' `
-    'ID2 absolute retry must dispatch the derived retry_counts and consume the immediate F5 status reply.'
-Require-Text $retry `
-    'motor->mks_status\s*=\s*mks_status' `
-    'ID2 absolute retry must publish the confirmed MKS status.'
+    'motor_id\s*!=\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]{0,260}return\s+RT_FALSE' `
+    'ID2 must be rejected before the absolute physical retry path.'
 Reject-Text $retry `
-    'rtpa_mks_servo_can_move_nowait' `
-    'ID2 absolute retry must not leave an F5 reply unread.'
+    'RTPA_STEPPER_MOTOR_LINEAR|absolute-retry-enable|f5-inflight-retry' `
+    'ID2 must not retain a hidden automatic F5 resend path.'
 
 Require-Text $zeroConfirm `
     'rtpa_mks_servo_can_set_zero_status\(&motor->cfg,\s*&status\)' `
@@ -107,9 +107,12 @@ Require-Text $zeroConfirm `
     'rtpa_stepper_abs_i64\(logical_counts\)\s*>\s*RTPA_MKS_LINEAR_ZERO_SNAP_COUNTS' `
     'ID2 zero must reject encoder readback outside the near-zero tolerance.'
 
+Reject-Text $completeHome `
+    'rtpa_stepper_confirm_linear_zero_locked|rtpa_mks_servo_can_set_zero' `
+    'Mechanical HOME completion must not issue 92H or require a software set-zero operation.'
 Require-Text $completeHome `
-    'rtpa_stepper_confirm_linear_zero_locked\(motor_id,\s*"home-complete"\)' `
-    'ID2 home completion must use the confirmed-zero helper.'
+    'rtpa_stepper_restore_normal_reply_mode_locked\([\s\S]{0,180}"home-success"' `
+    'ID2 HOME completion must restore mode00 before publishing completion.'
 Require-Text $homeFallback `
     'rtpa_stepper_confirm_linear_zero_locked\(motor_id,\s*"home-fallback"\)' `
     'ID2 reverse-detection home fallback must use the confirmed-zero helper.'
@@ -120,8 +123,14 @@ Require-Text $setZero `
     'motor_id\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]*rtpa_mks_servo_can_set_zero\(&motor->cfg\)' `
     'The existing turntable set-zero path must remain unchanged.'
 
-Require-Text $mks `
-    'rtpa_mks_servo_can_move_pulse_rel_start[\s\S]*pulse-relative command disabled[\s\S]*return\s+-RT_ENOSYS' `
-    'Unsupported 0xFD pulse-relative production dispatch must remain disabled.'
+Require-Text $pulseRelative `
+    'return\s+-RT_ENOSYS\s*;' `
+    'Unsupported 0xFD pulse-relative helper must return -RT_ENOSYS directly.'
+if ([regex]::Matches($pulseRelative, '\breturn\b').Count -ne 1) {
+    throw 'Unsupported 0xFD pulse-relative helper must have exactly one return path.'
+}
+Reject-Text $pulseRelative `
+    '\brtpa_mks_write_frame\s*\(|\brtpa_mks_send\w*\s*\(|\brt_device_write\s*\(|\b\w*can\w*send\w*\s*\(' `
+    'Unsupported 0xFD pulse-relative helper must not call any CAN transmit path.'
 
 Write-Host 'Linear ID2 confirmed-command and confirmed-zero static tests passed.'

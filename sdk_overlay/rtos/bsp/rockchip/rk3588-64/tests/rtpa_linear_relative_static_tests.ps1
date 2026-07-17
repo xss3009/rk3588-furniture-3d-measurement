@@ -3,8 +3,9 @@ $ErrorActionPreference = 'Stop'
 $bspDir = Split-Path -Parent $PSScriptRoot
 $stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 if (-not (Test-Path $stepperPath)) {
-    $root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-    $stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+    . (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+    $stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 }
 $stepper = Get-Content $stepperPath -Raw
 

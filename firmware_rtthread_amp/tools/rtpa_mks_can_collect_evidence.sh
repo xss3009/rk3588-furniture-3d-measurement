@@ -179,10 +179,15 @@ EOF
         cp "$RUN_DIR/preflight_report.txt" "$RUN_DIR/daemon_report.txt"
     fi
 
-    SMOKE_LOG="$SMOKE_DIR/rtpa_mks_can_smoke_dry_run.log"
     if [ "$MOVE_TEST" -eq 1 ]; then
-        cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_motion_good.txt" "$SMOKE_LOG"
+        SMOKE_LOG="$SMOKE_DIR/rtpa_mks_can_smoke_motion_good.log"
+        cat > "$SMOKE_LOG" <<'EOF'
+move_test=1
+{"heartbeat":400,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"zero_valid":1,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"zero_valid":1,"last_result":0,"last_error":0,"can_error_count":0,"move_count":0}]}
+{"heartbeat":401,"last_result":0,"last_error":0,"motors":[{"motor":0,"transport":1,"node_id":1,"can_bitrate":500000,"is_moving":0,"in_position":1,"zero_valid":1,"last_result":0,"last_error":0,"can_error_count":0,"move_count":2},{"motor":1,"transport":1,"node_id":2,"can_bitrate":500000,"is_moving":0,"in_position":1,"zero_valid":1,"last_result":0,"last_error":0,"can_error_count":0,"move_count":2}]}
+EOF
     else
+        SMOKE_LOG="$SMOKE_DIR/rtpa_mks_can_smoke_dry_run.log"
         cp "$SCRIPT_DIR/testdata/rtpa_mks_can_smoke_good.txt" "$SMOKE_LOG"
     fi
     if [ -n "$CALIBRATION_JSON_RUN" ]; then

@@ -1,0 +1,24 @@
+{
+  "valid_idle": [
+    {
+      "rtthread": {"stepper_abi": "live", "runtime": {"heartbeat": 100, "boot_count": 53}},
+      "motion": {"height": {"target": 25.0, "actual": 25.0, "error": 0.0, "moving": false, "homing": false, "fault": false, "zero_valid": true, "last_result": 0, "last_error": 0, "mks_status": 0, "can_error_count": 0, "command_seq": 10, "command_ack": 10}}
+    },
+    {
+      "rtthread": {"stepper_abi": "live", "runtime": {"heartbeat": 101, "boot_count": 53}},
+      "motion": {"height": {"target": 25.0, "actual": 25.0, "error": 0.0, "moving": false, "homing": false, "fault": false, "zero_valid": true, "last_result": 0, "last_error": 0, "mks_status": 0, "can_error_count": 0, "command_seq": 10, "command_ack": 10}}
+    },
+    {
+      "rtthread": {"stepper_abi": "live", "runtime": {"heartbeat": 102, "boot_count": 53}},
+      "motion": {"height": {"target": 25.0, "actual": 25.0, "error": 0.0, "moving": false, "homing": false, "fault": false, "zero_valid": true, "last_result": 0, "last_error": 0, "mks_status": 0, "can_error_count": 0, "command_seq": 10, "command_ack": 10}}
+    }
+  ],
+  "missing_can_error": {
+    "rtthread": {"stepper_abi": "live", "runtime": {"heartbeat": 103, "boot_count": 53}},
+    "motion": {"height": {"target": 25.0, "actual": 25.0, "error": 0.0, "moving": false, "homing": false, "fault": false, "zero_valid": true, "last_result": 0, "last_error": 0, "mks_status": 0, "command_seq": 10, "command_ack": 10}}
+  },
+  "string_can_error": {
+    "rtthread": {"stepper_abi": "live", "runtime": {"heartbeat": 104, "boot_count": 53}},
+    "motion": {"height": {"target": 25.0, "actual": 25.0, "error": 0.0, "moving": false, "homing": false, "fault": false, "zero_valid": true, "last_result": 0, "last_error": 0, "mks_status": 0, "can_error_count": "0", "command_seq": 10, "command_ack": 10}}
+  }
+}

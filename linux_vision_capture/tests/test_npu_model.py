@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from npu.fast_scnn import FastSCNN
+import npu.export_onnx as export_onnx
+from npu.export_onnx import main as export_onnx_main
 from npu.model_toolchain import (
     DEFAULT_CONFIG_PATH,
     DependencyError,
@@ -108,6 +113,89 @@ class FastScnnTests(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertFalse(output_dir.exists())
+
+    def test_project_checkpoint_exports_to_onnx(self) -> None:
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "fast_scnn.pt"
+            output = root / "fast_scnn.onnx"
+            torch.manual_seed(2026)
+            model = FastSCNN(num_classes=2).eval()
+            torch.save(
+                {
+                    "architecture": "fast_scnn",
+                    "model_state_dict": model.state_dict(),
+                },
+                checkpoint,
+            )
+            errors = io.StringIO()
+
+            with redirect_stderr(errors):
+                result = export_onnx_main(
+                    [
+                        "--checkpoint",
+                        str(checkpoint),
+                        "--output",
+                        str(output),
+                    ]
+                )
+
+            self.assertEqual(result, 0, errors.getvalue()[-2000:])
+            self.assertTrue(output.is_file())
+            self.assertGreater(output.stat().st_size, 0)
+
+
+class CheckpointLoadCompatibilityTests(unittest.TestCase):
+    def test_new_torch_uses_explicit_unsafe_checkpoint_mode(self) -> None:
+        torch_module = mock.Mock()
+        expected = object()
+        torch_module.load.return_value = expected
+        checkpoint_path = Path("checkpoint.pt")
+
+        result = export_onnx._load_checkpoint(torch_module, checkpoint_path)
+
+        self.assertIs(result, expected)
+        torch_module.load.assert_called_once_with(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=False,
+        )
+
+    def test_old_torch_retries_without_unsupported_weights_only_keyword(self) -> None:
+        torch_module = mock.Mock()
+        expected = object()
+        torch_module.load.side_effect = [
+            TypeError("'weights_only' is an invalid keyword argument for Unpickler()"),
+            expected,
+        ]
+        checkpoint_path = Path("checkpoint.pt")
+
+        result = export_onnx._load_checkpoint(torch_module, checkpoint_path)
+
+        self.assertIs(result, expected)
+        self.assertEqual(
+            torch_module.load.call_args_list,
+            [
+                mock.call(checkpoint_path, map_location="cpu", weights_only=False),
+                mock.call(checkpoint_path, map_location="cpu"),
+            ],
+        )
+
+    def test_unrelated_type_error_is_not_retried_or_swallowed(self) -> None:
+        torch_module = mock.Mock()
+        torch_module.load.side_effect = TypeError("checkpoint pickle is malformed")
+        checkpoint_path = Path("checkpoint.pt")
+
+        with self.assertRaisesRegex(TypeError, "pickle is malformed"):
+            export_onnx._load_checkpoint(torch_module, checkpoint_path)
+
+        torch_module.load.assert_called_once_with(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=False,
+        )
 
 
 class ModelMetricTests(unittest.TestCase):

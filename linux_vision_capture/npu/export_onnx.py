@@ -6,9 +6,27 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from npu.model_toolchain import DEFAULT_CONFIG_PATH, DependencyError, load_config, require_artifact, require_stage_dependencies
+
+
+def _load_checkpoint(torch_module: Any, checkpoint_path: Path) -> Any:
+    try:
+        return torch_module.load(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=False,
+        )
+    except TypeError as exc:
+        message = str(exc).lower()
+        unsupported_weights_only = "weights_only" in message and (
+            "unexpected keyword argument" in message
+            or "invalid keyword argument" in message
+        )
+        if not unsupported_weights_only:
+            raise
+    return torch_module.load(checkpoint_path, map_location="cpu")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -36,7 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import torch
         from npu.fast_scnn import FastSCNN
 
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = _load_checkpoint(torch, checkpoint_path)
         if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
             raise ValueError(f"checkpoint has no model_state_dict: {checkpoint_path}")
         if checkpoint.get("architecture") != "fast_scnn":

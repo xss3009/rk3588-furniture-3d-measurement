@@ -15,10 +15,10 @@ SCHEMA_VERSION = 1
 ROI_DIAMETER_MM = 250.0
 ROI_RADIUS_MM = 125.0
 ROI_EDGE_MARGIN_MM = 3.0
-ROI_MIN_HEIGHT_MM = 2.0
+ROI_MIN_HEIGHT_MM = 5.0
 ROI_MAX_HEIGHT_MM = 400.0
-POSE_HEIGHT_CANDIDATES_MM = (365.0, 375.0, 385.0)
-POSE_TILT_CANDIDATES_DEG = (60.0, 65.0, 70.0)
+POSE_HEIGHT_CANDIDATES_MM = (365.0, 375.0, 385.0, 390.0)
+POSE_TILT_CANDIDATES_DEG = (45.0, 60.0, 62.0, 65.0, 70.0)
 DEFAULT_HEIGHT_TOLERANCE_MM = 0.5
 DEFAULT_PAN_TOLERANCE_DEG = 0.5
 DEFAULT_TILT_TOLERANCE_DEG = 0.5
@@ -32,6 +32,7 @@ class CalibrationError(ValueError):
 class TurntableAxis:
     point_mm: tuple[float, float, float]
     direction: tuple[float, float, float]
+    angle_sign: int = 1
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,12 @@ def _unit_vector(value: Any, field: str) -> tuple[float, float, float]:
     return vector[0] / norm, vector[1] / norm, vector[2] / norm
 
 
+def _angle_sign(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value not in (-1, 1):
+        raise CalibrationError("axis.angle_sign must be integer -1 or 1")
+    return int(value)
+
+
 def _required_number(data: Mapping[str, Any], field: str, prefix: str) -> float:
     if field not in data:
         raise CalibrationError(f"missing {prefix}.{field}")
@@ -168,7 +175,7 @@ def validate_turntable_roi(data: Mapping[str, Any]) -> TurntableROI:
         raise CalibrationError("units must be 'mm'")
 
     axis_data = _mapping(root.get("axis"), "axis")
-    _reject_unknown(axis_data, {"point_mm", "direction"}, "axis")
+    _reject_unknown(axis_data, {"point_mm", "direction", "angle_sign"}, "axis")
     if "point_mm" not in axis_data:
         raise CalibrationError("missing axis.point_mm")
     if "direction" not in axis_data:
@@ -176,6 +183,7 @@ def validate_turntable_roi(data: Mapping[str, Any]) -> TurntableROI:
     axis = TurntableAxis(
         point_mm=_vector3(axis_data["point_mm"], "axis.point_mm"),
         direction=_unit_vector(axis_data["direction"], "axis.direction"),
+        angle_sign=_angle_sign(axis_data.get("angle_sign", 1)),
     )
 
     pose_data = _mapping(root.get("pose"), "pose")

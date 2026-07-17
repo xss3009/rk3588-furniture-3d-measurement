@@ -1,8 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$motionPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_motion.c'
-$stepperPath = Join-Path $root 'bsp\rockchip\rk3588-64\applications\rtpa_stepper.c'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
+$motionPath = Join-Path $bspDir 'applications\rtpa_motion.c'
+$stepperPath = Join-Path $bspDir 'applications\rtpa_stepper.c'
 $motion = Get-Content $motionPath -Raw
 $stepper = Get-Content $stepperPath -Raw
 $failures = [System.Collections.Generic.List[string]]::new()
@@ -99,8 +100,8 @@ if ($stopGuards.Count -ne 2) {
 }
 
 Check-Text $homeEntry `
-    'rtpa_stepper_low_height_gimbal_guard_locked\(cmd->motor,\s*0,\s*"home"\)' `
-    'Linear HOME must validate the zero-height gimbal envelope before sending GoHome.'
+    'motor_id\s*=\s*cmd->motor[\s\S]*rtpa_stepper_low_height_gimbal_guard_locked\(motor_id,\s*0,\s*"home"\)' `
+    'Linear HOME must snapshot its motor and validate the zero-height gimbal envelope before sending GoHome.'
 Check-Text $stepperLowHeight `
     'tilt->actual_mdeg\s*<\s*RTPA_MKS_SAFE_TILT_MIN_MDEG' `
     'Low-height safety must reject any negative actual Tilt without using motion tolerance.'

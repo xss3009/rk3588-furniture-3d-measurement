@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from contextlib import redirect_stdout
 import io
@@ -131,6 +133,23 @@ def fake_primesense_modules(openni: FakeOpenNI) -> dict[str, object]:
 
 
 class XtionPointCloudCaptureTests(unittest.TestCase):
+    def test_exposure_control_uses_primesense_camera_settings_api(self) -> None:
+        calls = []
+
+        class CameraSettings:
+            def set_auto_exposure(self, enabled: bool) -> None:
+                calls.append(("auto", enabled))
+
+            def set_exposure(self, value: int) -> None:
+                calls.append(("value", value))
+
+        stream = SimpleNamespace(camera=CameraSettings())
+
+        xtion_pointcloud_capture._apply_color_exposure(stream, 200)
+        xtion_pointcloud_capture._apply_color_exposure(stream, "auto")
+
+        self.assertEqual(calls, [("auto", False), ("value", 200), ("auto", True)])
+
     def test_cli_defaults_use_hardware_verified_stable_dual_stream_modes(self) -> None:
         args = xtion_pointcloud_capture.build_arg_parser().parse_args([])
 

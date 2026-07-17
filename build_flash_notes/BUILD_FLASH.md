@@ -51,13 +51,11 @@ Loadables: amp3
 不要烧写完整 Linux 镜像，不要覆盖 boot/rootfs，也不要把裸 `rtt3.bin`
 写入分区。只把 FIT 格式 `amp.img` 写入 AMP 分区。
 
-当前已验证板卡 IP 为 `192.168.3.156`，已验证 `amp.img` SHA256 为
-`d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7`。
-先在主机端校验镜像，再上传并复核板端输入镜像：
+先设置目标板地址，再在主机端计算本次镜像的 SHA256。上传后必须复核板端输入镜像与主机文件完全一致：
 
 ```bash
-BOARD_IP=192.168.3.156
-EXPECTED_AMP_SHA256=d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7
+: "${BOARD_IP:?set BOARD_IP before running}"
+EXPECTED_AMP_SHA256=$(sha256sum Image/amp.img | awk '{print $1}')
 test "$(sha256sum Image/amp.img | awk '{print $1}')" = "$EXPECTED_AMP_SHA256"
 scp Image/amp.img cat@"$BOARD_IP":/tmp/amp.img
 ssh cat@"$BOARD_IP" "test \"\$(sha256sum /tmp/amp.img | awk '{print \$1}')\" = '$EXPECTED_AMP_SHA256' && stat -c '%s' /tmp/amp.img"
@@ -104,12 +102,19 @@ python3 dashboard_server.py --host 0.0.0.0 --port 8088
 
 视觉采集依赖 ASUS Xtion/OpenNI2，点云处理依赖 Python、NumPy/Open3D；RGA/RKNN 在 RK3588 Linux 环境中用于图像预处理和前景识别/分割链路。
 
-## 6. 2026-07-12 现场验证基线
+相机自动恢复分两级：首次只重启相机进程；若 OpenNI 持续报告无设备或 RGB/Depth 帧仍停止，最多再执行一次受限 USB 逻辑复位。USB 动作只允许命中固定 VID/PID `1d27:0601`、固定 `3-1` 拓扑且确认端口没有其他 USB 子设备时，禁止对整个 xHCI 控制器执行 unbind/bind。
 
-- 相机稳定模式：RGB `640x480@15` + Depth `640x480@30`。
-- 相机服务包含 xHCI 自动恢复；采集任务采用子进程隔离，单次采集异常不直接终止主服务。
-- `turntable_roi.json`：转盘直径 `250 mm`，标定姿态为高度 `375 mm`、Pan `0`、Tilt `70`。
-- 连续三轮四角度采集通过；从高度 `325 mm`、Tilt `50.7` 的任意起始姿态自动预置后，第四轮通过，`ready/done=4/4`。
-- 高度轴 `0-399 mm` 全量程通过。
+部署时必须通过 root 所有且内容固定的 helper，或通过受限 udev/systemd 权限，仅授予恢复脚本访问该 Xtion 的 `authorized`、已批准端口的 `disable`、恢复状态文件和有时间戳的 dmesg。Dashboard 只调用固定脚本路径，不应配置任意 root shell、`bash -c` 或可由请求内容拼接的命令。权限不足时恢复应失败并保留明确错误码，不应扩大权限范围。
 
-现场验收记录不改变比赛报告，也不能宣传为完全安全。RT 与 Dashboard 已实现 Tilt `>=65°` 时 Pan 限制在中心 `±1°` 的保守互锁，并在 Tilt `69.9°` 实测阻断 Pan `+5°`；完整机械边界仍需操作员现场观察。GPIO 急停软件链已覆盖 CAN 停止和云台保持，但 D7 物理触发与响应时间尚未实测。烧录和运行时仍须保留机械限位、清场、人工观察和可达的独立急停措施。
+`authorized=0/1` 和端口 `disable=1/0` 都只是 USB 软件逻辑控制，不证明板载 USB 5 V 已经断开。若本次恢复时间窗内再次出现 descriptor timeout `-110` 且仍无法枚举，状态保持 `VBUS_POWER_CYCLE_REQUIRED`；这表示软件逻辑复位失败。硬件没有可控 VBUS 时，必须物理断开并恢复相机供电。无法可靠取得 dmesg 时间边界时只报告 `DMESG_WINDOW_UNAVAILABLE`，不得引用旧日志断言需要 VBUS 断电。
+
+## 6. 运行与验收约束
+
+- RGB-D 推荐工作模式为 RGB `640x480@15` + Depth `640x480@30`；采集前必须确认两路帧计数持续增长。
+- 相机恢复只允许进程级和指定 Xtion 设备/精确端口级操作，禁止 whole-xHCI unbind/bind。单次采集应在子进程中隔离，失败后必须恢复网页图像流。
+- `turntable_roi.json` 以直径 `250 mm`、高度 `375 mm`、Pan `0°`、Tilt `70°` 作为标定起点；机械装配、相机或转盘位置变化后必须重新标定。
+- 高度轴验收覆盖 `0-399 mm`，最终误差不超过 `±0.1 mm`；转盘误差不超过 `±0.3°`；Pan/Tilt 误差不超过 `±0.5°`。
+- 四角度采集应连续执行三轮，每轮取得四个新的 `capture_ready` 并逐一回写 `capture_done`。任何一轴未到位、相机离线或令牌超时都必须中止本轮并记录具体状态。
+- 高度 `0-20 mm` 时 Tilt 不得进入负角；Tilt 接近 `0°` 时 Pan 限制在 `±30°`。高 Tilt 区域采用更严格的 Pan 约束，实际边界仍须按装配结果标定。
+
+软件互锁不能替代机械限位和独立急停。烧录、回零、边界标定与运动验收期间必须清场、人工观察，并确保急停装置随时可达。

@@ -23,12 +23,12 @@
 - 采集 session、RGB/Depth 原始大数据、`*.ply`、日志和缓存。
 - 报告渲染中间目录、PDF、临时文件。
 
-## 当前关键更新
+## 模块范围
 
-- RT-Thread 联动控制、低位防撞、安全状态、云台 busy guard 和空闲保持修正。
-- Linux dashboard 运动中重复点击跳过、结果时间线、PLY 读取接口和导入结果展示支持。
-- 视觉采集链路保留 RGB-D/PLY/session 元数据、OpenNI2/RGA/Open3D 入口，并包含 xHCI 自动恢复和采集子进程隔离。
-- 现场板卡为 `192.168.3.156`；已验证 `amp.img` SHA256 为 `d069487251e4b31e38d76fb0e6c63f631316b9dd318e7f2f335208c0f5d5b6f7`，烧录范围仍仅限 AMP 分区中的 FIT `amp.img`。
-- 稳定相机模式为 RGB `640x480@15` + Depth `640x480@30`；`turntable_roi.json` 的转盘直径为 `250 mm`，标定姿态为高度 `375 mm`、Pan `0`、Tilt `70`。
-- 2026-07-12 三轮四角度采集通过；从高度 `325 mm`、Tilt `50.7` 的任意姿态自动预置后，第四轮也通过，采集握手 `ready/done=4/4`；高度 `0-399 mm` 全量程通过。
-- 上述验收不证明完全安全：高 Tilt 碰撞边界仍需人工限制，GPIO 急停软件全轴覆盖尚未证明。本轮事实校正未修改比赛报告。
+- RT-Thread：多轴驱动、联动状态机、低位防撞、安全状态与采集令牌接口。
+- Linux dashboard：设备状态、运动控制、MSH 交互、采集任务、结果时间线和 PLY 查看接口。
+- 视觉采集：RGB-D/PLY/session 元数据、OpenNI2/RGA/Open3D 入口、点云配准与测量流程。
+- NPU：数据集整理、Fast-SCNN 训练、ONNX 导出、RKNN Toolkit2 转换和质量门禁脚本。
+- 构建与部署：SDK overlay、FIT `amp.img` 打包说明以及 AMP 分区烧录约束。
+
+仓库中的配置值是复现起点，不替代目标设备上的标定和验收。转盘直径、相机姿态、机械边界、急停输入和各轴方向必须在实际装配后重新核对。固件部署范围始终仅限 FIT `amp.img` 对应的 AMP 分区。

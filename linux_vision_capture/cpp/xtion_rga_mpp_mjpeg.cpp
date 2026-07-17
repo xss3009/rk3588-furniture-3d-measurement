@@ -95,6 +95,26 @@ struct FrameStore {
     Stats stats;
 };
 
+bool configure_client_socket(int fd, int timeout_ms) {
+    if (fd < 0 || timeout_ms <= 0) return false;
+
+    timeval timeout{};
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+    const int send_result = ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    const int receive_result = ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    return send_result == 0 && receive_result == 0;
+}
+
+std::vector<uint8_t> wait_for_stream_frame(
+    FrameStore &store,
+    bool depth,
+    std::chrono::milliseconds max_wait) {
+    std::unique_lock<std::mutex> lock(store.mutex);
+    store.cv.wait_for(lock, max_wait);
+    return depth ? store.depth_jpeg : store.jpeg;
+}
+
 uint64_t now_us() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
@@ -892,17 +912,10 @@ void handle_client(int client_fd, FrameStore &store) {
                    "Pragma: no-cache\r\n"
                    "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                    "Connection: close\r\n\r\n");
-        uint64_t seq = 0;
         while (!g_stop.load()) {
-            std::vector<uint8_t> jpeg;
-            {
-                std::unique_lock<std::mutex> lock(store.mutex);
-                store.cv.wait_for(lock, std::chrono::seconds(2), [&] { return store.sequence != seq || g_stop.load(); });
-                if (g_stop.load()) break;
-                if (store.sequence == seq || store.jpeg.empty()) continue;
-                seq = store.sequence;
-                jpeg = store.jpeg;
-            }
+            std::vector<uint8_t> jpeg = wait_for_stream_frame(store, false, std::chrono::milliseconds(100));
+            if (g_stop.load()) break;
+            if (jpeg.empty()) continue;
             std::ostringstream part;
             part << "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " << jpeg.size() << "\r\n\r\n";
             write_text(client_fd, part.str());
@@ -919,17 +932,10 @@ void handle_client(int client_fd, FrameStore &store) {
                    "Pragma: no-cache\r\n"
                    "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                    "Connection: close\r\n\r\n");
-        uint64_t seq = 0;
         while (!g_stop.load()) {
-            std::vector<uint8_t> jpeg;
-            {
-                std::unique_lock<std::mutex> lock(store.mutex);
-                store.cv.wait_for(lock, std::chrono::seconds(2), [&] { return store.depth_sequence != seq || g_stop.load(); });
-                if (g_stop.load()) break;
-                if (store.depth_sequence == seq || store.depth_jpeg.empty()) continue;
-                seq = store.depth_sequence;
-                jpeg = store.depth_jpeg;
-            }
+            std::vector<uint8_t> jpeg = wait_for_stream_frame(store, true, std::chrono::milliseconds(100));
+            if (g_stop.load()) break;
+            if (jpeg.empty()) continue;
             std::ostringstream part;
             part << "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " << jpeg.size() << "\r\n\r\n";
             write_text(client_fd, part.str());
@@ -968,6 +974,10 @@ void http_loop(const Options &opt, FrameStore &store) {
         int client_fd = ::accept(server_fd, reinterpret_cast<sockaddr *>(&client_addr), &len);
         if (client_fd < 0) {
             if (g_stop.load()) break;
+            continue;
+        }
+        if (!configure_client_socket(client_fd, 2000)) {
+            ::close(client_fd);
             continue;
         }
         std::thread([client_fd, &store] {

@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 
 $bspDir = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path (Join-Path $bspDir 'applications\rtpa_stepper.c'))) {
-    $root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-    $bspDir = Join-Path $root 'bsp\rockchip\rk3588-64'
+    . (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+    $bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
 }
 $appDir = Join-Path $bspDir 'applications'
 $mksHeaderPath = Join-Path $appDir 'rtpa_mks_servo_can.h'

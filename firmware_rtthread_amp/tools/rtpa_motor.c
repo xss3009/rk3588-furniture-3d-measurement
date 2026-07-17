@@ -8,12 +8,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +31,56 @@
 #define RTPA_MOTOR_CAL_JSON_MAX      65536U
 #define RTPA_MSH_LOCK_PATH           "/tmp/rtpa_msh.lock"
 #define RTPA_LINKAGE_SNAPSHOT_RETRIES 8U
+#define RTPA_STEPPER_LOCK_PATH_FMT   "/tmp/rtpa_motor_cmd_stepper_%08" PRIx32 ".lock"
+#define RTPA_GIMBAL_LOCK_PATH_FMT    "/tmp/rtpa_motor_cmd_gimbal_%08" PRIx32 ".lock"
+#define RTPA_LINKAGE_LOCK_PATH_FMT   "/tmp/rtpa_motor_cmd_linkage_%08" PRIx32 ".lock"
+#define RTPA_CMD_LOCK_MAGIC          0x4B4C4D52U /* RMLK */
+#define RTPA_CMD_LOCK_VERSION        1U
+#define RTPA_CMD_LOCK_RETRY_US       1000U
+#define RTPA_CMD_LOCK_CLEANUP_MS     1000U
+
+enum rtpa_cmd_slot
+{
+    RTPA_CMD_SLOT_STEPPER = 0,
+    RTPA_CMD_SLOT_GIMBAL,
+    RTPA_CMD_SLOT_LINKAGE,
+    RTPA_CMD_SLOT_COUNT,
+};
+
+struct rtpa_cmd_owner
+{
+    int32_t pid;
+    uint32_t seq;
+    uint64_t start_time;
+};
+
+struct rtpa_cmd_lock_state
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t reserved;
+    struct rtpa_cmd_owner owners[RTPA_CMD_SLOT_COUNT];
+};
+
+struct rtpa_cmd_lock
+{
+    int fd;
+    enum rtpa_cmd_slot slot;
+    uint64_t deadline_ms;
+    uint64_t owner_start_time;
+    struct rtpa_cmd_lock_state state;
+};
+
+struct rtpa_cmd_response
+{
+    uint32_t result;
+    uint32_t param_len;
+    uint32_t param_value;
+};
+
+_Static_assert(sizeof(struct rtpa_cmd_lock_state) == 64U,
+               "RTPA command lock state size must stay stable");
 
 struct rtpa_motor_context
 {
@@ -95,6 +148,556 @@ static void rtpa_volatile_memcpy_from(void *dst, const volatile void *src, uint3
     {
         out[i] = in[i];
     }
+}
+
+static int rtpa_proc_identity(pid_t pid, uint64_t *start_time, char *state)
+{
+    char path[64];
+    char buffer[512];
+    char *cursor;
+    char *end;
+    ssize_t len;
+    uint64_t value;
+    unsigned int field;
+    int fd;
+
+    if ((pid <= 0) || (start_time == NULL))
+    {
+        return -EINVAL;
+    }
+
+    if (snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid) >= (int)sizeof(path))
+    {
+        return -ENAMETOOLONG;
+    }
+
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+    {
+        return -errno;
+    }
+    do
+    {
+        len = read(fd, buffer, sizeof(buffer) - 1U);
+    } while ((len < 0) && (errno == EINTR));
+    close(fd);
+    if (len <= 0)
+    {
+        return (len == 0) ? -EPROTO : -errno;
+    }
+    buffer[len] = '\0';
+
+    cursor = strrchr(buffer, ')');
+    if ((cursor == NULL) || (cursor[1] != ' ') || (cursor[2] == '\0'))
+    {
+        return -EPROTO;
+    }
+    cursor += 2;
+    if (state != NULL)
+    {
+        *state = *cursor;
+    }
+
+    for (field = 3U; field < 22U; ++field)
+    {
+        cursor = strchr(cursor, ' ');
+        if (cursor == NULL)
+        {
+            return -EPROTO;
+        }
+        do
+        {
+            ++cursor;
+        } while (*cursor == ' ');
+    }
+
+    errno = 0;
+    value = strtoull(cursor, &end, 10);
+    if ((errno != 0) || (end == cursor))
+    {
+        return -EPROTO;
+    }
+    *start_time = value;
+    return 0;
+}
+
+static bool rtpa_cmd_owner_alive(const struct rtpa_cmd_owner *owner)
+{
+    uint64_t start_time;
+    char state = '\0';
+    int ret;
+
+    if ((owner == NULL) || (owner->pid <= 0) || (owner->start_time == 0U))
+    {
+        return true;
+    }
+
+    ret = rtpa_proc_identity((pid_t)owner->pid, &start_time, &state);
+    if (ret == 0)
+    {
+        if ((state == 'Z') || (state == 'X'))
+        {
+            return false;
+        }
+        return owner->start_time == start_time;
+    }
+
+    if ((ret == -ENOENT) || (ret == -ESRCH))
+    {
+        return false;
+    }
+    return true;
+}
+
+static bool rtpa_cmd_owner_matches(const struct rtpa_cmd_owner *owner,
+                                   uint64_t owner_start_time)
+{
+    if ((owner == NULL) || (owner->pid != (int32_t)getpid()))
+    {
+        return false;
+    }
+    return (owner->start_time != 0U) && (owner_start_time != 0U) &&
+           (owner->start_time == owner_start_time);
+}
+
+static int rtpa_cmd_lock_path(const struct rtpa_motor_context *ctx,
+                              enum rtpa_cmd_slot slot,
+                              char *path,
+                              size_t path_size)
+{
+    int len;
+
+    (void)ctx;
+    switch (slot)
+    {
+        case RTPA_CMD_SLOT_STEPPER:
+#ifdef RTPA_STEPPER_LOCK_PATH
+            len = snprintf(path, path_size, "%s", RTPA_STEPPER_LOCK_PATH);
+#else
+            len = snprintf(path, path_size, RTPA_STEPPER_LOCK_PATH_FMT, ctx->shm_base);
+#endif
+            break;
+        case RTPA_CMD_SLOT_GIMBAL:
+#ifdef RTPA_GIMBAL_LOCK_PATH
+            len = snprintf(path, path_size, "%s", RTPA_GIMBAL_LOCK_PATH);
+#else
+            len = snprintf(path, path_size, RTPA_GIMBAL_LOCK_PATH_FMT, ctx->shm_base);
+#endif
+            break;
+        case RTPA_CMD_SLOT_LINKAGE:
+#ifdef RTPA_LINKAGE_LOCK_PATH
+            len = snprintf(path, path_size, "%s", RTPA_LINKAGE_LOCK_PATH);
+#else
+            len = snprintf(path, path_size, RTPA_LINKAGE_LOCK_PATH_FMT, ctx->shm_base);
+#endif
+            break;
+        case RTPA_CMD_SLOT_COUNT:
+            return -EINVAL;
+    }
+
+    return ((len < 0) || ((size_t)len >= path_size)) ? -ENAMETOOLONG : 0;
+}
+
+static int rtpa_cmd_lock_open(const struct rtpa_motor_context *ctx,
+                              enum rtpa_cmd_slot slot)
+{
+    struct stat st;
+    char path[96];
+    int ret;
+    int fd;
+
+    ret = rtpa_cmd_lock_path(ctx, slot, path, sizeof(path));
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+    {
+        return -errno;
+    }
+    if (fstat(fd, &st) != 0)
+    {
+        int ret = -errno;
+        close(fd);
+        return ret;
+    }
+    if (!S_ISREG(st.st_mode) || (st.st_uid != geteuid()))
+    {
+        close(fd);
+        return -EPERM;
+    }
+    return fd;
+}
+
+static int rtpa_cmd_lock_set(int fd, short type)
+{
+    struct flock fl;
+
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = type;
+    fl.l_whence = SEEK_SET;
+    return fcntl(fd, F_OFD_SETLK, &fl);
+}
+
+static int rtpa_cmd_lock_acquire(int fd, uint64_t deadline_ms)
+{
+    for (;;)
+    {
+        if (rtpa_cmd_lock_set(fd, F_WRLCK) == 0)
+        {
+            return 0;
+        }
+        if ((errno != EACCES) && (errno != EAGAIN) && (errno != EINTR))
+        {
+            return -errno;
+        }
+        if (monotonic_ms() >= deadline_ms)
+        {
+            return -EBUSY;
+        }
+        usleep(RTPA_CMD_LOCK_RETRY_US);
+    }
+}
+
+static void rtpa_cmd_lock_close(struct rtpa_cmd_lock *lock)
+{
+    if ((lock == NULL) || (lock->fd < 0))
+    {
+        return;
+    }
+    (void)rtpa_cmd_lock_set(lock->fd, F_UNLCK);
+    close(lock->fd);
+    lock->fd = -1;
+}
+
+static int rtpa_cmd_state_read(int fd, struct rtpa_cmd_lock_state *state)
+{
+    uint8_t *out = (uint8_t *)state;
+    size_t done = 0U;
+
+    while (done < sizeof(*state))
+    {
+        ssize_t len = pread(fd, out + done, sizeof(*state) - done, (off_t)done);
+
+        if (len > 0)
+        {
+            done += (size_t)len;
+            continue;
+        }
+        if ((len < 0) && (errno == EINTR))
+        {
+            continue;
+        }
+        if (len < 0)
+        {
+            return -errno;
+        }
+        break;
+    }
+
+    if (done == 0U)
+    {
+        memset(state, 0, sizeof(*state));
+        state->magic = RTPA_CMD_LOCK_MAGIC;
+        state->version = RTPA_CMD_LOCK_VERSION;
+        state->size = sizeof(*state);
+        return 0;
+    }
+    if (done != sizeof(*state))
+    {
+        return -EPROTO;
+    }
+    if ((state->magic != RTPA_CMD_LOCK_MAGIC) ||
+        (state->version != RTPA_CMD_LOCK_VERSION) ||
+        (state->size != sizeof(*state)))
+    {
+        return -EPROTONOSUPPORT;
+    }
+    return 0;
+}
+
+static int rtpa_cmd_state_write(int fd, const struct rtpa_cmd_lock_state *state)
+{
+    const uint8_t *in = (const uint8_t *)state;
+    size_t done = 0U;
+
+    while (done < sizeof(*state))
+    {
+        ssize_t len = pwrite(fd, in + done, sizeof(*state) - done, (off_t)done);
+
+        if (len > 0)
+        {
+            done += (size_t)len;
+            continue;
+        }
+        if ((len < 0) && (errno == EINTR))
+        {
+            continue;
+        }
+        return (len == 0) ? -EIO : -errno;
+    }
+    return 0;
+}
+
+static void rtpa_cmd_slot_values(struct rtpa_motor_context *ctx,
+                                 enum rtpa_cmd_slot slot,
+                                 uint32_t *seq,
+                                 uint32_t *ack)
+{
+    switch (slot)
+    {
+        case RTPA_CMD_SLOT_STEPPER:
+            *seq = ctx->stepper->cmd.seq;
+            *ack = ctx->stepper->cmd.ack;
+            break;
+        case RTPA_CMD_SLOT_GIMBAL:
+            *seq = ctx->gimbal->cmd.seq;
+            *ack = ctx->gimbal->cmd.ack;
+            break;
+        case RTPA_CMD_SLOT_LINKAGE:
+            *seq = ctx->linkage->cmd.seq;
+            *ack = ctx->linkage->cmd.ack;
+            break;
+        case RTPA_CMD_SLOT_COUNT:
+            *seq = 0U;
+            *ack = 0U;
+            break;
+    }
+}
+
+static int rtpa_cmd_slot_lock(struct rtpa_motor_context *ctx,
+                              enum rtpa_cmd_slot slot,
+                              uint32_t timeout_ms,
+                              struct rtpa_cmd_lock *lock)
+{
+    struct rtpa_cmd_owner *owner;
+    uint32_t seq;
+    uint32_t ack;
+    int ret;
+
+    memset(lock, 0, sizeof(*lock));
+    lock->fd = rtpa_cmd_lock_open(ctx, slot);
+    if (lock->fd < 0)
+    {
+        return lock->fd;
+    }
+    lock->slot = slot;
+    lock->deadline_ms = monotonic_ms() + timeout_ms;
+    ret = rtpa_proc_identity(getpid(), &lock->owner_start_time, NULL);
+    if ((ret != 0) || (lock->owner_start_time == 0U))
+    {
+        rtpa_cmd_lock_close(lock);
+        return (ret != 0) ? ret : -EPROTO;
+    }
+
+    for (;;)
+    {
+        ret = rtpa_cmd_lock_acquire(lock->fd, lock->deadline_ms);
+        if (ret != 0)
+        {
+            close(lock->fd);
+            lock->fd = -1;
+            return ret;
+        }
+        ret = rtpa_cmd_state_read(lock->fd, &lock->state);
+        if (ret != 0)
+        {
+            rtpa_cmd_lock_close(lock);
+            return ret;
+        }
+
+        rtpa_barrier();
+        rtpa_cmd_slot_values(ctx, slot, &seq, &ack);
+        owner = &lock->state.owners[slot];
+        if (owner->pid != 0)
+        {
+            if ((seq == ack) && (owner->seq != seq))
+            {
+                memset(owner, 0, sizeof(*owner));
+                ret = rtpa_cmd_state_write(lock->fd, &lock->state);
+                if (ret != 0)
+                {
+                    rtpa_cmd_lock_close(lock);
+                    return ret;
+                }
+            }
+            else if (rtpa_cmd_owner_alive(owner) || (seq != ack))
+            {
+                (void)rtpa_cmd_lock_set(lock->fd, F_UNLCK);
+                if (monotonic_ms() >= lock->deadline_ms)
+                {
+                    close(lock->fd);
+                    lock->fd = -1;
+                    return -EBUSY;
+                }
+                usleep(RTPA_CMD_LOCK_RETRY_US);
+                continue;
+            }
+            else
+            {
+                memset(owner, 0, sizeof(*owner));
+                ret = rtpa_cmd_state_write(lock->fd, &lock->state);
+                if (ret != 0)
+                {
+                    rtpa_cmd_lock_close(lock);
+                    return ret;
+                }
+            }
+        }
+
+        if (seq == ack)
+        {
+            return 0;
+        }
+
+        (void)rtpa_cmd_lock_set(lock->fd, F_UNLCK);
+        if (monotonic_ms() >= lock->deadline_ms)
+        {
+            close(lock->fd);
+            lock->fd = -1;
+            return -EBUSY;
+        }
+        usleep(RTPA_CMD_LOCK_RETRY_US);
+    }
+}
+
+static int rtpa_cmd_slot_publish(struct rtpa_cmd_lock *lock, uint32_t seq)
+{
+    struct rtpa_cmd_owner *owner = &lock->state.owners[lock->slot];
+    int ret;
+
+    owner->pid = (int32_t)getpid();
+    owner->seq = seq;
+    owner->start_time = lock->owner_start_time;
+    ret = rtpa_cmd_state_write(lock->fd, &lock->state);
+    if (ret != 0)
+    {
+        rtpa_cmd_lock_close(lock);
+    }
+    return ret;
+}
+
+static int rtpa_cmd_slot_relock(struct rtpa_motor_context *ctx,
+                                struct rtpa_cmd_lock *lock,
+                                uint32_t seq)
+{
+    struct rtpa_cmd_owner *owner;
+    uint64_t deadline_ms = monotonic_ms() + RTPA_CMD_LOCK_CLEANUP_MS;
+    int ret;
+
+    lock->fd = rtpa_cmd_lock_open(ctx, lock->slot);
+    if (lock->fd < 0)
+    {
+        return lock->fd;
+    }
+    ret = rtpa_cmd_lock_acquire(lock->fd, deadline_ms);
+    if (ret != 0)
+    {
+        close(lock->fd);
+        lock->fd = -1;
+        return ret;
+    }
+    ret = rtpa_cmd_state_read(lock->fd, &lock->state);
+    if (ret != 0)
+    {
+        rtpa_cmd_lock_close(lock);
+        return ret;
+    }
+    owner = &lock->state.owners[lock->slot];
+    if (!rtpa_cmd_owner_matches(owner, lock->owner_start_time) || (owner->seq != seq))
+    {
+        rtpa_cmd_lock_close(lock);
+        return -EPROTO;
+    }
+    return 0;
+}
+
+static int rtpa_cmd_slot_clear_owner(struct rtpa_cmd_lock *lock)
+{
+    struct rtpa_cmd_owner *owner = &lock->state.owners[lock->slot];
+    int ret;
+
+    memset(owner, 0, sizeof(*owner));
+    ret = rtpa_cmd_state_write(lock->fd, &lock->state);
+    rtpa_cmd_lock_close(lock);
+    return ret;
+}
+
+static void rtpa_cmd_slot_abandon(struct rtpa_motor_context *ctx,
+                                  struct rtpa_cmd_lock *lock,
+                                  uint32_t seq)
+{
+    if (rtpa_cmd_slot_relock(ctx, lock, seq) == 0)
+    {
+        (void)rtpa_cmd_slot_clear_owner(lock);
+    }
+}
+
+static int rtpa_cmd_slot_finish(struct rtpa_motor_context *ctx,
+                                struct rtpa_cmd_lock *lock,
+                                uint32_t seq,
+                                struct rtpa_cmd_response *response)
+{
+    uint32_t current_seq;
+    uint32_t ack;
+    int ret;
+
+    rtpa_barrier();
+    rtpa_cmd_slot_values(ctx, lock->slot, &current_seq, &ack);
+    if ((current_seq != seq) || (ack != seq))
+    {
+        return -EPROTO;
+    }
+
+    memset(response, 0, sizeof(*response));
+    switch (lock->slot)
+    {
+        case RTPA_CMD_SLOT_STEPPER:
+            response->result = ctx->stepper->cmd.result;
+            break;
+        case RTPA_CMD_SLOT_GIMBAL:
+            response->result = ctx->gimbal->cmd.result;
+            response->param_len = ctx->gimbal->cmd.param_len;
+            response->param_value = ctx->gimbal->cmd.param_value;
+            break;
+        case RTPA_CMD_SLOT_LINKAGE:
+            response->result = ctx->linkage->cmd.result;
+            break;
+        case RTPA_CMD_SLOT_COUNT:
+            return -EINVAL;
+    }
+
+    ret = rtpa_cmd_slot_relock(ctx, lock, seq);
+    if (ret != 0)
+    {
+        fprintf(stderr,
+                "rtpa command slot %d owner relock failed after ACK: %d\n",
+                lock->slot, ret);
+        return 0;
+    }
+    ret = rtpa_cmd_slot_clear_owner(lock);
+    if (ret != 0)
+    {
+        fprintf(stderr,
+                "rtpa command slot %d owner cleanup failed after ACK: %d\n",
+                lock->slot, ret);
+    }
+    return 0;
+}
+
+static uint32_t rtpa_cmd_timeout_remaining(const struct rtpa_cmd_lock *lock)
+{
+    uint64_t now = monotonic_ms();
+    uint64_t remaining;
+
+    if (now >= lock->deadline_ms)
+    {
+        return 0U;
+    }
+    remaining = lock->deadline_ms - now;
+    return (remaining > UINT32_MAX) ? UINT32_MAX : (uint32_t)remaining;
 }
 
 static uint32_t next_seq(volatile struct rtpa_stepper_block *block)
@@ -411,6 +1014,7 @@ static int rtpa_linkage_status_invariants(const struct rtpa_linkage_status *stat
     if ((status->task_type == RTPA_LINKAGE_TASK_NONE) &&
         (status->task_state != RTPA_LINKAGE_STATE_IDLE) &&
         (status->task_state != RTPA_LINKAGE_STATE_DONE) &&
+        (status->task_state != RTPA_LINKAGE_STATE_FAULT) &&
         (status->task_state != RTPA_LINKAGE_STATE_ABORTED))
     {
         return -EPROTO;
@@ -422,12 +1026,28 @@ static int rtpa_linkage_status_invariants(const struct rtpa_linkage_status *stat
 static int send_cmd(struct rtpa_motor_context *ctx, const struct rtpa_stepper_cmd *src)
 {
     volatile struct rtpa_stepper_block *block = ctx->stepper;
-    uint32_t seq = next_seq(block);
+    struct rtpa_cmd_lock lock;
+    struct rtpa_cmd_response response;
+    uint32_t seq;
     uint32_t timeout_ms = ctx->timeout_ms;
+    uint32_t ack_timeout_ms;
+    int ret;
 
     if (src->timeout_ms != 0U)
     {
         timeout_ms = src->timeout_ms;
+    }
+
+    ret = rtpa_cmd_slot_lock(ctx, RTPA_CMD_SLOT_STEPPER, timeout_ms, &lock);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    seq = next_seq(block);
+    ret = rtpa_cmd_slot_publish(&lock, seq);
+    if (ret != 0)
+    {
+        return ret;
     }
 
     block->cmd.magic = RTPA_STEPPER_MAGIC;
@@ -452,20 +1072,31 @@ static int send_cmd(struct rtpa_motor_context *ctx, const struct rtpa_stepper_cm
     rtpa_barrier();
     block->cmd.seq = seq;
     rtpa_barrier();
+    rtpa_cmd_lock_close(&lock);
 
-    if (wait_ack(block, seq, timeout_ms) != 0)
+    ack_timeout_ms = rtpa_cmd_timeout_remaining(&lock);
+    if ((ack_timeout_ms == 0U) || (wait_ack(block, seq, ack_timeout_ms) != 0))
     {
+        rtpa_cmd_slot_abandon(ctx, &lock, seq);
         return -ETIMEDOUT;
     }
 
-    return (block->cmd.result == RTPA_STEPPER_RESULT_OK) ? 0 : (int)block->cmd.result;
+    ret = rtpa_cmd_slot_finish(ctx, &lock, seq, &response);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    return (response.result == RTPA_STEPPER_RESULT_OK) ? 0 : (int)response.result;
 }
 
 static int send_gimbal_cmd(struct rtpa_motor_context *ctx, struct rtpa_gimbal_cmd *src)
 {
     volatile struct rtpa_gimbal_block *block = ctx->gimbal;
-    uint32_t seq = next_gimbal_seq(block);
+    struct rtpa_cmd_lock lock;
+    struct rtpa_cmd_response response;
+    uint32_t seq;
     uint32_t timeout_ms = ctx->timeout_ms;
+    uint32_t ack_timeout_ms;
     int ret;
 
     ret = check_gimbal_magic(ctx);
@@ -477,6 +1108,18 @@ static int send_gimbal_cmd(struct rtpa_motor_context *ctx, struct rtpa_gimbal_cm
     if ((src != NULL) && (src->timeout_ms != 0U))
     {
         timeout_ms = src->timeout_ms;
+    }
+
+    ret = rtpa_cmd_slot_lock(ctx, RTPA_CMD_SLOT_GIMBAL, timeout_ms, &lock);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    seq = next_gimbal_seq(block);
+    ret = rtpa_cmd_slot_publish(&lock, seq);
+    if (ret != 0)
+    {
+        return ret;
     }
 
     block->cmd.magic = RTPA_GIMBAL_MAGIC;
@@ -498,19 +1141,27 @@ static int send_gimbal_cmd(struct rtpa_motor_context *ctx, struct rtpa_gimbal_cm
     rtpa_barrier();
     block->cmd.seq = seq;
     rtpa_barrier();
+    rtpa_cmd_lock_close(&lock);
 
-    if (wait_gimbal_ack(block, seq, timeout_ms) != 0)
+    ack_timeout_ms = rtpa_cmd_timeout_remaining(&lock);
+    if ((ack_timeout_ms == 0U) || (wait_gimbal_ack(block, seq, ack_timeout_ms) != 0))
     {
+        rtpa_cmd_slot_abandon(ctx, &lock, seq);
         return -ETIMEDOUT;
     }
 
+    ret = rtpa_cmd_slot_finish(ctx, &lock, seq, &response);
+    if (ret != 0)
+    {
+        return ret;
+    }
     if (src->cmd == RTPA_GIMBAL_CMD_READ_PARAM)
     {
-        src->param_len = block->cmd.param_len;
-        src->param_value = block->cmd.param_value;
+        src->param_len = response.param_len;
+        src->param_value = response.param_value;
     }
 
-    return (block->cmd.result == RTPA_GIMBAL_RESULT_OK) ? 0 : (int)block->cmd.result;
+    return (response.result == RTPA_GIMBAL_RESULT_OK) ? 0 : (int)response.result;
 }
 
 static int wait_stepper_motion_complete(struct rtpa_motor_context *ctx,
@@ -623,8 +1274,11 @@ static int wait_gimbal_motion_complete(struct rtpa_motor_context *ctx,
 static int send_linkage_cmd(struct rtpa_motor_context *ctx, const struct rtpa_linkage_cmd *src)
 {
     volatile struct rtpa_linkage_block *block;
+    struct rtpa_cmd_lock lock;
+    struct rtpa_cmd_response response;
     uint32_t seq;
     uint32_t timeout_ms;
+    uint32_t ack_timeout_ms;
     int ret;
 
     ret = check_linkage_magic(ctx);
@@ -634,11 +1288,22 @@ static int send_linkage_cmd(struct rtpa_motor_context *ctx, const struct rtpa_li
     }
 
     block = ctx->linkage;
-    seq = next_linkage_seq(block);
     timeout_ms = ctx->timeout_ms;
     if ((src != NULL) && (src->timeout_ms != 0U))
     {
         timeout_ms = src->timeout_ms;
+    }
+
+    ret = rtpa_cmd_slot_lock(ctx, RTPA_CMD_SLOT_LINKAGE, timeout_ms, &lock);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    seq = next_linkage_seq(block);
+    ret = rtpa_cmd_slot_publish(&lock, seq);
+    if (ret != 0)
+    {
+        return ret;
     }
 
     block->cmd.magic = RTPA_LINKAGE_MAGIC;
@@ -657,13 +1322,21 @@ static int send_linkage_cmd(struct rtpa_motor_context *ctx, const struct rtpa_li
     rtpa_barrier();
     block->cmd.seq = seq;
     rtpa_barrier();
+    rtpa_cmd_lock_close(&lock);
 
-    if (wait_linkage_ack(block, seq, timeout_ms) != 0)
+    ack_timeout_ms = rtpa_cmd_timeout_remaining(&lock);
+    if ((ack_timeout_ms == 0U) || (wait_linkage_ack(block, seq, ack_timeout_ms) != 0))
     {
+        rtpa_cmd_slot_abandon(ctx, &lock, seq);
         return -ETIMEDOUT;
     }
 
-    return (block->cmd.result == RTPA_LINKAGE_RESULT_OK) ? 0 : (int)block->cmd.result;
+    ret = rtpa_cmd_slot_finish(ctx, &lock, seq, &response);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    return (response.result == RTPA_LINKAGE_RESULT_OK) ? 0 : (int)response.result;
 }
 
 int rtpa_motor_open(struct rtpa_motor_context **out, const struct rtpa_motor_options *options)
@@ -1024,6 +1697,7 @@ int rtpa_motor_home(struct rtpa_motor_context *ctx, uint32_t motor,
                     uint32_t current_ma, int64_t offset_counts, uint32_t timeout_ms)
 {
     struct rtpa_stepper_cmd req;
+    int ret;
 
     if (ctx == NULL)
     {
@@ -1038,7 +1712,8 @@ int rtpa_motor_home(struct rtpa_motor_context *ctx, uint32_t motor,
     req.home_current_ma = current_ma;
     req.home_offset_counts = offset_counts;
     req.timeout_ms = (timeout_ms != 0U) ? timeout_ms : RTPA_MOTOR_DEFAULT_MOTION_TIMEOUT_MS;
-    return send_cmd(ctx, &req);
+    ret = send_cmd(ctx, &req);
+    return (ret == 0) ? wait_stepper_motion_complete(ctx, motor, req.timeout_ms) : ret;
 }
 
 static int move_axis_async(struct rtpa_motor_context *ctx, uint32_t motor, uint32_t cmd,

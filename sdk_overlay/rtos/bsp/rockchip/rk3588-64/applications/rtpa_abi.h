@@ -123,6 +123,7 @@ enum rtpa_stepper_result
     RTPA_STEPPER_RESULT_BAD_CMD = 3,
     RTPA_STEPPER_RESULT_BAD_PARAM = 4,
     RTPA_STEPPER_RESULT_HW_ERROR = 5,
+    RTPA_STEPPER_RESULT_HOME_ALIGNMENT_ERROR = 6,
 };
 
 enum rtpa_gimbal_cmd_id

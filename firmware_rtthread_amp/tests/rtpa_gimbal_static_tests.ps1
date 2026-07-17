@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-$bspDir = Join-Path $root 'bsp\rockchip\rk3588-64'
+. (Join-Path $PSScriptRoot 'rtpa_test_paths.ps1')
+$bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
 $appDir = Join-Path $bspDir 'applications'
 $boardCommonDir = Join-Path $bspDir 'board\common'
 $testsDir = Join-Path $bspDir 'tests'
@@ -60,6 +60,80 @@ function Get-TextBetween {
     return $Text.Substring($startMatch.Index, $length)
 }
 
+function Get-GimbalWorkGuardOutcome {
+    param(
+        [ValidateSet('Pan', 'Tilt')][string]$Axis,
+        [int64]$TargetMdeg,
+        [int64]$PeerMdeg = 0,
+        [int64]$PanActualMdeg = 0
+    )
+
+    if (($Axis -eq 'Pan') -and (($TargetMdeg -lt -78000) -or ($TargetMdeg -gt 78000))) {
+        return [pscustomobject]@{ Result = 'BAD_PARAM'; TargetMdeg = $null }
+    }
+    if (($Axis -eq 'Tilt') -and (($TargetMdeg -lt -53000) -or ($TargetMdeg -gt 83000))) {
+        return [pscustomobject]@{ Result = 'BAD_PARAM'; TargetMdeg = $null }
+    }
+    if (($Axis -eq 'Pan') -and ($PeerMdeg -ge 65000) -and
+        ([math]::Abs($TargetMdeg) -gt 1000)) {
+        return [pscustomobject]@{ Result = 'BAD_PARAM'; TargetMdeg = $null }
+    }
+    if (($Axis -eq 'Tilt') -and ($TargetMdeg -ge 65000) -and
+        (([math]::Abs($PanActualMdeg) -gt 1000) -or ([math]::Abs($PeerMdeg) -gt 1000))) {
+        return [pscustomobject]@{ Result = 'BAD_PARAM'; TargetMdeg = $null }
+    }
+
+    return [pscustomobject]@{ Result = 'OK'; TargetMdeg = $TargetMdeg }
+}
+
+$workBoundaryVectors = @(
+    @{ Axis = 'Pan'; Target = -78000; Peer = 64000 },
+    @{ Axis = 'Pan'; Target = 78000; Peer = 64000 },
+    @{ Axis = 'Tilt'; Target = -53000; Peer = 0 },
+    @{ Axis = 'Tilt'; Target = 83000; Peer = 0 },
+    @{ Axis = 'Pan'; Target = -1000; Peer = 65000 },
+    @{ Axis = 'Pan'; Target = 1000; Peer = 65000 },
+    @{ Axis = 'Tilt'; Target = 65000; Peer = -1000 },
+    @{ Axis = 'Tilt'; Target = 83000; Peer = 1000 }
+)
+foreach ($vector in $workBoundaryVectors) {
+    $outcome = Get-GimbalWorkGuardOutcome -Axis $vector.Axis -TargetMdeg $vector.Target -PeerMdeg $vector.Peer
+    if (($outcome.Result -ne 'OK') -or ($outcome.TargetMdeg -ne $vector.Target)) {
+        throw ("In-range {0} target {1} must pass unchanged." -f $vector.Axis, $vector.Target)
+    }
+}
+
+$workRejectVectors = @(
+    @{ Axis = 'Pan'; Target = -78001; Peer = 0 },
+    @{ Axis = 'Pan'; Target = 78001; Peer = 0 },
+    @{ Axis = 'Tilt'; Target = -53001; Peer = 0 },
+    @{ Axis = 'Tilt'; Target = 83001; Peer = 0 },
+    @{ Axis = 'Pan'; Target = -1001; Peer = 65000 },
+    @{ Axis = 'Pan'; Target = 1001; Peer = 65000 },
+    @{ Axis = 'Tilt'; Target = 65000; Peer = -1001 },
+    @{ Axis = 'Tilt'; Target = 65000; Peer = 1001 }
+)
+foreach ($vector in $workRejectVectors) {
+    $outcome = Get-GimbalWorkGuardOutcome -Axis $vector.Axis -TargetMdeg $vector.Target -PeerMdeg $vector.Peer
+    if (($outcome.Result -ne 'BAD_PARAM') -or ($null -ne $outcome.TargetMdeg)) {
+        throw ("Unsafe {0} target {1} must be rejected, not clamped." -f $vector.Axis, $vector.Target)
+    }
+}
+
+$relativeCrossingVectors = @(
+    @{ Axis = 'Pan'; Actual = 77000; Delta = 1001; Peer = 0 },
+    @{ Axis = 'Pan'; Actual = -77000; Delta = -1001; Peer = 0 },
+    @{ Axis = 'Tilt'; Actual = 82000; Delta = 1001; Peer = 0 },
+    @{ Axis = 'Tilt'; Actual = -52000; Delta = -1001; Peer = 0 }
+)
+foreach ($vector in $relativeCrossingVectors) {
+    $resolvedTarget = [int64]$vector.Actual + [int64]$vector.Delta
+    $outcome = Get-GimbalWorkGuardOutcome -Axis $vector.Axis -TargetMdeg $resolvedTarget -PeerMdeg $vector.Peer
+    if ($outcome.Result -ne 'BAD_PARAM') {
+        throw ("Relative {0} target {1} + {2} must be rejected after crossing the work limit." -f $vector.Axis, $vector.Actual, $vector.Delta)
+    }
+}
+
 $abi = Read-Required $abiPath 'RTPA ABI'
 $shm = Read-Required $shmPath 'RTPA shared memory'
 $app = Read-Required $appPath 'RTPA app'
@@ -79,6 +153,9 @@ $fsusWaitIdle = Get-TextBetween $fsus 'static\s+int\s+fsus_wait_uart_idle_locked
 $fsusRecvFrame = Get-TextBetween $fsus 'static\s+int\s+fsus_recv_frame_locked' 'static\s+int\s+fsus_exchange_locked' 'FSUS frame receive wait'
 $gimbalQueryEntry = Get-TextBetween $gimbal 'static\s+int\s+rtpa_gimbal_query_axis_locked' 'static\s+rt_uint32_t\s+rtpa_gimbal_issue_target_locked' 'Gimbal angle query path'
 $gimbalIssueTargetEntry = Get-TextBetween $gimbal 'static\s+rt_uint32_t\s+rtpa_gimbal_issue_target_locked' 'static\s+rt_uint32_t\s+rtpa_gimbal_start_locked' 'Gimbal target issue path'
+$gimbalGuardEntry = Get-TextBetween $gimbal 'static\s+rt_uint32_t\s+rtpa_gimbal_guard_target_locked' 'static\s+rt_uint32_t\s+rtpa_gimbal_guard_wheel_locked' 'Gimbal target safety guard'
+$gimbalStartEntry = Get-TextBetween $gimbal 'static\s+rt_uint32_t\s+rtpa_gimbal_start_locked' 'static\s+rt_uint32_t\s+rtpa_gimbal_stop_locked' 'Gimbal movement start path'
+$gimbalExecCmdEntry = Get-TextBetween $gimbal 'static\s+rt_uint32_t\s+rtpa_gimbal_exec_cmd_locked' 'rt_uint32_t\s+rtpa_gimbal_exec_cmd' 'Gimbal shared-memory command path'
 $gimbalWheelCase = Get-TextBetween $gimbal 'case\s+RTPA_GIMBAL_CMD_WHEEL:' 'case\s+RTPA_GIMBAL_CMD_READ_ANGLE:' 'Gimbal shared-memory wheel command path'
 $gimbalWheelMsh = Get-TextBetween $gimbal 'static\s+int\s+gimbal_wheel' 'MSH_CMD_EXPORT\(gimbal_wheel' 'Gimbal MSH wheel command path'
 $gimbalClearErrorCase = Get-TextBetween $gimbal 'case\s+RTPA_GIMBAL_CMD_CLEAR_ERROR:' 'case\s+RTPA_GIMBAL_CMD_READ_PARAM:' 'Gimbal clear-error command path'
@@ -234,10 +311,20 @@ Assert-Contains $gimbal 'RTPA_GIMBAL_SAFE_TILT_MIN_MDEG\s+0' 'Gimbal module must
 Assert-Contains $gimbal 'RTPA_GIMBAL_SAFE_TILT_EPS_MDEG\s+5000' 'Gimbal low-height pan guard must use the full 0..5 degree Tilt safety window.'
 Assert-Contains $gimbal 'RTPA_GIMBAL_SAFE_PAN_LIMIT_MDEG\s+30000' 'Gimbal module must restrict pan to +/-30 degrees in the low-height safety envelope.'
 Assert-Contains $gimbal 'RTPA_GIMBAL_SAFE_TILT_HOLD_MDEG\s+300' 'Low-height zero commands must use the measured +0.3 degree hardware hold bias to avoid settling below the physical safety boundary.'
+Assert-Contains $gimbal 'RTPA_GIMBAL_PAN_WORK_MIN_MDEG\s+\(?-78000\)?' 'Pan work minimum must be -78 degrees.'
+Assert-Contains $gimbal 'RTPA_GIMBAL_PAN_WORK_MAX_MDEG\s+78000' 'Pan work maximum must be +78 degrees.'
+Assert-Contains $gimbal 'RTPA_GIMBAL_TILT_WORK_MIN_MDEG\s+\(?-53000\)?' 'Tilt work minimum must be -53 degrees.'
+Assert-Contains $gimbal 'RTPA_GIMBAL_TILT_WORK_MAX_MDEG\s+83000' 'Tilt work maximum must be +83 degrees.'
+Assert-Contains $gimbalGuardEntry 'axis_id\s*==\s*RTPA_GIMBAL_AXIS_PAN[\s\S]{0,300}target_mdeg\s*<\s*RTPA_GIMBAL_PAN_WORK_MIN_MDEG[\s\S]{0,200}target_mdeg\s*>\s*RTPA_GIMBAL_PAN_WORK_MAX_MDEG[\s\S]{0,300}RTPA_GIMBAL_RESULT_BAD_PARAM' 'The lowest-level target guard must reject Pan work-limit violations.'
+Assert-Contains $gimbalGuardEntry 'axis_id\s*==\s*RTPA_GIMBAL_AXIS_TILT[\s\S]{0,300}target_mdeg\s*<\s*RTPA_GIMBAL_TILT_WORK_MIN_MDEG[\s\S]{0,200}target_mdeg\s*>\s*RTPA_GIMBAL_TILT_WORK_MAX_MDEG[\s\S]{0,300}RTPA_GIMBAL_RESULT_BAD_PARAM' 'The lowest-level target guard must reject Tilt work-limit violations.'
+Assert-NotContains $gimbalGuardEntry 'rtpa_gimbal_clamp32' 'Out-of-range gimbal targets must be rejected, never clamped into fake success.'
+Assert-Contains $gimbalStartEntry 'rtpa_gimbal_guard_target_locked\(axis_id,\s*target_mdeg\)[\s\S]{0,500}axis->target_mdeg\s*=\s*\(rt_int32_t\)target_mdeg' 'An accepted work-limit target must be stored unchanged only after the guard passes.'
+Assert-Contains $gimbalExecCmdEntry 'RTPA_GIMBAL_CMD_MOVE_REL:[\s\S]{0,200}\(rt_int64_t\)axis->actual_mdeg\s*\+\s*\(rt_int64_t\)target_mdeg' 'Shared-memory relative targets must use a wide sum before the lowest-level guard.'
+Assert-Contains $gimbal 'if\s*\(relative\)[\s\S]{0,200}\(rt_int64_t\)g_axes\[axis\]\.actual_mdeg\s*\+\s*\(rt_int64_t\)target_mdeg' 'C/MSH relative targets must use a wide sum before the lowest-level guard.'
 Assert-Contains $gimbal 'RTPA_GIMBAL_HIGH_TILT_MDEG\s+65000' 'Gimbal module must enter the measured high-Tilt collision envelope at 65 degrees.'
 Assert-Contains $gimbal 'RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG\s+1000' 'At high Tilt, Pan must remain within the conservative +/-1 degree center band.'
-Assert-Contains $gimbal 'peer_mdeg\s*>=\s*RTPA_GIMBAL_HIGH_TILT_MDEG[\s\S]{0,300}rtpa_gimbal_abs32\(target_mdeg\)\s*>\s*RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG' 'Pan targets outside the center band must be rejected while Tilt is high.'
-Assert-Contains $gimbal 'target_mdeg\s*>=\s*RTPA_GIMBAL_HIGH_TILT_MDEG[\s\S]{0,700}rtpa_gimbal_abs32\(peer_mdeg\)\s*>\s*RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG' 'Tilt targets entering the high collision band must be rejected until Pan is centered.'
+Assert-Contains $gimbal 'rtpa_gimbal_high_tilt_active_locked\(\)[\s\S]{0,300}rtpa_gimbal_abs32\(target_mdeg\)\s*>\s*RTPA_GIMBAL_HIGH_TILT_PAN_LIMIT_MDEG' 'Pan targets outside the center band must be rejected while current or pending Tilt is high.'
+Assert-Contains $gimbal 'target_mdeg\s*>=\s*RTPA_GIMBAL_HIGH_TILT_MDEG[\s\S]{0,700}rtpa_gimbal_pan_centered_for_high_tilt_locked\(\)' 'Tilt targets entering the high collision band must wait for both actual and pending Pan positions to be centered.'
 Assert-Contains $gimbal 'rtpa_stepper_block\(\)' 'Gimbal safety guard must inspect the shared-memory stepper block for current height.'
 Assert-Contains $gimbal 'RTPA_STEPPER_AXIS_LINEAR' 'Gimbal safety guard must read the linear height axis status.'
 Assert-Contains $gimbal 'rtpa_gimbal_guard_target_locked' 'Gimbal module must centralize the collision guard in a dedicated helper.'
