@@ -4,10 +4,13 @@
 
 在不修改网页 UI、Dashboard 控制接口、RT-Thread `scan4` 状态机和板端运行文件的前提下，新增一套主机侧十二角实验工具。工具用于比较四角与十二角点云覆盖、配准质量、尺寸误差和 NPU 前景分割效果；本阶段只编写和运行主机测试，不连接设备。
 
+通过主机测试和后续实机验收后，该十二角版本计划发布为 `v1.1.0`。在验收完成前不得提前创建或移动 `v1.1.0` 标签。
+
 ## 隔离边界
 
 - 基线固定为 Git 标签 `v1.0.0`，提交 `b720dc759d24725abb83f34eaefbfc09cdf37ae6`。
 - 实验代码位于分支 `feature/npu-12-angle-experiment`。
+- 目标发布版本为 `v1.1.0`；`v1.0.0` 保持不可变并继续作为现场基本功能回退点。
 - 不修改 `linux_dashboard/`、`firmware_rtthread_amp/`、`sdk_overlay/` 和生产 `capture_session.py`。
 - 不调用 `start_linkage_scan4`、`mark_linkage_capture_done` 或任何网页运动接口。
 - 实验会话使用独立目录和 `experimental_multiview` 来源标记，始终设置 `formal_training_eligible=false`，不能被结果页当作正式结果。
