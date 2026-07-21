@@ -1,0 +1,4 @@
+# Xtion Pro Live is a USB composite device. Its microphone driver can keep
+# switching alternate settings and starve the RGB-D interface on this board.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="1d27", ATTRS{idProduct}=="0601", ATTR{bInterfaceClass}=="01", RUN+="/usr/local/sbin/rtpa-xtion-no-audio %k"
+ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="1d27", ATTRS{idProduct}=="0601", ATTR{bInterfaceClass}=="01", RUN+="/usr/local/sbin/rtpa-xtion-no-audio %k"

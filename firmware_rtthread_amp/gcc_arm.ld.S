@@ -2,7 +2,6 @@
 /*
  * Copyright (c) 2022 Rockchip Electronics Co., Ltd.
  */
-
 #include "rtconfig.h"
 
 MEMORY

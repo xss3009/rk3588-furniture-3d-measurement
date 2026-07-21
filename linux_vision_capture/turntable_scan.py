@@ -49,6 +49,8 @@ FOREGROUND_COMPONENT_RADIUS_MM = 2.5
 FOREGROUND_COMPONENT_MIN_NEIGHBORS = 8
 FOREGROUND_COMPONENT_MIN_POINTS = 200
 FOREGROUND_COMPONENT_MIN_FRACTION = 0.6
+FOREGROUND_COMPONENT_FRAGMENT_MIN_POINTS = 20
+FOREGROUND_COMPONENT_HORIZONTAL_SUPPORT_MM = 2.5
 WARP_MAX_PLANE_TILT_DEG = 10.0
 HORIZONTAL_BOUNDS_PERCENTILE = 0.05
 ANGLE_SIGN_MIN_OVERLAP_GAIN = 0.10
@@ -374,30 +376,38 @@ def keep_dominant_connected_foreground(
     min_neighbors: int = FOREGROUND_COMPONENT_MIN_NEIGHBORS,
     min_points: int = FOREGROUND_COMPONENT_MIN_POINTS,
     min_fraction: float = FOREGROUND_COMPONENT_MIN_FRACTION,
+    fragment_min_points: int = FOREGROUND_COMPONENT_FRAGMENT_MIN_POINTS,
+    horizontal_support_mm: float = FOREGROUND_COMPONENT_HORIZONTAL_SUPPORT_MM,
 ) -> tuple[np.ndarray, dict[str, object]]:
-    """Keep the dominant density-connected 3D component and reject loose platform remnants."""
+    """Keep the dominant object plus supported fragments such as thin furniture legs."""
     pts = _points_array(points).astype(float, copy=False)
     radius = float(radius_mm)
     minimum_neighbors = int(min_neighbors)
     minimum_points = int(min_points)
     minimum_fraction = float(min_fraction)
+    minimum_fragment_points = int(fragment_min_points)
+    horizontal_support = float(horizontal_support_mm)
     if not math.isfinite(radius) or radius <= 0.0:
         raise ValueError("radius_mm must be finite and positive")
-    if minimum_neighbors <= 0 or minimum_points <= 0:
+    if minimum_neighbors <= 0 or minimum_points <= 0 or minimum_fragment_points <= 0:
         raise ValueError("component point thresholds must be positive")
     if not math.isfinite(minimum_fraction) or not 0.0 < minimum_fraction <= 1.0:
         raise ValueError("min_fraction must be in (0, 1]")
+    if not math.isfinite(horizontal_support) or horizontal_support <= 0.0:
+        raise ValueError("horizontal_support_mm must be finite and positive")
 
     finite_mask = np.all(np.isfinite(pts), axis=1)
     finite = pts[finite_mask]
     evidence: dict[str, object] = {
         "available": False,
         "reason": "",
-        "method": "dominant-density-connected-component",
+        "method": "dominant-component-with-supported-fragments",
         "radius_mm": radius,
         "min_neighbors": minimum_neighbors,
         "min_points": minimum_points,
         "min_fraction": minimum_fraction,
+        "fragment_min_points": minimum_fragment_points,
+        "horizontal_support_mm": horizontal_support,
         "points_before": int(len(pts)),
         "finite_points": int(len(finite)),
         "points_after": int(len(pts)),
@@ -492,12 +502,51 @@ def keep_dominant_connected_foreground(
         evidence["reason"] = "dominant_foreground_component_fraction_too_small"
         return pts, evidence
 
-    filtered = finite[labels == dominant_root]
+    dominant_indices = np.flatnonzero(labels == dominant_root)
+    support_coordinates = np.floor(
+        finite[dominant_indices][:, (0, 2)] / horizontal_support
+    ).astype(np.int64)
+    support_cells: dict[tuple[int, int], list[int]] = {}
+    for index, cell in zip(dominant_indices, support_coordinates):
+        support_cells.setdefault((int(cell[0]), int(cell[1])), []).append(int(index))
+
+    support_squared = horizontal_support * horizontal_support
+    retained_roots = {dominant_root}
+    retained_fragment_points = 0
+    for root, count in component_counts.items():
+        if root == dominant_root or count < minimum_fragment_points:
+            continue
+        supported = False
+        for index in np.flatnonzero(labels == root):
+            xz = finite[int(index), (0, 2)]
+            cell = np.floor(xz / horizontal_support).astype(np.int64)
+            candidates: list[int] = []
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    candidates.extend(
+                        support_cells.get((int(cell[0]) + dx, int(cell[1]) + dz), ())
+                    )
+            if not candidates:
+                continue
+            deltas = finite[np.asarray(candidates, dtype=np.int64)][:, (0, 2)] - xz
+            if np.any(np.einsum("ij,ij->i", deltas, deltas) <= support_squared + 1e-12):
+                supported = True
+                break
+        if supported:
+            retained_roots.add(root)
+            retained_fragment_points += count
+
+    retained = np.isin(labels, np.fromiter(retained_roots, dtype=np.int64))
+    filtered = finite[retained]
     evidence.update(
         {
             "available": True,
             "points_after": int(len(filtered)),
             "points_removed": int(len(pts) - len(filtered)),
+            "retained_components": int(len(retained_roots)),
+            "retained_fragment_components": int(len(retained_roots) - 1),
+            "retained_fragment_points": int(retained_fragment_points),
+            "retained_fraction": round(float(len(filtered) / len(finite)), 6),
         }
     )
     return filtered, evidence

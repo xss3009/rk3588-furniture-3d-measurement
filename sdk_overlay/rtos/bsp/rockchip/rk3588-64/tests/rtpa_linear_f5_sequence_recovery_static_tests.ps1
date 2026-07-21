@@ -32,8 +32,11 @@ $moveWire = Get-Slice $mks `
     'static int rtpa_mks_servo_can_move_internal' `
     'int rtpa_mks_servo_can_move(' `
     'MKS F5 move helper'
-if ($moveWire -notmatch 'cfg->node_id\s*==\s*RTPA_MKS_LINEAR_NODE_ID[\s\S]{0,180}attempt_count\s*=\s*1U') {
-    throw 'Linear ID2 F5 must perform exactly one low-level physical send attempt.'
+if ([regex]::Matches($moveWire, 'rtpa_mks_send_checked_with_status\s*\(').Count -ne 1) {
+    throw 'Each linear ID2 F5 API call must have exactly one low-level physical dispatch site.'
+}
+if ($moveWire -match 'attempt_count|ack_retry_offsets|F5 ACK retry|F5 idempotent retry') {
+    throw 'Linear ID2 F5 must not retain an internal ACK redispatch loop.'
 }
 
 $recover = Get-Slice $stepper `

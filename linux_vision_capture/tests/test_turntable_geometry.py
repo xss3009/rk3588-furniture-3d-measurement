@@ -1025,6 +1025,48 @@ class TurntableGeometryTests(unittest.TestCase):
         self.assertGreaterEqual(evidence["dominant_fraction"], 0.99)
         np.testing.assert_allclose(filtered, object_points)
 
+    def test_connected_foreground_filter_keeps_supported_disconnected_furniture_legs(self):
+        seat_x, seat_y, seat_z = np.meshgrid(
+            np.arange(-20.0, 20.1, 2.0),
+            np.arange(50.0, 54.1, 2.0),
+            np.arange(-20.0, 20.1, 2.0),
+        )
+        seat = np.column_stack((seat_x.ravel(), seat_y.ravel(), seat_z.ravel()))
+        legs = []
+        for center_x, center_z in ((-14.0, -14.0), (-14.0, 14.0), (14.0, -14.0), (14.0, 14.0)):
+            leg_x, leg_y, leg_z = np.meshgrid(
+                np.arange(center_x - 1.0, center_x + 1.1, 1.0),
+                np.arange(10.0, 42.1, 2.0),
+                np.arange(center_z - 1.0, center_z + 1.1, 1.0),
+            )
+            legs.append(np.column_stack((leg_x.ravel(), leg_y.ravel(), leg_z.ravel())))
+        legs = np.vstack(legs)
+        fragment_x, fragment_y, fragment_z = np.meshgrid(
+            np.arange(75.0, 80.1, 1.0),
+            np.arange(8.0, 10.1, 1.0),
+            np.arange(45.0, 50.1, 1.0),
+        )
+        platform_fragment = np.column_stack(
+            (fragment_x.ravel(), fragment_y.ravel(), fragment_z.ravel())
+        )
+
+        filtered, evidence = turntable_scan.keep_dominant_connected_foreground(
+            np.vstack((seat, legs, platform_fragment)),
+            radius_mm=2.5,
+            min_neighbors=4,
+            min_points=200,
+            min_fraction=0.5,
+            fragment_min_points=20,
+            horizontal_support_mm=2.5,
+        )
+
+        self.assertTrue(evidence["available"])
+        self.assertEqual(evidence["retained_fragment_components"], 4)
+        self.assertEqual(evidence["retained_fragment_points"], len(legs))
+        self.assertEqual(evidence["points_removed"], len(platform_fragment))
+        self.assertAlmostEqual(float(np.min(filtered[:, 1])), 10.0)
+        self.assertLess(float(np.max(filtered[:, 0])), 30.0)
+
     def test_measurement_summary_rejects_empty_nonfinite_and_zero_size_clouds(self):
         invalid_clouds = (
             (np.empty((0, 3)), "empty"),

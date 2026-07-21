@@ -69,6 +69,12 @@ Require-Text $motion 'rtpa_motion_external_motion_allowed\(void\)[\s\S]{0,400}!g
     'External movement must remain blocked while the GPIO emergency stop is latched.'
 Require-Text $motion 'RTPA_LINKAGE_STATE_WAIT_CAPTURE_DONE:[\s\S]{0,500}pose->fault_flags[\s\S]{0,300}rtpa_motion_fault\(RTPA_LINKAGE_RESULT_HW_ERROR\)' `
     'scan4 must stop immediately on an axis fault while waiting for capture_done.'
+Require-Text $motion 'rtpa_motion_move_turntable_rel[\s\S]{0,500}RTPA_STEPPER_CMD_MOVE_REL' `
+    'scan4 turntable steps must use the MKS F4 relative command path.'
+Require-Text $motion 'RTPA_LINKAGE_STATE_MOVE_TO_POSE:[\s\S]{0,900}rtpa_motion_move_turntable_rel\(90000\)' `
+    'Every non-zero scan4 step must dispatch exactly +90 degrees relative.'
+Require-Text $motion 'scan4_angles_mdeg\[4\]\s*=\s*\{\s*0,\s*90000,\s*180000,\s*270000,?\s*\}' `
+    'The logical scan targets must remain exactly 0/90/180/270 degrees.'
 Require-Text $motionHeader 'rtpa_motion_external_motion_allowed' `
     'The RT linkage supervisor must expose one ownership gate for all external motion entry points.'
 Require-Text $motionHeader 'rtpa_motion_internal_action_begin[\s\S]*rtpa_motion_internal_action_end' `

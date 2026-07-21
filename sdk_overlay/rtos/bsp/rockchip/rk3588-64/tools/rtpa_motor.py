@@ -620,8 +620,7 @@ class RtpaMotor:
 
     def clear_error_axis(self, motor: int) -> None:
         if self._clear_error_axis_fn is None:
-            self.clear_error()
-            return
+            raise RtpaMotorError("rtpa_motor_clear_error_axis", -errno.ENOSYS)
         ret = self._clear_error_axis_fn(self._ctx, int(motor))
         _check_ret("rtpa_motor_clear_error_axis", ret)
 

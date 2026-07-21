@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly USB_DEVICES=/sys/bus/usb/devices
+readonly AUDIO_DRIVER=/sys/bus/usb/drivers/snd-usb-audio
+readonly XTION_VENDOR=1d27
+readonly XTION_PRODUCT=0601
+
+log() {
+  logger -t rtpa-xtion-no-audio -- "$*" 2>/dev/null || true
+}
+
+detach_interface() {
+  local interface_name="$1"
+  local interface_path="${USB_DEVICES}/${interface_name}"
+  local device_name="${interface_name%%:*}"
+  local device_path="${USB_DEVICES}/${device_name}"
+  local driver_name=""
+
+  [[ -d "${interface_path}" && -d "${device_path}" ]] || return 0
+  [[ "$(cat "${device_path}/idVendor" 2>/dev/null || true)" == "${XTION_VENDOR}" ]] || return 0
+  [[ "$(cat "${device_path}/idProduct" 2>/dev/null || true)" == "${XTION_PRODUCT}" ]] || return 0
+  [[ "$(cat "${interface_path}/bInterfaceClass" 2>/dev/null || true)" == "01" ]] || return 0
+
+  if [[ -L "${interface_path}/driver" ]]; then
+    driver_name="$(basename "$(readlink -f "${interface_path}/driver")")"
+  fi
+  [[ "${driver_name}" == "snd-usb-audio" ]] || return 0
+  [[ -w "${AUDIO_DRIVER}/unbind" ]] || {
+    log "cannot detach ${interface_name}: unbind control is not writable"
+    return 1
+  }
+
+  printf '%s' "${interface_name}" >"${AUDIO_DRIVER}/unbind"
+  log "detached Xtion USB audio interface ${interface_name}"
+}
+
+if [[ "${1:-}" == "--all" ]]; then
+  for interface_path in "${USB_DEVICES}"/*:*; do
+    [[ -d "${interface_path}" ]] || continue
+    detach_interface "$(basename "${interface_path}")"
+  done
+elif [[ $# -eq 1 && "$1" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*:[0-9]+\.[0-9]+$ ]]; then
+  detach_interface "$1"
+else
+  printf 'usage: %s --all | <usb-interface>\n' "$0" >&2
+  exit 2
+fi

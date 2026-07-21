@@ -9,7 +9,10 @@ $bspDir = Resolve-RtpaBspRoot -StartPath $PSScriptRoot
 }
 $stepper = Get-Content $stepperPath -Raw
 
-if ($stepper -notmatch 'if\s*\(\s*!absolute\s*\)[\s\S]{0,300}dispatch_absolute\s*=\s*RT_TRUE[\s\S]{0,300}dispatch_counts\s*=\s*rtpa_stepper_logical_to_motor_counts\s*\(\s*motor_id\s*,\s*target\s*\)') {
+$linearRelativeProtected = `
+    ($stepper -match '!absolute[\s\S]{0,100}RTPA_STEPPER_MOTOR_LINEAR[\s\S]{0,300}dispatch_absolute\s*=\s*RT_TRUE') -or `
+    ($stepper -match 'if\s*\(motor_id\s*==\s*RTPA_STEPPER_MOTOR_LINEAR\)[\s\S]{0,800}dispatch_absolute\s*=\s*RT_TRUE[\s\S]{0,300}logical_to_motor_counts\(motor_id,\s*target\)')
+if (-not $linearRelativeProtected) {
     throw 'Relative requests must keep relative UI semantics but dispatch the verified MKS F5 absolute target computed from actual+delta.'
 }
 

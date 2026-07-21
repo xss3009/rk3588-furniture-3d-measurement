@@ -336,15 +336,15 @@ static rt_uint32_t rtpa_motion_set_turntable_zero(void)
     return result;
 }
 
-static rt_uint32_t rtpa_motion_move_turntable_abs(rt_int32_t target_mdeg)
+static rt_uint32_t rtpa_motion_move_turntable_rel(rt_int32_t delta_mdeg)
 {
     struct rtpa_stepper_cmd cmd;
     rt_uint32_t result;
 
     rt_memset(&cmd, 0, sizeof(cmd));
-    cmd.cmd = RTPA_STEPPER_CMD_MOVE_ABS;
+    cmd.cmd = RTPA_STEPPER_CMD_MOVE_REL;
     cmd.motor = RTPA_STEPPER_MOTOR_TURNTABLE;
-    cmd.degrees_mdeg = target_mdeg;
+    cmd.degrees_mdeg = delta_mdeg;
     cmd.speed_rpm = RTPA_MOTION_TURNTABLE_RPM;
     cmd.timeout_ms = RTPA_MOTION_MOVE_TIMEOUT_MS;
     rtpa_motion_internal_action_begin();
@@ -570,8 +570,7 @@ static void rtpa_motion_step_scan4(const struct rtpa_motion_pose *pose)
             break;
         }
         rtpa_motion_arm_turntable_evidence();
-        result = rtpa_motion_move_turntable_abs(
-            g_rtpa_motion_scan4_angles_mdeg[g_rtpa_motion_capture_index]);
+        result = rtpa_motion_move_turntable_rel(90000);
         if (result != RTPA_STEPPER_RESULT_OK)
         {
             rtpa_motion_fault(RTPA_LINKAGE_RESULT_HW_ERROR);

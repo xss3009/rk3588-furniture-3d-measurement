@@ -796,8 +796,8 @@ const ACTION_LABELS = {
   home: "全轴回零",
   "scan-4": "四角度采集",
   "linkage-abort": "停止联动",
-  "merge-ply": "生成 PLY",
-  "measure-refresh": "刷新检测",
+  "camera-reconnect": "重新连接摄像头",
+  "errors-clear": "报错状态清除",
   "events-clear": "清空事件记录",
   "height-home": "高度回零",
   "height-up-25": "高度上升25mm",
@@ -845,7 +845,7 @@ function updateMotionButtonsDisabled() {
   document.querySelectorAll("button[data-action], #apply-control").forEach((button) => {
     const action = button.dataset.action || (button.id === "apply-control" ? "apply-control" : "");
     const waitsForHardware = motionHardwareBusy && !isActionAllowedWhileMotionBusy(action);
-    const locksCaptureAction = captureBusy && ["scan-4", "merge-ply"].includes(action);
+    const locksCaptureAction = captureBusy && ["scan-4", "camera-reconnect"].includes(action);
     const blockedByRequest = requestBusy && action !== "events-clear";
     button.disabled = blockedByRequest || locksCaptureAction;
     if (waitsForHardware) {
@@ -889,7 +889,7 @@ function linkageIsBusy(linkage) {
 }
 
 function isActionAllowedWhileMotionBusy(action) {
-  return ["linkage-abort", "measure-refresh", "merge-ply", "events-clear"].includes(action);
+  return ["linkage-abort", "camera-reconnect", "events-clear"].includes(action);
 }
 
 function updateMotionReadiness(data) {
@@ -1509,7 +1509,7 @@ async function postAction(action) {
     return;
   }
   setActionRequestBusy(true);
-  const locksCaptureControls = action === "scan-4" || action === "merge-ply";
+  const locksCaptureControls = action === "scan-4" || action === "camera-reconnect";
   if (locksCaptureControls) {
     setCaptureControlsBusy(true);
   }
@@ -1534,7 +1534,7 @@ async function postAction(action) {
   }
 
   try {
-    const timeoutMs = action === "scan-4" ? 180000 : action === "merge-ply" ? 120000 : 45000;
+    const timeoutMs = action === "scan-4" ? 180000 : action === "camera-reconnect" ? 120000 : 45000;
     const result = await postJson(`${API_ROOT}/api/action`, { action }, timeoutMs);
     const state = actionResultState(result);
     if (
@@ -1566,7 +1566,7 @@ async function postAction(action) {
     rememberUiEvent(`${label}：执行失败 - ${message}`, "error");
   } finally {
     await refresh();
-    if (["scan-4", "merge-ply", "measure-refresh"].includes(action)) {
+    if (["scan-4"].includes(action)) {
       await refreshResults(false);
     }
     if (locksCaptureControls && !latestStatus?.vision?.capture?.busy) {
@@ -2702,12 +2702,17 @@ function renderResults(payload = latestResults, options = {}) {
     const remeasureButton = canRemeasure
       ? `<button class="result-remeasure" type="button" data-result-remeasure="${escapeHtml(sessionId)}" aria-label="重新测量 ${escapeHtml(title)}">重新测量</button>`
       : "";
+    const inProgress = ["running", "pending"].includes(status);
     const plyStatus = resultCapabilityText(plyPresentation.capabilityLabel, item.ply_available, item.ply_reason);
-    const measurementStatus = resultCapabilityText("尺寸", item.measurement_available, item.measurement_reason);
-    const warpStatus = resultCapabilityText("翘曲度", item.warp_available, item.warp_reason);
+    const measurementStatus = inProgress
+      ? "尺寸：处理中"
+      : resultCapabilityText("尺寸", item.measurement_available, item.measurement_reason);
+    const warpStatus = inProgress
+      ? "翘曲度：处理中"
+      : resultCapabilityText("翘曲度", item.warp_available, item.warp_reason);
     const warpAvailable = item.measurement_available === true && item.warp_available === true;
     const warpUnavailable = !warpAvailable && Boolean(String(item.warp_reason || "").trim());
-    const warpDisplay = warpAvailable ? fmtResult(item.warp_mm, 3) : (warpUnavailable ? "不可用" : "--");
+    const warpDisplay = inProgress ? "--" : (warpAvailable ? fmtResult(item.warp_mm, 3) : (warpUnavailable ? "不可用" : "--"));
     const warpUnit = warpAvailable ? "mm" : "";
     const error = item.error ? `<span class="result-error">${escapeHtml(item.error)}</span>` : "";
     return `

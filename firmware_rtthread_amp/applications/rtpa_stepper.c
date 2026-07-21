@@ -3438,6 +3438,15 @@ static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex(rt_uint32_t motor_id,
     }
 
     motor = &g_motors[motor_id];
+    if ((motor_id == RTPA_STEPPER_MOTOR_TURNTABLE) &&
+        motor->initialized &&
+        motor->enabled &&
+        !motor->moving &&
+        !motor->homing &&
+        (motor->stall_status == 0U))
+    {
+        return RTPA_STEPPER_RESULT_OK;
+    }
     if (motor_id == RTPA_STEPPER_MOTOR_LINEAR)
     {
         if (rtpa_stepper_reply_mode_confirmed_locked(motor,
@@ -4720,15 +4729,20 @@ static rt_uint32_t rtpa_stepper_move_counts_locked(rt_uint32_t motor_id,
     dispatch_pulse_rel = RT_FALSE;
     dispatch_counts = motor_counts;
     dispatch_speed_rpm = speed_rpm;
-    if (!absolute)
+    if (!absolute && (motor_id == RTPA_STEPPER_MOTOR_LINEAR))
     {
         dispatch_absolute = RT_TRUE;
+    }
+    else if (!absolute && (motor_id == RTPA_STEPPER_MOTOR_TURNTABLE))
+    {
+        dispatch_absolute = RT_FALSE;
+        dispatch_counts = motor_counts;
     }
     if ((motor_id == RTPA_STEPPER_MOTOR_LINEAR) && dispatch_absolute)
     {
         dispatch_counts = rtpa_stepper_logical_to_motor_counts(motor_id, target);
     }
-    else if (!absolute)
+    else if (!absolute && dispatch_absolute)
     {
         dispatch_counts = rtpa_stepper_logical_to_motor_counts(motor_id, target);
     }

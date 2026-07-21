@@ -1,0 +1,12 @@
+[Unit]
+Description=Detach unused ASUS Xtion USB audio interfaces
+After=systemd-udev-trigger.service
+Before=rtpa-dashboard.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rtpa-xtion-no-audio --all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

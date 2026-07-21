@@ -95,15 +95,27 @@ CAMERA_RESTART_FAILURE_LIMIT = int(os.environ.get("RTPA_CAMERA_RESTART_FAILURE_L
 CAMERA_RESTART_COOLDOWN_MS = int(os.environ.get("RTPA_CAMERA_RESTART_COOLDOWN_MS", "60000"))
 CAMERA_RESTART_BACKOFF_MAX_MS = int(os.environ.get("RTPA_CAMERA_RESTART_BACKOFF_MAX_MS", "300000"))
 CAMERA_RESTART_TIMEOUT_S = max(90.0, float(os.environ.get("RTPA_CAMERA_RESTART_TIMEOUT_S", "90")))
-CAMERA_RESTART_ATTEMPT_LIMIT = max(2, int(os.environ.get("RTPA_CAMERA_RESTART_ATTEMPT_LIMIT", "2")))
+CAMERA_PORT_CYCLE_ENABLED = os.environ.get("RTPA_CAMERA_PORT_CYCLE_ENABLED", "1").lower() not in {
+    "0", "false", "no", "off",
+}
+CAMERA_RESTART_ATTEMPT_LIMIT = max(
+    3 if CAMERA_PORT_CYCLE_ENABLED else 2,
+    int(os.environ.get("RTPA_CAMERA_RESTART_ATTEMPT_LIMIT", "3")),
+)
 CAMERA_MONITOR_INTERVAL_S = max(0.1, float(os.environ.get("RTPA_CAMERA_MONITOR_INTERVAL_S", "1.0")))
 XTION_RECOVERY_STATUS_FILE = Path(os.environ.get("XTION_RECOVERY_STATUS_FILE", "/run/xtion/recovery-status"))
 XTION_USB_DEVICE_SYSFS = Path(os.environ.get("XTION_USB_DEVICE_SYSFS", "/sys/bus/usb/devices/3-1"))
 VBUS_POWER_CYCLE_REQUIRED = "VBUS_POWER_CYCLE_REQUIRED"
+XTION_PORT_CYCLE_ATTEMPTED = "XTION_PORT_CYCLE_ATTEMPTED"
 VBUS_POWER_CYCLE_REASON = (
     "device=3-1 safe software logic reset failed after descriptor timeout (-110) and enumeration failure; "
+    "the dedicated Xtion root-port cycle could not restore enumeration and automatic recovery is blocked; "
     "authorized/disable is not a physical 5V power cut. If hardware has no controllable VBUS, "
     "physically disconnect camera power (VBUS_POWER_CYCLE_REQUIRED)."
+)
+XTION_PORT_CYCLE_ATTEMPTED_REASON = (
+    "the dedicated Xtion root-port cycle has already been attempted for this fault; "
+    "another cycle is forbidden until RGB/Depth recovery is confirmed"
 )
 DMESG_WINDOW_UNAVAILABLE = "DMESG_WINDOW_UNAVAILABLE"
 DMESG_WINDOW_UNAVAILABLE_REASON = (
@@ -1967,6 +1979,12 @@ def list_capture_results(limit: int = 120) -> dict[str, Any]:
         measurement_ready = bool(
             not error and session_final_ready and summary["measurement_available"]
         )
+        result_state = str(session.get("result_state") or "").strip().lower()
+        in_progress = bool(
+            not error
+            and not str(session.get("finished_at") or "").strip()
+            and result_state in {"pending", "running"}
+        )
         if summary["measurement_available"] and not measurement_ready:
             unavailable_reason = str(
                 session.get("final_result_reason")
@@ -1984,7 +2002,20 @@ def list_capture_results(limit: int = 120) -> dict[str, Any]:
                     "warp_mm": None,
                 }
             )
-        status = "failed" if error else "ready" if measurement_ready else "captured" if ply is not None else "pending"
+        elif in_progress:
+            summary.update(
+                {
+                    "measurement_reason": "processing",
+                    "warp_reason": "processing",
+                }
+            )
+        status = (
+            "failed" if error
+            else "ready" if measurement_ready
+            else "running" if in_progress
+            else "captured" if ply is not None
+            else "pending"
+        )
         if measurement_ready:
             ready_count += 1
         results.append({
@@ -2163,9 +2194,20 @@ def _restart_camera_stream_unlocked(reason: str, status: dict[str, Any]) -> dict
         return {"ok": False, "skipped": True, "message": "camera restart disabled"}
 
     restart_env = os.environ.copy()
+    for unsafe_key in (
+        "XTION_SYSFS_TEST_ONLY",
+        "XTION_USB_DEVICES_DIR",
+        "XTION_LOCAL_CONTROLLER_PATH",
+        "XTION_LOCAL_USB_DEVICE",
+        "XTION_USB_PORT_DISABLE",
+        "XTION_LOCAL_USB_PORT_DISABLE",
+    ):
+        restart_env.pop(unsafe_key, None)
     recovery_stage = str(status.get("recovery_stage") or "process-restart")
     reset_usb = recovery_stage == "device-authorized-reset"
+    power_cycle_usb = recovery_stage == "dedicated-port-cycle"
     restart_env["XTION_RESET_USB"] = "1" if reset_usb else "0"
+    restart_env["XTION_POWER_CYCLE_USB"] = "1" if power_cycle_usb else "0"
     start_script = XTion_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
     if not start_script.exists():
         start_script = VISION_CAPTURE_DIR / "cpp" / "start_xtion_rga_mpp_live.sh"
@@ -2218,6 +2260,7 @@ class CameraStatusMonitor:
         restart_cooldown_ms: int = CAMERA_RESTART_COOLDOWN_MS,
         restart_backoff_max_ms: int = CAMERA_RESTART_BACKOFF_MAX_MS,
         restart_attempt_limit: int = CAMERA_RESTART_ATTEMPT_LIMIT,
+        port_cycle_enabled: bool = CAMERA_PORT_CYCLE_ENABLED,
         restart_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = restart_camera_stream,
         process_running_fn: Callable[[], bool] = _camera_stream_processes_running,
         recovery_status_fn: Callable[[], str] = read_xtion_recovery_status,
@@ -2233,7 +2276,8 @@ class CameraStatusMonitor:
         self._failure_limit = max(1, failure_limit)
         self._restart_cooldown_ms = max(0, restart_cooldown_ms)
         self._restart_backoff_max_ms = max(self._restart_cooldown_ms, restart_backoff_max_ms)
-        self._restart_attempt_limit = max(2, restart_attempt_limit)
+        self._port_cycle_enabled = bool(port_cycle_enabled)
+        self._restart_attempt_limit = max(3 if self._port_cycle_enabled else 2, restart_attempt_limit)
         self._current_restart_cooldown_ms = self._restart_cooldown_ms
         self._restart_fn = restart_fn
         self._process_running_fn = process_running_fn
@@ -2249,6 +2293,7 @@ class CameraStatusMonitor:
         self._restart_attempts = 0
         self._recovery_cycle_attempts = 0
         self._device_reset_attempted = False
+        self._port_cycle_attempted = False
         self._restart_failure_streak = 0
         self._last_restart_ms = 0
         self._last_restart_at = ""
@@ -2372,16 +2417,33 @@ class CameraStatusMonitor:
                     recovery_marker = str(self._recovery_status_fn() or "").strip()
                 except Exception:
                     recovery_marker = ""
-                if recovery_marker == VBUS_POWER_CYCLE_REQUIRED:
+                if recovery_marker == XTION_PORT_CYCLE_ATTEMPTED:
+                    self._port_cycle_attempted = True
+                    try:
+                        usb_present = bool(self._usb_device_present_fn())
+                    except Exception:
+                        usb_present = False
+                    status = {
+                        "state": "recovering_after_port_cycle" if usb_present else "port_cycle_attempted",
+                        "online": False,
+                        "process_running": process_running,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": (
+                            "Xtion USB re-enumerated after the persisted root-port cycle; restarting stream only"
+                            if usb_present
+                            else XTION_PORT_CYCLE_ATTEMPTED_REASON
+                        ),
+                        "checked_at": now_text(),
+                        "last_frame_age_s": None,
+                        "raw": {},
+                    }
+                elif recovery_marker == VBUS_POWER_CYCLE_REQUIRED:
                     try:
                         usb_present = bool(self._usb_device_present_fn())
                     except Exception:
                         usb_present = False
                     if usb_present:
-                        try:
-                            self._clear_recovery_status_fn()
-                        except Exception:
-                            pass
                         status = {
                             "state": "recovering",
                             "online": False,
@@ -2507,6 +2569,10 @@ class CameraStatusMonitor:
         if status["state"] == "online" and self._restart_rgb_advanced and self._restart_depth_advanced:
             self._last_restart_ok = True
             self._last_restart_message = "RGB/Depth frame counters advanced after restart"
+            try:
+                self._clear_recovery_status_fn()
+            except Exception as exc:
+                push_event(f"camera recovered but recovery marker clear failed: {exc}", level="warn")
             push_event(f"camera recovery confirmed: {self._last_restart_message}", level="info")
             return True
 
@@ -2518,6 +2584,7 @@ class CameraStatusMonitor:
         recovery_now = monotonic_ms()
         blocked_code = {
             "vbus_power_cycle_required": VBUS_POWER_CYCLE_REQUIRED,
+            "port_cycle_attempted": XTION_PORT_CYCLE_ATTEMPTED,
             "dmesg_window_unavailable": DMESG_WINDOW_UNAVAILABLE,
         }.get(str(status.get("state") or ""), "")
         status["recovery"] = {
@@ -2528,6 +2595,8 @@ class CameraStatusMonitor:
             "attempt_limit": self._restart_attempt_limit,
             "attempts_exhausted": self._recovery_cycle_attempts >= self._restart_attempt_limit,
             "device_reset_attempted": self._device_reset_attempted,
+            "port_cycle_enabled": self._port_cycle_enabled,
+            "port_cycle_attempted": self._port_cycle_attempted,
             "restart_failure_streak": self._restart_failure_streak,
             "restart_in_progress": self._restart_in_progress,
             "last_restart_cancelled": self._last_restart_cancelled,
@@ -2557,16 +2626,30 @@ class CameraStatusMonitor:
             if recovery_confirmed:
                 self._recovery_cycle_attempts = 0
                 self._device_reset_attempted = False
+                self._port_cycle_attempted = False
             return None, None
-        if status["state"] in {"vbus_power_cycle_required", "dmesg_window_unavailable"}:
+        port_cycle_pending = (
+            status["state"] == "vbus_power_cycle_required"
+            and self._port_cycle_enabled
+            and not self._port_cycle_attempted
+        )
+        if status["state"] in {
+            "vbus_power_cycle_required",
+            "port_cycle_attempted",
+            "dmesg_window_unavailable",
+        } and not port_cycle_pending:
             blocked_code = (
                 VBUS_POWER_CYCLE_REQUIRED
                 if status["state"] == "vbus_power_cycle_required"
+                else XTION_PORT_CYCLE_ATTEMPTED
+                if status["state"] == "port_cycle_attempted"
                 else DMESG_WINDOW_UNAVAILABLE
             )
             blocked_reason = (
                 VBUS_POWER_CYCLE_REASON
                 if blocked_code == VBUS_POWER_CYCLE_REQUIRED
+                else XTION_PORT_CYCLE_ATTEMPTED_REASON
+                if blocked_code == XTION_PORT_CYCLE_ATTEMPTED
                 else DMESG_WINDOW_UNAVAILABLE_REASON
             )
             self._failure_count = 0
@@ -2598,13 +2681,17 @@ class CameraStatusMonitor:
             return {"ok": False, "skipped": True, "message": "camera restart already in progress"}, None
 
         force_restart = status["state"] == "recovering"
-        if force_restart:
+        if port_cycle_pending:
+            self._failure_count = self._failure_limit
+            self._last_restart_ms = 0
+        elif force_restart:
             self._failure_count = self._failure_limit
             self._last_restart_ms = 0
             self._restart_failure_streak = 0
             self._current_restart_cooldown_ms = self._restart_cooldown_ms
             self._recovery_cycle_attempts = 0
             self._device_reset_attempted = False
+            self._port_cycle_attempted = False
         else:
             self._failure_count += 1
         if self._restart_fn is None:
@@ -2631,17 +2718,22 @@ class CameraStatusMonitor:
             return {"ok": False, "skipped": True, "message": "camera stream paused for capture"}, None
 
         reason = str(status.get("reason") or status.get("state") or "camera stream failure")
-        recovery_stage = (
-            "process-restart"
-            if self._recovery_cycle_attempts == 0
-            else "device-authorized-reset"
-            if not self._device_reset_attempted
-            else "process-restart"
-        )
+        if port_cycle_pending:
+            recovery_stage = "dedicated-port-cycle"
+        elif self._recovery_cycle_attempts == 0:
+            recovery_stage = "process-restart"
+        elif not self._device_reset_attempted:
+            recovery_stage = "device-authorized-reset"
+        elif self._port_cycle_enabled and not self._port_cycle_attempted:
+            recovery_stage = "dedicated-port-cycle"
+        else:
+            recovery_stage = "process-restart"
         self._restart_attempts += 1
         self._recovery_cycle_attempts += 1
         if recovery_stage == "device-authorized-reset":
             self._device_reset_attempted = True
+        elif recovery_stage == "dedicated-port-cycle":
+            self._port_cycle_attempted = True
         self._last_restart_at = now_text()
         self._failure_count = 0
         self._restart_in_progress = True
@@ -2716,6 +2808,14 @@ class CameraStatusMonitor:
                         "rgb_live": False,
                         "depth_live": False,
                         "reason": VBUS_POWER_CYCLE_REASON,
+                    })
+                elif result.get("ok") and status.get("state") == "vbus_power_cycle_required":
+                    status.update({
+                        "state": "recovering",
+                        "online": False,
+                        "rgb_live": False,
+                        "depth_live": False,
+                        "reason": "dedicated Xtion root-port cycle completed; waiting for RGB/Depth frames",
                     })
                 elif result.get("code") == DMESG_WINDOW_UNAVAILABLE:
                     status.update({
@@ -3141,6 +3241,9 @@ class MotionBackend:
     def home_axes(self, axes: tuple[str, ...]) -> dict[str, Any]:
         control = {axis: 0.0 for axis in axes if axis in {"turntable", "height", "pan", "tilt"}}
         return self.apply_control(control)
+
+    def clear_errors(self) -> dict[str, Any]:
+        raise NotImplementedError
 
     def msh_exec(self, command: str, timeout_ms: int = 5000) -> dict[str, Any]:
         raise NotImplementedError
@@ -5514,6 +5617,11 @@ class RtpaMotionBackend(MotionBackend):
         state = self._read_axis_state(axis)
         last_actual, last_error = self._axis_position_error(state, target)
         previous_actual = last_actual
+        if axis == "height" and state.get("zero_valid") is False:
+            raise RuntimeError(
+                f"height target confirm fault: zero_valid lost; "
+                f"target={float(target):.3f}, actual={last_actual:.3f}"
+            )
 
         def pending_state(reason: str) -> dict[str, Any]:
             pending = dict(state)
@@ -6338,7 +6446,18 @@ class RtpaMotionBackend(MotionBackend):
             }
 
         try:
-            self._motor.home(motor, current_ma=current_ma, offset_counts=offset_counts, timeout_ms=self._move_timeout_ms)
+            dispatch_timeout: Exception | None = None
+            try:
+                self._motor.home(
+                    motor,
+                    current_ma=current_ma,
+                    offset_counts=offset_counts,
+                    timeout_ms=self._move_timeout_ms,
+                )
+            except Exception as exc:
+                if axis != "height" or not self._dispatch_result_is_ambiguous(exc):
+                    raise
+                dispatch_timeout = exc
             if axis != "height":
                 return {"ok": True, "target": 0.0, "mode": "home"}
 
@@ -6347,6 +6466,14 @@ class RtpaMotionBackend(MotionBackend):
                 HEIGHT_HOME_WEB_CONFIRM_TIMEOUT_MS,
             )
             confirmation, detail = self._height_home_confirmation_state(confirmed, command_ack_before)
+            if dispatch_timeout is not None and confirmation == "pending":
+                dispatch_accepted = (
+                    self._command_ack_advanced(confirmed, command_ack_before)
+                    and bool(confirmed.get("moving", False) or confirmed.get("homing", False))
+                    and not bool(confirmed.get("fault", False))
+                )
+                if not dispatch_accepted:
+                    raise dispatch_timeout
             common = {
                 "ok": True,
                 "accepted": True,
@@ -6449,6 +6576,51 @@ class RtpaMotionBackend(MotionBackend):
             "zero_sync": "rt-thread",
             "reason": "RT-Thread set_zero treats current turntable position as zero",
         }
+
+    def clear_errors(self) -> dict[str, Any]:
+        with self._home_command_lock():
+            snapshot = self.snapshot()
+            motion = snapshot.get("motion", {}) if isinstance(snapshot, dict) else {}
+            if not isinstance(motion, dict):
+                raise RuntimeError("motion status unavailable")
+            busy = [axis for axis in ("turntable", "height", "pan", "tilt") if self._stepper_axis_is_busy(motion.get(axis, {}))]
+            if busy:
+                raise RuntimeError(f"cannot clear errors while axes are busy: {', '.join(busy)}")
+            results: dict[str, dict[str, Any]] = {}
+            errors: list[str] = []
+            for axis, motor in (("turntable", 0), ("height", 1)):
+                state = motion.get(axis, {})
+                if not self._stepper_axis_needs_clear(state):
+                    results[axis] = {"ok": True, "state": "healthy", "skipped": True}
+                    continue
+                try:
+                    clear_axis = getattr(self._motor, "clear_error_axis", None)
+                    if not callable(clear_axis):
+                        raise RuntimeError("axis-specific stepper error clear is unavailable")
+                    clear_axis(motor)
+                    verified = self.snapshot().get("motion", {}).get(axis, {})
+                    if self._stepper_axis_needs_clear(verified):
+                        details = self._stepper_axis_context(axis, motor, verified if isinstance(verified, dict) else {}, {})
+                        raise RuntimeError(f"axis-specific error clear returned but fault remains latched: {details}")
+                    results[axis] = {"ok": True, "state": "cleared"}
+                except Exception as exc:
+                    message = self._motion_error_text(exc)
+                    results[axis] = {"ok": False, "state": "failed", "error": message}
+                    errors.append(f"{axis}: {message}")
+            for axis, axis_id in (("pan", 0), ("tilt", 1)):
+                state = motion.get(axis, {})
+                latched = bool(state.get("fault", False)) or self._rt_result_is_error(state.get("last_result", 0)) or self._rt_result_is_error(state.get("last_error", 0))
+                if not latched:
+                    results[axis] = {"ok": True, "state": "healthy", "skipped": True}
+                    continue
+                try:
+                    self._motor.gimbal_clear_error(axis_id)
+                    results[axis] = {"ok": True, "state": "cleared"}
+                except Exception as exc:
+                    message = self._motion_error_text(exc)
+                    results[axis] = {"ok": False, "state": "failed", "error": message}
+                    errors.append(f"{axis}: {message}")
+            return {"ok": not errors, "partial_ok": bool(errors) and any(item.get("ok") for item in results.values()), "backend": self.name, "results": results, "errors": errors}
 
     def home_axes(
         self,
@@ -7202,6 +7374,53 @@ def _run_scan_four_angles_action(action: str) -> dict[str, Any]:
             "camera_status": camera_status,
             "linkage_started": False,
         }
+    try:
+        motion_snapshot = motion_backend.snapshot()
+    except Exception as exc:
+        message = f"motion preflight unavailable; four-angle linkage was not started: {exc}"
+        push_event(f"four-angle capture rejected: {message}", level="error")
+        return {
+            "ok": False,
+            "action": action,
+            "backend": motion_backend.name,
+            "error": message,
+            "linkage_started": False,
+        }
+    motion = motion_snapshot.get("motion", {}) if isinstance(motion_snapshot, dict) else {}
+    blocked_axes: list[str] = []
+    for axis in ("turntable", "height", "pan", "tilt"):
+        state = motion.get(axis, {}) if isinstance(motion, dict) else {}
+        if not isinstance(state, dict):
+            blocked_axes.append(f"{axis}:status-unavailable")
+            continue
+        live_result_error = (
+            not bool(state.get("result_historical", False))
+            and (
+                RtpaMotionBackend._rt_result_is_error(state.get("last_result", 0))
+                or RtpaMotionBackend._rt_result_is_error(state.get("last_error", 0))
+            )
+        )
+        if bool(state.get("moving", False) or state.get("homing", False)):
+            blocked_axes.append(f"{axis}:moving")
+        elif bool(state.get("fault", False)) or live_result_error:
+            blocked_axes.append(f"{axis}:fault")
+    safety = motion_snapshot.get("safety", {}) if isinstance(motion_snapshot, dict) else {}
+    if isinstance(safety, dict) and bool(safety.get("emergency_stop", False)):
+        blocked_axes.append("emergency-stop")
+    if blocked_axes:
+        message = (
+            "motion preflight failed; clear live faults and wait for all axes to stop before scan: "
+            + ", ".join(blocked_axes)
+        )
+        push_event(f"four-angle capture rejected: {message}", level="error")
+        return {
+            "ok": False,
+            "action": action,
+            "backend": motion_backend.name,
+            "error": message,
+            "linkage_started": False,
+            "blocked_axes": blocked_axes,
+        }
     restart_result: dict[str, Any]
     with _camera_process_lock:
         stop_camera_stream_for_capture()
@@ -7298,6 +7517,39 @@ def _run_scan_four_angles_action(action: str) -> dict[str, Any]:
     response["measurement"] = data
     push_event("four-angle capture completed")
     return response
+
+
+def _run_camera_reconnect_action() -> dict[str, Any]:
+    capture = capture_service.status()
+    if bool(capture.get("busy", False)):
+        return {"ok": False, "action": "camera-reconnect", "backend": motion_backend.name, "error": "camera is owned by an active capture task"}
+    set_camera_stream_paused_for_capture(False)
+    restart_result = restart_camera_stream(
+        "manual dashboard reconnect with dedicated USB port cycle",
+        {"recovery_stage": "dedicated-port-cycle"},
+    )
+    if not isinstance(restart_result, dict):
+        restart_result = {"ok": False, "message": "camera restart returned an invalid result"}
+    restart_command_ok = bool(restart_result.get("ok", False))
+    restart_message = str(restart_result.get("message") or "camera restart failed")
+    deadline = monotonic_ms() + 30000
+    status: dict[str, Any] = {}
+    while monotonic_ms() <= deadline:
+        status = camera_monitor.poll()
+        if bool(status.get("rgb_live", False)) and bool(status.get("depth_live", False)):
+            response = {"ok": True, "action": "camera-reconnect", "backend": motion_backend.name, "state": "completed", "restart": restart_result, "restart_command_ok": restart_command_ok, "camera_status": status}
+            if restart_command_ok:
+                push_event("manual camera reconnect confirmed: RGB/Depth frame counters active")
+            else:
+                warning = f"restart command reported failure but RGB/Depth recovered: {restart_message}"
+                response["warnings"] = [warning]
+                push_event(warning, level="warn")
+            return response
+        time.sleep(0.5)
+    stream_reason = str(status.get("reason") or "RGB/Depth frame counters did not recover")
+    reason = stream_reason if restart_command_ok else f"{restart_message}; {stream_reason}"
+    push_event(f"manual camera reconnect verification failed: {reason}", level="error")
+    return {"ok": False, "action": "camera-reconnect", "backend": motion_backend.name, "error": reason, "restart": restart_result, "camera_status": status}
 
 
 def _finalize_home_payload(response: dict[str, Any]) -> dict[str, Any]:
@@ -7726,6 +7978,24 @@ def handle_action(payload: dict[str, Any]) -> dict[str, Any]:
     blocked = _reject_if_linkage_busy(action)
     if blocked is not None:
         return blocked
+
+    if action == "errors-clear":
+        blocked = _reject_if_motion_axes_busy(action, ("turntable", "height", "pan", "tilt"))
+        if blocked is not None:
+            return blocked
+        clear_errors = getattr(motion_backend, "clear_errors", None)
+        if not callable(clear_errors):
+            return {"ok": False, "action": action, "backend": motion_backend.name, "error": "motion error-clear backend unavailable"}
+        response = clear_errors()
+        response["action"] = action
+        response["backend"] = motion_backend.name
+        push_event("hardware error clear completed with failures" if response.get("ok") is False else "hardware latched errors cleared", level="error" if response.get("ok") is False else "info")
+        return response
+    if action == "camera-reconnect":
+        capture_status = capture_service.status()
+        if bool(capture_status.get("busy", False)):
+            return {"ok": False, "action": action, "backend": motion_backend.name, "error": "camera is owned by an active capture task"}
+        return background_action_runner.start(action, "重新连接摄像头", _run_camera_reconnect_action)
 
     if action == "scan-4":
         return background_action_runner.start(
@@ -8893,6 +9163,9 @@ def warm_motion_backend_for_requests() -> dict[str, Any]:
     started = monotonic_ms()
     try:
         backend = ensure_motion_backend_live("startup-prewarm")
+        if isinstance(backend, UnavailableMotionBackend) or getattr(backend, "name", "") == "unavailable":
+            reason = getattr(backend, "reason", "motion backend is unavailable")
+            raise RuntimeError(f"motion backend unavailable: {reason}")
         snapshot = backend.snapshot()
         if not isinstance(snapshot, dict):
             raise RuntimeError("motion backend prewarm returned invalid snapshot")
@@ -8903,6 +9176,21 @@ def warm_motion_backend_for_requests() -> dict[str, Any]:
         elapsed_ms = monotonic_ms() - started
         push_event(f"motion backend prewarm failed after {elapsed_ms} ms: {exc}", level="warn")
         return {"ok": False, "elapsed_ms": elapsed_ms, "error": str(exc)}
+
+
+def wait_motion_backend_ready_for_startup(
+    timeout_s: float = 30.0,
+    interval_s: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    result = warm_motion_backend_for_requests()
+    while result.get("ok") is not True and time.monotonic() < deadline:
+        sleep_fn(max(0.0, float(interval_s)))
+        result = warm_motion_backend_for_requests()
+    if result.get("ok") is not True:
+        push_event(f"motion backend remained unavailable after startup wait: {result.get('error', 'unknown error')}", level="error")
+    return result
 
 
 def main() -> int:
@@ -8954,7 +9242,7 @@ def main() -> int:
             serial_backend.close()
 
     measurement_cache.ply = Path(args.ply)
-    warm_motion_backend_for_requests()
+    wait_motion_backend_ready_for_startup()
     push_event("dashboard service started")
     camera_monitor.start()
     server: ThreadingHTTPServer | None = None

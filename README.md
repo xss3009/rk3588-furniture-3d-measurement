@@ -30,6 +30,14 @@
 `-- tools/                   联动与采集测试工具
 ```
 
+## 接力与复现
+
+- [项目接力总览](HANDOFF.md)
+- [新电脑开发环境搭建](docs/NEW_COMPUTER_SETUP.md)
+- [板端运行清单](deployment/BOARD_RUNTIME_MANIFEST.md)
+- [摄像头更换与重新标定](docs/CAMERA_REPLACEMENT_AND_RECALIBRATION.md)
+- [v1.0.1 发布说明](RELEASE_NOTES_v1.0.1.md)
+
 ## 网页上位机源码
 
 网页上位机完整源码位于 `linux_dashboard/`：

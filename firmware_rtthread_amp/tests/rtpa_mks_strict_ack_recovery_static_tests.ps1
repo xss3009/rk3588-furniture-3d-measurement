@@ -35,11 +35,8 @@ $send = Get-Slice $mks `
     'static int rtpa_mks_send_checked_with_status' `
     'static int rtpa_mks_send_home_limit_checked' `
     'MKS checked status sender'
-if ($send -match 'payload\[0\]\s*==\s*RTPA_MKS_CMD_MOVE_ABS[\s\S]{0,900}\*status_out\s*=\s*1U') {
-    throw 'Missing F5 ACK must not be converted into accepted status=1.'
-}
-if ($send -match 'F5 dispatch uncertain[\s\S]{0,200}return\s+RT_EOK') {
-    throw 'Missing F5 ACK must return a transport failure, not synthetic success.'
+if ($send -notmatch 'rtpa_mks_is_position_move_cmd\s*\(payload\[0\]\)[\s\S]{0,900}\*status_out\s*=\s*1U[\s\S]{0,300}position dispatch uncertain[\s\S]{0,200}return\s+RT_EOK') {
+    throw 'Missing F4/F5 ACK must remain one pending dispatch for position-feedback confirmation.'
 }
 
 $replyMode = Get-Slice $mks `
@@ -55,8 +52,8 @@ if ($mks -notmatch '#define\s+RTPA_MKS_REPLY_MODE_ACK_ATTEMPTS\s+2U') {
 if ([regex]::Matches($replyMode, 'rtpa_mks_send_checked\s*\(').Count -ne 1) {
     throw '8CH retry must reuse one bounded send call site instead of duplicating dispatch paths.'
 }
-if ($replyMode -notmatch 'for\s*\([^;]+;[^;]*RTPA_MKS_REPLY_MODE_ACK_ATTEMPTS[\s\S]*ret\s*!=\s*-RT_ETIMEOUT[\s\S]*return\s+ret[\s\S]*rtpa_mks_hard_reopen_locked\(g_can_bitrate,\s*"reply-mode-timeout"\)[\s\S]*continue') {
-    throw 'Only a missing 8CH ACK may hard-reopen CAN and retry the same idempotent command once.'
+if ($replyMode -notmatch 'for\s*\([^;]+;[^;]*RTPA_MKS_REPLY_MODE_ACK_ATTEMPTS[\s\S]*ret\s*!=\s*-RT_ETIMEOUT[\s\S]*return\s+ret[\s\S]*retrying same 8CH without CAN reopen[\s\S]*continue') {
+    throw 'Only a missing 8CH ACK may retry the same idempotent command once without reopening CAN.'
 }
 if ($replyMode -notmatch 'ret\s*!=\s*-RT_ETIMEOUT[\s\S]*return\s+ret') {
     throw 'A non-timeout 8CH failure must fail closed without retry.'
@@ -72,17 +69,11 @@ $move = Get-Slice $mks `
     'static int rtpa_mks_servo_can_move_internal' `
     'int rtpa_mks_servo_can_move(' `
     'MKS move dispatch helper'
-if ($move -notmatch 'RTPA_MKS_F5_ACK_RETRY_LIMIT') {
-    throw 'Idempotent F5 must have a finite ACK retry budget.'
+if ($move -match 'RTPA_MKS_F5_ACK_RETRY_LIMIT|ack_retry_offsets|F5 ACK retry|F5 idempotent retry') {
+    throw 'F5 must not replay altered absolute targets after an ambiguous ACK.'
 }
-if ($move -notmatch 'ack_retry_offsets[\s\S]*0LL[\s\S]*1LL[\s\S]*-1LL[\s\S]*2LL') {
-    throw 'Turntable F5 ACK retries must retain the existing 0,+1,-1,+2 count sequence.'
-}
-if ($move -notmatch 'cfg->node_id\s*==\s*RTPA_MKS_LINEAR_NODE_ID[\s\S]{0,180}attempt_count\s*=\s*1U') {
-    throw 'Linear F5 must make one exact low-level ACK attempt before controlled stepper recovery.'
-}
-if ($move -notmatch 'absolute[\s\S]*ret\s*==\s*-RT_ETIMEOUT[\s\S]*continue') {
-    throw 'Only an absolute F5 timeout may continue into the bounded ACK retry.'
+if ([regex]::Matches($move, 'rtpa_mks_send_checked_with_status\s*\(').Count -ne 1) {
+    throw 'Each F4/F5 API call must have exactly one physical CAN dispatch site.'
 }
 
 $moveStart = Get-Slice $mks `
@@ -128,11 +119,13 @@ $prepare = Get-Slice $stepper `
     'static rt_uint32_t rtpa_stepper_prepare_motor_locked_ex' `
     'static rt_uint32_t rtpa_stepper_prepare_motor_locked' `
     'MKS motor prepare helper'
-if ($prepare -notmatch 'rtpa_stepper_set_reply_mode_locked\(motor_id,\s*RT_TRUE,\s*RT_FALSE,\s*RT_TRUE') {
-    throw 'Ordinary MKS prepare must restore the proven reply=1 active=0 baseline before F5.'
+if ($prepare -notmatch 'motor_id\s*==\s*RTPA_STEPPER_MOTOR_TURNTABLE[\s\S]{0,360}motor->initialized[\s\S]{0,360}return\s+RTPA_STEPPER_RESULT_OK') {
+    throw 'An initialized idle turntable must bypass repeated 8CH preparation.'
 }
-if ($prepare -match 'rtpa_stepper_set_reply_mode_locked\(motor_id,\s*RT_TRUE,\s*RT_TRUE') {
-    throw 'Temporary HOME active reporting must not leak into ordinary F5 preparation.'
+$turntableFastReturn = $prepare.IndexOf('motor_id == RTPA_STEPPER_MOTOR_TURNTABLE')
+$replyModeDispatch = $prepare.IndexOf('rtpa_stepper_set_reply_mode_locked')
+if (($turntableFastReturn -lt 0) -or ($replyModeDispatch -lt 0) -or ($turntableFastReturn -gt $replyModeDispatch)) {
+    throw 'The turntable ready fast path must execute before any reply-mode command.'
 }
 
 $linearAckRecovery = Get-Slice $stepper `

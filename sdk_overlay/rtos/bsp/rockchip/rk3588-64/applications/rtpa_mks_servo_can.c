@@ -45,7 +45,6 @@
 #define RTPA_MKS_DEFAULT_ACCEL       4U
 #define RTPA_MKS_CAN_WRITE_RETRIES   12U
 #define RTPA_MKS_CAN_MOVE_WRITE_RETRIES 1U
-#define RTPA_MKS_F5_ACK_RETRY_LIMIT  3U
 #define RTPA_MKS_CAN_HOME_WRITE_RETRIES 3U
 #define RTPA_MKS_CAN_WRITE_RETRY_MS  100U
 #define RTPA_MKS_SYNC_RUN_GAP_MS     1U
@@ -785,6 +784,17 @@ static int rtpa_mks_send_checked_with_status(rt_uint32_t node_id,
         MKS_PRINTF("mks %s: no status reply for cmd=0x%02x\n",
                    tag,
                    (unsigned)payload[0]);
+        if ((ret == -RT_ETIMEOUT) &&
+            rtpa_mks_is_position_move_cmd(payload[0]))
+        {
+            if (status_out != RT_NULL)
+            {
+                *status_out = 1U;
+            }
+            MKS_PRINTF("mks %s: position dispatch uncertain, defer to position feedback\n",
+                       tag);
+            return RT_EOK;
+        }
         if (rtpa_mks_is_position_move_cmd(payload[0]) ||
             (payload[0] == RTPA_MKS_CMD_HOME))
         {
@@ -1326,7 +1336,6 @@ int rtpa_mks_servo_can_set_reply_mode_confirmed(
     rt_uint8_t status;
     struct rt_can_msg rxmsg;
     rt_uint32_t attempt;
-    rt_err_t reopen_ret;
     int ret;
 
     if (cfg == RT_NULL)
@@ -1397,14 +1406,8 @@ int rtpa_mks_servo_can_set_reply_mode_confirmed(
             return ret;
         }
 
-        reopen_ret = rtpa_mks_hard_reopen_locked(g_can_bitrate,
-                                                  "reply-mode-timeout");
-        if (reopen_ret != RT_EOK)
-        {
-            rtpa_mks_unlock();
-            return reopen_ret;
-        }
-        MKS_PRINTF("mks reply-mode: CAN hard-reopen complete, retry same 8CH once\n");
+        rt_thread_mdelay(RTPA_MKS_WORK_MODE_ACK_RETRY_MS);
+        MKS_PRINTF("mks reply-mode: retrying same 8CH without CAN reopen\n");
         continue;
     }
 
@@ -1840,16 +1843,9 @@ static int rtpa_mks_servo_can_move_internal(const struct rtpa_mks_motor_cfg *cfg
                                             rt_bool_t allow_sync_status,
                                             rt_uint8_t *status_out)
 {
-    static const rt_int64_t ack_retry_offsets[RTPA_MKS_F5_ACK_RETRY_LIMIT + 1U] =
-    {
-        0LL, 1LL, -1LL, 2LL
-    };
     rt_uint8_t payload[8];
     rt_uint8_t status = 0U;
-    rt_uint32_t attempt;
-    rt_uint32_t attempt_count;
     rt_uint32_t rpm;
-    rt_int64_t retry_counts;
     int ret;
 
     if (cfg == RT_NULL)
@@ -1877,49 +1873,18 @@ static int rtpa_mks_servo_can_move_internal(const struct rtpa_mks_motor_cfg *cfg
         return -RT_EINVAL;
     }
 
-    attempt_count = absolute ? (RTPA_MKS_F5_ACK_RETRY_LIMIT + 1U) : 1U;
-    if (absolute && (cfg->node_id == RTPA_MKS_LINEAR_NODE_ID))
-    {
-        attempt_count = 1U;
-    }
-    rtpa_mks_lock();
-    ret = -RT_ERROR;
-    for (attempt = 0U; attempt < attempt_count; attempt++)
-    {
-        retry_counts = counts + ack_retry_offsets[attempt];
-        if ((retry_counts > 0x7FFFFFLL) || (retry_counts < -0x800000LL))
-        {
-            ret = -RT_EINVAL;
-            break;
-        }
+    payload[0] = absolute ? RTPA_MKS_CMD_MOVE_ABS : RTPA_MKS_CMD_MOVE_REL;
+    payload[1] = (rt_uint8_t)((rpm >> 8) & 0xFFU);
+    payload[2] = (rt_uint8_t)(rpm & 0xFFU);
+    payload[3] = (rt_uint8_t)g_mks_move_accel;
+    rtpa_mks_put_i24(&payload[4], (rt_int32_t)counts);
 
-        payload[0] = absolute ? RTPA_MKS_CMD_MOVE_ABS : RTPA_MKS_CMD_MOVE_REL;
-        payload[1] = (rt_uint8_t)((rpm >> 8) & 0xFFU);
-        payload[2] = (rt_uint8_t)(rpm & 0xFFU);
-        payload[3] = (rt_uint8_t)g_mks_move_accel;
-        rtpa_mks_put_i24(&payload[4], (rt_int32_t)retry_counts);
-        status = 0U;
-        ret = rtpa_mks_send_checked_with_status(cfg->node_id,
-                                                payload,
-                                                7U,
-                                                &status,
-                                                "move-status");
-        if (ret == RT_EOK)
-        {
-            break;
-        }
-        if (absolute &&
-            (ret == -RT_ETIMEOUT) &&
-            ((attempt + 1U) < attempt_count))
-        {
-            MKS_PRINTF("mks F5 ACK retry: id=%u attempt=%u offset=%d\n",
-                       (unsigned)cfg->node_id,
-                       (unsigned)(attempt + 1U),
-                       (int)ack_retry_offsets[attempt + 1U]);
-            continue;
-        }
-        break;
-    }
+    rtpa_mks_lock();
+    ret = rtpa_mks_send_checked_with_status(cfg->node_id,
+                                            payload,
+                                            7U,
+                                            &status,
+                                            "move-status");
     rtpa_mks_unlock();
     if (status_out != RT_NULL)
     {
